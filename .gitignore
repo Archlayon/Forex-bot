@@ -1,0 +1,36 @@
+venv/
+build/
+dist/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+secrets/
+credentials/
+*.pem
+*.p12
+*.pfx
+*.key
+
+# Independent repository, not part of this app
+day-trader-skill/
+
+# Local trading state and account data
+native_desk_state.json
+strategy_feedback.json
+demo_trade_journal.sqlite3
+demo_trade_journal.sqlite3-shm
+demo_trade_journal.sqlite3-wal
+*.db
+*.sqlite
+*.sqlite3
+*_state.json
+eval_log.txt
+trade_history.csv
+*.log

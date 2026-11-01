@@ -1,0 +1,1498 @@
+import http.client
+import json
+import os
+import tempfile
+import time
+import urllib.error
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from desk_agents import (
+    Candle,
+    ChallengeAgent,
+    NewsItem,
+    NewsResearchAgent,
+    PairAnalysis,
+    PairResearchAgent,
+    calculate_volume,
+    news_mentions_currency,
+    session_for_timestamp,
+)
+from desk_backtest import BacktestCosts
+from desk_runtime import DailyLossGuard, DeskAgentCoordinator
+from desk_journal import DemoTradeJournal
+from desk_learning import TradeTick
+from mt5_demo import (
+    AccountSnapshot,
+    BrokerSnapshot,
+    DemoDeal,
+    DESK_MAGIC,
+    MT5DemoGateway,
+    PairSnapshot,
+    PositionSnapshot,
+)
+
+
+def make_candles(closes):
+    return tuple(
+        Candle(index * 60, close, close + 0.3, close - 0.3, close)
+        for index, close in enumerate(closes)
+    )
+
+
+def aligned_timeframes(closes):
+    candles = make_candles(closes)
+    return {
+        "H4": candles,
+        "H1": candles,
+        "M30": candles,
+        "M15": candles,
+        "M5": candles,
+    }
+
+
+class AvailableCalendar:
+    def fetch(self):
+        return [], "FinanceCalendar: 0 high-impact event(s)."
+
+
+class DeskAgentTests(unittest.TestCase):
+    def test_pair_agent_waits_for_enough_completed_candles(self):
+        report = PairResearchAgent().analyze("EURUSD", [])
+        self.assertEqual(report.signal, "WAIT")
+        self.assertIsNone(report.stop_distance)
+
+    def test_pair_agent_reports_sma_crossover(self):
+        closes = [100.0] * 45 + [101.0]
+        timeframes = aligned_timeframes(closes)
+        report = PairResearchAgent().analyze(
+            "EURUSD",
+            timeframes["H1"],
+            m15_candles=timeframes["M15"],
+            m30_candles=timeframes["M30"],
+            m5_candles=timeframes["M5"],
+            h4_candles=timeframes["H4"],
+        )
+        self.assertEqual(report.signal, "BUY")
+        self.assertGreater(report.stop_distance or 0, 0)
+        self.assertIn(report.session, {"Asia", "London", "New York", "Rollover"})
+        self.assertEqual(
+            report.timeframe_status,
+            (
+                "H4: UP regime",
+                "H1: UP direction",
+                "M30: UP confirmation",
+                "M15: UP confirmation",
+                "M5: UP crossover",
+            ),
+        )
+
+    def test_pair_agent_mirrors_the_multi_timeframe_signal_for_shorts(self):
+        timeframes = aligned_timeframes([100.0] * 45 + [99.0])
+        report = PairResearchAgent().analyze(
+            "EURUSD",
+            timeframes["H1"],
+            m15_candles=timeframes["M15"],
+            m30_candles=timeframes["M30"],
+            m5_candles=timeframes["M5"],
+            h4_candles=timeframes["H4"],
+        )
+        self.assertEqual(report.signal, "SELL")
+        self.assertIn("downward", report.reason)
+
+    def test_pair_agent_skips_trade_when_h1_and_m15_disagree(self):
+        h1 = make_candles([100.0] * 45 + [101.0])
+        m15 = make_candles([100.0] * 45 + [99.0])
+        m5 = make_candles([100.0] * 45 + [101.0])
+        report = PairResearchAgent().analyze(
+            "EURUSD",
+            h1,
+            m15_candles=m15,
+            m30_candles=m15,
+            m5_candles=m5,
+            h4_candles=h1,
+        )
+        self.assertEqual(report.signal, "WAIT")
+        self.assertIn("conflict", report.reason)
+
+    def test_pair_agents_are_separate_instances_per_symbol(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            coordinator = DeskAgentCoordinator(
+                journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
+                state_path=Path(temporary) / "risk.json",
+            )
+        self.assertEqual(set(coordinator.pair_agents), {"EURUSD", "GBPUSD", "USDJPY", "XAUUSD"})
+        self.assertEqual(len({id(agent) for agent in coordinator.pair_agents.values()}), 4)
+
+    def test_challenger_blocks_when_news_is_missing(self):
+        analysis = PairAnalysis(
+            "EURUSD", "BUY", 1.1, 1.11, 1.10, 55, 0.01, 0.015, "London", "cross",
+            ("H1: UP trend", "M15: UP confirmation", "M5: UP crossover"),
+        )
+        result = ChallengeAgent().review(
+            analysis, 0.0001, [], news_available=False
+        )
+        self.assertFalse(result.approved)
+        self.assertIn("news is unavailable", " ".join(result.reasons))
+
+    def test_challenger_blocks_spread_outlier_and_macro_news(self):
+        analysis = PairAnalysis(
+            "EURUSD", "BUY", 1.1, 1.11, 1.10, 55, 0.01, 0.015, "London", "cross",
+            ("H1: UP trend", "M15: UP confirmation", "M5: UP crossover"),
+        )
+        now = 1_800_000_000
+        news = [
+            NewsItem(now, "Source", "EUR central bank rate outlook", "", "https://example.test")
+        ]
+        result = ChallengeAgent().review(
+            analysis,
+            0.002,
+            news,
+            news_available=True,
+            current_time=now,
+        )
+        self.assertFalse(result.approved)
+        self.assertTrue(any("Spread exceeds" in reason for reason in result.reasons))
+        self.assertTrue(any("headline requires review" in reason for reason in result.reasons))
+
+    def test_news_agent_requires_a_local_token(self):
+        with mock.patch.dict("os.environ", {}, clear=True):
+            items, status = NewsResearchAgent().fetch()
+        self.assertEqual(items, [])
+        self.assertIn("FINNHUB_API_KEY", status)
+
+    def test_news_agent_parses_headlines_without_logging_the_token(self):
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                _ = args
+                return False
+
+            def read(self):
+                return json.dumps(
+                    [
+                        {
+                            "datetime": 1_800_000_000,
+                            "source": "Wire",
+                            "headline": "Markets review",
+                            "summary": "FX update",
+                            "url": "https://example.test/news",
+                        }
+                    ]
+                ).encode()
+
+        with (
+            mock.patch.dict(os.environ, {"FINNHUB_API_KEY": "test-token"}),
+            mock.patch("urllib.request.urlopen", return_value=Response()) as opener,
+        ):
+            items, status = NewsResearchAgent().fetch()
+        self.assertEqual(items[0].source, "Wire")
+        self.assertIn("1 Forex headline", status)
+        self.assertNotIn("test-token", status)
+        self.assertIn("token=test-token", opener.call_args.args[0].full_url)
+
+    def test_finnhub_auth_error_is_clear_and_does_not_expose_the_key(self):
+        token = "private-test-token"
+        error = urllib.error.HTTPError(
+            f"https://finnhub.io/api/v1/news?token={token}",
+            401,
+            "Unauthorized",
+            http.client.HTTPMessage(),
+            None,
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            items, status = NewsResearchAgent(cache_seconds=0).fetch(api_key=token)
+        self.assertEqual(items, [])
+        self.assertIn("API key was rejected (HTTP 401)", status)
+        self.assertNotIn(token, status)
+
+    def test_dynamic_volume_is_bounded_by_risk_and_broker_step(self):
+        volume, note = calculate_volume(
+            equity=10_000,
+            risk_percent=0.25,
+            stop_distance=0.01,
+            tick_size=0.0001,
+            tick_value=10,
+            volume_min=0.01,
+            volume_max=10,
+            volume_step=0.01,
+        )
+        self.assertEqual(volume, 0.02)
+        self.assertIn("20.00", note)
+
+    def test_dynamic_volume_fails_if_minimum_lot_exceeds_risk_budget(self):
+        volume, note = calculate_volume(
+            equity=100,
+            risk_percent=0.1,
+            stop_distance=0.1,
+            tick_size=0.0001,
+            tick_value=10,
+            volume_min=0.01,
+            volume_max=10,
+            volume_step=0.01,
+        )
+        self.assertIsNone(volume)
+        self.assertIn("below", note)
+
+    def test_demo_trade_gate_rejects_real_account_before_order_send(self):
+        mt5 = SimpleNamespace(
+            initialize=mock.Mock(return_value=True),
+            account_info=mock.Mock(return_value=SimpleNamespace(trade_mode=2)),
+            ACCOUNT_TRADE_MODE_DEMO=0,
+            shutdown=mock.Mock(),
+            order_send=mock.Mock(),
+        )
+        pair = PairSnapshot(
+            "EURUSD", "EURUSD", (), 1.0, 1.1, 0.1, 0.0001, 10.0,
+            0.01, 10.0, 0.01, 5, 0.0, (),
+        )
+        analysis = PairAnalysis(
+            "EURUSD", "BUY", 1.1, 1.11, 1.10, 55, 0.01, 0.015, "London", "cross",
+            ("H1: UP trend", "M15: UP confirmation", "M5: UP crossover"),
+        )
+        gateway = MT5DemoGateway()
+        with mock.patch.object(gateway, "_module", return_value=mt5):
+            result = gateway.place_demo_buy(
+                pair, analysis, risk_percent=0.25, reward_risk=2
+            )
+        self.assertIn("not authorized for order submission", result)
+        mt5.order_send.assert_not_called()
+        mt5.shutdown.assert_called_once()
+
+    def test_runtime_requires_live_opt_in_before_real_account_orders(self):
+        class RealGateway:
+            def __init__(self):
+                candles = make_candles([100.0] * 45 + [101.0])
+                self.pair = PairSnapshot(
+                    "EURUSD",
+                    "EURUSD",
+                    candles,
+                    100.0,
+                    100.0001,
+                    0.0001,
+                    0.0001,
+                    10.0,
+                    0.01,
+                    10.0,
+                    0.01,
+                    5,
+                    0.0,
+                    (),
+                    candles_by_timeframe={
+                        "H4": candles,
+                        "H1": candles,
+                        "M30": candles,
+                        "M15": candles,
+                        "M5": candles,
+                    },
+                )
+                self.place_calls = []
+
+            def read_snapshot(self, symbols):
+                _ = symbols
+                return BrokerSnapshot(AccountSnapshot(10_000, 10_000, 2, "USD", 77), (self.pair,))
+
+            def calculate_demo_volume(self, pair, equity, risk_percent, stop_distance):
+                _ = pair, equity, risk_percent, stop_distance
+                return 0.01, "risk sized"
+
+            def place_demo_buy(self, pair, analysis, *, risk_percent, reward_risk):
+                self.place_calls.append(("BUY", (pair, analysis), {
+                    "risk_percent": risk_percent,
+                    "reward_risk": reward_risk,
+                }))
+                return "LIVE BUY accepted"
+
+            def place_demo_sell(self, pair, analysis, *, risk_percent, reward_risk):
+                self.place_calls.append(("SELL", (pair, analysis), {
+                    "risk_percent": risk_percent,
+                    "reward_risk": reward_risk,
+                }))
+                return "LIVE SELL accepted"
+
+            def place_live_buy(
+                self,
+                pair,
+                analysis,
+                *,
+                risk_percent,
+                reward_risk,
+                live_authorized,
+                expected_account_login,
+            ):
+                self.place_calls.append(("BUY", (pair, analysis), {
+                    "risk_percent": risk_percent,
+                    "reward_risk": reward_risk,
+                    "allow_live_orders": live_authorized,
+                    "expected_account_login": expected_account_login,
+                }))
+                return "LIVE BUY accepted"
+
+            def place_live_sell(
+                self,
+                pair,
+                analysis,
+                *,
+                risk_percent,
+                reward_risk,
+                live_authorized,
+                expected_account_login,
+            ):
+                self.place_calls.append(("SELL", (pair, analysis), {
+                    "risk_percent": risk_percent,
+                    "reward_risk": reward_risk,
+                    "allow_live_orders": live_authorized,
+                    "expected_account_login": expected_account_login,
+                }))
+                return "LIVE SELL accepted"
+
+            def close_demo_position(self, ticket: int, symbol: str) -> str:
+                _ = ticket, symbol
+                return "closed"
+
+            def close_live_position(
+                self, ticket, symbol, *, live_authorized, expected_account_login
+            ):
+                _ = ticket, symbol, live_authorized, expected_account_login
+                return "closed"
+        class AvailableNews:
+            def fetch(self):
+                return [
+                    NewsItem(int(time.time()), "Wire", "Market update", "", "https://example.test")
+                ], "Finnhub: 1 Forex headline(s) retrieved."
+
+        with tempfile.TemporaryDirectory() as temporary:
+            gateway = RealGateway()
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=AvailableNews(),
+                calendar_agent=AvailableCalendar(),
+                journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
+                state_path=Path(temporary) / "risk.json",
+            )
+            blocked = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=5,
+                max_overall_loss_percent=10,
+            )
+            self.assertIn("not been explicitly authorized", blocked.bot_status)
+            self.assertEqual(gateway.place_calls, [])
+
+            coordinator.run_cycle(
+                auto_demo_enabled=True,
+                allow_live_orders=True,
+                expected_account_login=77,
+                expected_trade_mode=2,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=5,
+                max_overall_loss_percent=10,
+            )
+            self.assertEqual(len(gateway.place_calls), 1)
+            self.assertTrue(gateway.place_calls[0][2]["allow_live_orders"])
+            self.assertEqual(gateway.place_calls[0][2]["expected_account_login"], 77)
+            gateway.place_calls.clear()
+            changed_account = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                allow_live_orders=True,
+                expected_account_login=78,
+                expected_trade_mode=2,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=5,
+                max_overall_loss_percent=10,
+            )
+            self.assertIn("account changed", changed_account.bot_status)
+            self.assertEqual(gateway.place_calls, [])
+
+    def test_demo_order_uses_fresh_account_and_symbol_specs_for_dynamic_volume(self):
+        symbol_info = SimpleNamespace(
+            trade_tick_size=0.01,
+            trade_tick_value_loss=10.0,
+            trade_tick_value=10.0,
+            volume_min=0.01,
+            volume_max=10.0,
+            volume_step=0.01,
+            digits=2,
+            trade_stops_level=1,
+            point=0.01,
+        )
+        order_request = {}
+        mt5 = SimpleNamespace(
+            initialize=mock.Mock(return_value=True),
+            account_info=mock.Mock(return_value=SimpleNamespace(trade_mode=0, equity=5_000)),
+            ACCOUNT_TRADE_MODE_DEMO=0,
+            symbol_info=mock.Mock(return_value=symbol_info),
+            symbol_info_tick=mock.Mock(
+                return_value=SimpleNamespace(
+                    ask=100.0,
+                    bid=99.99,
+                    time=int(time.time()),
+                )
+            ),
+            symbol_select=mock.Mock(return_value=True),
+            positions_get=mock.Mock(return_value=()),
+            TRADE_ACTION_DEAL=1,
+            ORDER_TYPE_BUY=0,
+            ORDER_TYPE_SELL=1,
+            ORDER_TIME_GTC=0,
+            ORDER_FILLING_IOC=1,
+            TRADE_RETCODE_DONE=10009,
+            order_check=mock.Mock(return_value=SimpleNamespace(retcode=0, comment="Done")),
+            order_send=mock.Mock(
+                side_effect=lambda request: (
+                    order_request.update(request)
+                    or SimpleNamespace(retcode=10009, order=7, comment="Done")
+                )
+            ),
+            shutdown=mock.Mock(),
+            last_error=mock.Mock(return_value=(0, "ok")),
+        )
+        pair = PairSnapshot(
+            "EURUSD", "EURUSD", (), 1.0, 1.1, 0.1, 0.0001, 1.0,
+            0.01, 10.0, 0.01, 5, 0.0, (),
+        )
+        analysis = PairAnalysis(
+            "EURUSD", "BUY", 1.1, 1.11, 1.10, 55, 0.01, 0.1, "London", "cross",
+            ("H1: UP trend", "M15: UP confirmation", "M5: UP crossover"),
+        )
+        gateway = MT5DemoGateway()
+        with mock.patch.object(gateway, "_module", return_value=mt5):
+            result = gateway.place_demo_buy(
+                pair, analysis, risk_percent=0.25, reward_risk=2
+            )
+        self.assertIn("BUY EURUSD filled", result)
+        self.assertNotIn("PRACTICE", result)
+        self.assertEqual(order_request["volume"], 0.12)
+        self.assertEqual(order_request["sl"], 99.9)
+        self.assertEqual(order_request["tp"], 100.2)
+        mt5.order_check.assert_called_once()
+        mt5.account_info.return_value = SimpleNamespace(
+            trade_mode=2,
+            equity=5_000,
+            login=77,
+        )
+        with mock.patch.object(gateway, "_module", return_value=mt5):
+            live_result = gateway.place_live_buy(
+                pair,
+                analysis,
+                risk_percent=0.25,
+                reward_risk=2,
+                live_authorized=True,
+                expected_account_login=77,
+            )
+        self.assertIn("BUY EURUSD filled", live_result)
+        self.assertEqual(mt5.order_send.call_count, 2)
+
+        mt5.account_info.return_value.login = 78
+        with mock.patch.object(gateway, "_module", return_value=mt5):
+            changed_account_result = gateway.place_live_buy(
+                pair,
+                analysis,
+                risk_percent=0.25,
+                reward_risk=2,
+                live_authorized=True,
+                expected_account_login=77,
+            )
+        self.assertIn("account changed", changed_account_result)
+        self.assertEqual(mt5.order_send.call_count, 2)
+        self.assertEqual(mt5.shutdown.call_count, 3)
+
+    def test_demo_sell_uses_bid_and_places_inverse_atr_stop_and_target(self):
+        symbol_info = SimpleNamespace(
+            trade_tick_size=0.01,
+            trade_tick_value_loss=10.0,
+            trade_tick_value=10.0,
+            volume_min=0.01,
+            volume_max=10.0,
+            volume_step=0.01,
+            digits=2,
+            trade_stops_level=1,
+            point=0.01,
+        )
+        order_request = {}
+        mt5 = SimpleNamespace(
+            initialize=mock.Mock(return_value=True),
+            account_info=mock.Mock(return_value=SimpleNamespace(trade_mode=0, equity=5_000)),
+            ACCOUNT_TRADE_MODE_DEMO=0,
+            symbol_info=mock.Mock(return_value=symbol_info),
+            symbol_info_tick=mock.Mock(
+                return_value=SimpleNamespace(ask=100.01, bid=100.0, time=int(time.time()))
+            ),
+            symbol_select=mock.Mock(return_value=True),
+            positions_get=mock.Mock(return_value=()),
+            TRADE_ACTION_DEAL=1,
+            ORDER_TYPE_BUY=0,
+            ORDER_TYPE_SELL=1,
+            ORDER_TIME_GTC=0,
+            ORDER_FILLING_IOC=1,
+            TRADE_RETCODE_DONE=10009,
+            order_check=mock.Mock(return_value=SimpleNamespace(retcode=0, comment="Done")),
+            order_send=mock.Mock(
+                side_effect=lambda request: (
+                    order_request.update(request)
+                    or SimpleNamespace(retcode=10009, order=8, comment="Done")
+                )
+            ),
+            shutdown=mock.Mock(),
+            last_error=mock.Mock(return_value=(0, "ok")),
+        )
+        pair = PairSnapshot(
+            "EURUSD", "EURUSD", (), 100.0, 100.01, 0.01,
+            0.01, 10.0, 0.01, 10.0, 0.01, 2, 0.01, (),
+        )
+        analysis = PairAnalysis(
+            "EURUSD",
+            "SELL",
+            100.0,
+            1.09,
+            1.10,
+            45,
+            0.01,
+            0.1,
+            "London",
+            "aligned short",
+            ("H1: DOWN trend", "M15: DOWN confirmation", "M5: DOWN crossover"),
+        )
+        gateway = MT5DemoGateway()
+        with mock.patch.object(gateway, "_module", return_value=mt5):
+            result = gateway.place_demo_sell(
+                pair, analysis, risk_percent=0.25, reward_risk=2
+            )
+        self.assertIn("SELL EURUSD filled", result)
+        self.assertNotIn("PRACTICE", result)
+        self.assertEqual(order_request["type"], mt5.ORDER_TYPE_SELL)
+        self.assertEqual(order_request["price"], 100.0)
+        self.assertEqual(order_request["sl"], 100.1)
+        self.assertEqual(order_request["tp"], 99.8)
+
+    def test_demo_close_gate_does_not_close_manual_positions(self):
+        mt5 = SimpleNamespace(
+            initialize=mock.Mock(return_value=True),
+            account_info=mock.Mock(return_value=SimpleNamespace(trade_mode=0)),
+            ACCOUNT_TRADE_MODE_DEMO=0,
+            positions_get=mock.Mock(return_value=[SimpleNamespace(magic=999)]),
+            shutdown=mock.Mock(),
+            order_send=mock.Mock(),
+        )
+        gateway = MT5DemoGateway()
+        with mock.patch.object(gateway, "_module", return_value=mt5):
+            result = gateway.close_demo_position(123, "EURUSD")
+        self.assertIn("was not opened by this desk", result)
+        mt5.order_send.assert_not_called()
+        mt5.shutdown.assert_called_once()
+
+    def test_live_close_requires_authorization_and_targets_desk_position(self):
+        order_request = {}
+        position = SimpleNamespace(
+            magic=DESK_MAGIC,
+            ticket=123,
+            type=0,
+            volume=0.01,
+        )
+        mt5 = SimpleNamespace(
+            initialize=mock.Mock(return_value=True),
+            account_info=mock.Mock(
+                return_value=SimpleNamespace(trade_mode=2, login=77)
+            ),
+            ACCOUNT_TRADE_MODE_DEMO=0,
+            ACCOUNT_TRADE_MODE_REAL=2,
+            positions_get=mock.Mock(return_value=[position]),
+            POSITION_TYPE_BUY=0,
+            symbol_info_tick=mock.Mock(
+                return_value=SimpleNamespace(
+                    bid=1.1,
+                    ask=1.1001,
+                    time=int(time.time()),
+                )
+            ),
+            TRADE_ACTION_DEAL=1,
+            ORDER_TYPE_SELL=1,
+            ORDER_TYPE_BUY=0,
+            ORDER_TIME_GTC=0,
+            ORDER_FILLING_IOC=1,
+            TRADE_RETCODE_DONE=10009,
+            order_check=mock.Mock(return_value=SimpleNamespace(retcode=0, comment="Done")),
+            order_send=mock.Mock(
+                side_effect=lambda request: (
+                    order_request.update(request)
+                    or SimpleNamespace(retcode=10009, comment="Done")
+                )
+            ),
+            shutdown=mock.Mock(),
+            last_error=mock.Mock(return_value=(0, "ok")),
+        )
+        gateway = MT5DemoGateway()
+        with mock.patch.object(gateway, "_module", return_value=mt5):
+            unauthorized = gateway.close_live_position(
+                123,
+                "EURUSD",
+                live_authorized=False,
+                expected_account_login=77,
+            )
+        self.assertIn("not authorized", unauthorized)
+        mt5.order_send.assert_not_called()
+
+        with mock.patch.object(gateway, "_module", return_value=mt5):
+            result = gateway.close_live_position(
+                123,
+                "EURUSD",
+                live_authorized=True,
+                expected_account_login=77,
+            )
+        self.assertEqual(result, "Position 123 closed.")
+        self.assertEqual(order_request["position"], 123)
+        self.assertEqual(order_request["type"], mt5.ORDER_TYPE_SELL)
+        mt5.order_send.assert_called_once()
+
+    def test_mt5_snapshot_reads_closed_bars_for_h1_m15_and_m5(self):
+        symbol_info = SimpleNamespace(
+            trade_tick_size=0.01,
+            trade_tick_value_loss=10.0,
+            volume_min=0.01,
+            volume_max=10.0,
+            volume_step=0.01,
+            digits=2,
+            trade_stops_level=1,
+            point=0.01,
+        )
+        history = [
+            {"time": index * 60, "open": 100.0, "high": 100.3, "low": 99.7, "close": 100.0}
+            for index in range(31)
+        ]
+        mt5 = SimpleNamespace(
+            TIMEFRAME_H4=240,
+            TIMEFRAME_H1=60,
+            TIMEFRAME_M30=30,
+            TIMEFRAME_M15=15,
+            TIMEFRAME_M5=5,
+            POSITION_TYPE_BUY=0,
+            symbol_info=mock.Mock(return_value=symbol_info),
+            symbol_select=mock.Mock(return_value=True),
+            symbol_info_tick=mock.Mock(
+                return_value=SimpleNamespace(bid=99.99, ask=100.0, time=int(time.time()))
+            ),
+            copy_rates_from_pos=mock.Mock(return_value=history),
+            positions_get=mock.Mock(return_value=()),
+        )
+        pair = MT5DemoGateway()._read_pair(mt5, "EURUSD")
+        self.assertEqual(
+            set(pair.candles_by_timeframe),
+            {"H4", "H1", "M30", "M15", "M5"},
+        )
+        self.assertIsNone(pair.error)
+        self.assertEqual(
+            {
+                (call.args[1], call.args[2])
+                for call in mt5.copy_rates_from_pos.call_args_list
+            },
+            {(240, 1), (60, 1), (30, 1), (15, 1), (5, 1)},
+        )
+
+    def test_mt5_tick_history_is_bounded_and_checks_account_identity(self):
+        opened_at = 1_800_000_000
+        opened_at_msc = opened_at * 1000
+        tick_rows = (
+            {"time_msc": opened_at_msc, "bid": 1.1, "ask": 1.1001},
+            {
+                "time_msc": opened_at_msc + 10_000,
+                "bid": 1.11,
+                "ask": 1.1101,
+            },
+        )
+        mt5 = SimpleNamespace(
+            initialize=mock.Mock(return_value=True),
+            account_info=mock.Mock(return_value=SimpleNamespace(login=77)),
+            symbol_info=mock.Mock(return_value=SimpleNamespace()),
+            symbol_select=mock.Mock(return_value=True),
+            copy_ticks_range=mock.Mock(return_value=tick_rows),
+            COPY_TICKS_ALL=0,
+            shutdown=mock.Mock(),
+            last_error=mock.Mock(return_value=(0, "ok")),
+        )
+        gateway = MT5DemoGateway()
+        with mock.patch.object(gateway, "_module", return_value=mt5):
+            ticks, status = gateway.read_trade_ticks(
+                "EURUSD",
+                opened_at_msc,
+                opened_at_msc + 10_000,
+                expected_account_login=77,
+            )
+
+        self.assertEqual(status, "OK")
+        self.assertEqual(len(ticks), 2)
+        mt5.copy_ticks_range.assert_called_once()
+        mt5.shutdown.assert_called_once()
+
+        mt5.account_info.return_value = SimpleNamespace(login=88)
+        with mock.patch.object(gateway, "_module", return_value=mt5):
+            ticks, status = gateway.read_trade_ticks(
+                "EURUSD",
+                opened_at_msc,
+                opened_at_msc + 10_000,
+                expected_account_login=77,
+            )
+        self.assertEqual(ticks, ())
+        self.assertIn("account changed", status)
+        mt5.copy_ticks_range.assert_called_once()
+        self.assertEqual(mt5.shutdown.call_count, 2)
+
+    def test_refresh_cycle_automatically_persists_completed_trade_path(self):
+        closed_at = int(time.time()) - 1
+        opened_at = closed_at - 10
+        opened_at_msc = opened_at * 1000 + 100
+        closed_at_msc = closed_at * 1000 + 900
+        entry = DemoDeal(
+            ticket=701,
+            timestamp=opened_at_msc,
+            symbol="EURUSD",
+            side="BUY",
+            entry="IN",
+            volume=0.1,
+            price=1.1,
+            profit=0,
+            commission=0,
+            swap=0,
+            fee=0,
+            reason="EXPERT",
+            position_id=700,
+            order_ticket=702,
+            account_login=77,
+        )
+        exit_deal = DemoDeal(
+            ticket=703,
+            timestamp=closed_at_msc,
+            symbol="EURUSD",
+            side="SELL",
+            entry="OUT",
+            volume=0.1,
+            price=1.11,
+            profit=10,
+            commission=0,
+            swap=0,
+            fee=0,
+            reason="TP",
+            position_id=700,
+            order_ticket=703,
+            account_login=77,
+        )
+
+        class FakeGateway(MT5DemoGateway):
+            def read_snapshot(self, symbols):
+                _ = symbols
+                pair = PairSnapshot(
+                    "EURUSD",
+                    "EURUSD",
+                    (),
+                    1.1,
+                    1.1001,
+                    0.0001,
+                    0.00001,
+                    1,
+                    0.01,
+                    10,
+                    0.01,
+                    5,
+                    0,
+                    (),
+                )
+                return BrokerSnapshot(
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    (pair,),
+                )
+
+            def read_trade_ticks(
+                self, symbol, opened_at_msc, closed_at_msc, *, expected_account_login
+            ):
+                _ = symbol, expected_account_login
+                return (
+                    (
+                        TradeTick(opened_at_msc, 1.1, 1.1001),
+                        TradeTick(closed_at_msc, 1.11, 1.1101),
+                    ),
+                    "OK",
+                )
+
+        class EmptyNews:
+            def fetch(self):
+                return [], "News unavailable in this test."
+
+        with tempfile.TemporaryDirectory() as temporary:
+            journal = DemoTradeJournal(Path(temporary) / "journal.sqlite3")
+            journal.record_trade_context(
+                account_login=77,
+                order_ticket=702,
+                symbol="EURUSD",
+                side="BUY",
+                context={
+                    "stop_distance": 0.001,
+                    "tick_size": 0.00001,
+                    "tick_value": 1,
+                },
+            )
+            journal.record_deals((entry, exit_deal))
+            coordinator = DeskAgentCoordinator(
+                gateway=FakeGateway(),
+                news_agent=EmptyNews(),
+                calendar_agent=AvailableCalendar(),
+                journal=journal,
+                state_path=Path(temporary) / "risk.json",
+            )
+            result = coordinator.run_cycle(
+                auto_demo_enabled=False,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=5,
+            )
+            trade = journal.learning_report().recent_trades[0]
+
+        self.assertIn("Tick-path review: 1 complete", result.journal_status)
+        self.assertEqual(trade.path_status, "COMPLETE")
+        self.assertEqual(trade.tick_count, 2)
+
+    def test_portfolio_backtest_loads_every_supported_symbol(self):
+        class HistoryGateway(MT5DemoGateway):
+            def __init__(self):
+                self.requested = []
+
+            def read_backtest_pair(self, requested, count=50_000):
+                self.requested.append((requested, count))
+                return PairSnapshot(
+                    requested_symbol=requested,
+                    symbol=requested,
+                    candles=(),
+                    bid=None,
+                    ask=None,
+                    spread=None,
+                    tick_size=0.00001,
+                    tick_value=1,
+                    volume_min=0.01,
+                    volume_max=10,
+                    volume_step=0.01,
+                    digits=5,
+                    stop_level=0,
+                    positions=(),
+                    candles_by_timeframe={
+                        "H4": (),
+                        "H1": (),
+                        "M30": (),
+                        "M15": (),
+                        "M5": (),
+                    },
+                    point=0.00001,
+                )
+
+        gateway = HistoryGateway()
+        with tempfile.TemporaryDirectory() as temporary:
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
+                state_path=Path(temporary) / "risk.json",
+            )
+            with (
+                mock.patch(
+                    "desk_runtime.run_portfolio_validation",
+                    return_value=object(),
+                ) as validate,
+                mock.patch(
+                    "desk_runtime.format_portfolio_validation_report",
+                    return_value="portfolio report",
+                ),
+            ):
+                result = coordinator.run_backtest(
+                    "PORTFOLIO",
+                    reward_risk=2,
+                    costs=BacktestCosts(),
+                    bars=1_000,
+                    starting_equity=12_000,
+                    risk_percent=0.5,
+                    daily_loss_percent=4,
+                    overall_loss_percent=8,
+                )
+
+        self.assertEqual(result, "portfolio report")
+        self.assertEqual(
+            gateway.requested,
+            [
+                ("EURUSD", 1_000),
+                ("GBPUSD", 1_000),
+                ("USDJPY", 1_000),
+                ("XAUUSD", 1_000),
+            ],
+        )
+        self.assertEqual(len(validate.call_args.args[0]), 4)
+        self.assertEqual(validate.call_args.kwargs["starting_equity"], 12_000)
+        self.assertEqual(validate.call_args.kwargs["risk_percent"], 0.5)
+        self.assertEqual(validate.call_args.kwargs["max_open_positions"], 3)
+        self.assertEqual(validate.call_args.kwargs["daily_loss_percent"], 4)
+        self.assertEqual(validate.call_args.kwargs["overall_loss_percent"], 8)
+
+    def test_daily_loss_guard_persists_baseline_and_stops_at_limit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "risk.json"
+            guard = DailyLossGuard(path)
+            allowed, message = guard.allowed(10_000, 2)
+            self.assertTrue(allowed)
+            self.assertIn("9800.00", message)
+            self.assertEqual(json.loads(path.read_text())["starting_equity"], 10_000)
+            allowed, message = guard.allowed(9_800, 2)
+            self.assertFalse(allowed)
+            self.assertIn("Daily loss limit reached", message)
+
+    def test_daily_equity_stop_latches_until_next_utc_trading_day(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            guard = DailyLossGuard(Path(temporary) / "risk.json")
+            with mock.patch.object(
+                DailyLossGuard, "_trading_date", return_value="2026-10-30"
+            ):
+                initial = guard.evaluate(10_000, 5, 10, 7)
+                self.assertTrue(initial.allowed)
+                stopped = guard.evaluate(9_499, 5, 10, 7)
+                self.assertFalse(stopped.allowed)
+                self.assertTrue(stopped.daily_stopped)
+                recovered_equity = guard.evaluate(9_800, 5, 10, 7)
+                self.assertFalse(recovered_equity.allowed)
+            with mock.patch.object(
+                DailyLossGuard, "_trading_date", return_value="2026-11-02"
+            ):
+                next_day = guard.evaluate(9_800, 5, 10, 7)
+            self.assertTrue(next_day.allowed)
+            self.assertEqual(next_day.daily_floor, 9_310)
+            self.assertEqual(next_day.overall_floor, 9_000)
+
+    def test_overall_stop_persists_until_manual_baseline_reset(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "risk.json"
+            guard = DailyLossGuard(path)
+            with mock.patch.object(
+                DailyLossGuard, "_trading_date", return_value="2026-10-30"
+            ):
+                guard.evaluate(10_000, 5, 10, 7)
+                stopped = guard.evaluate(8_900, 5, 10, 7)
+                self.assertTrue(stopped.overall_stopped)
+            restarted_guard = DailyLossGuard(path)
+            with mock.patch.object(
+                DailyLossGuard, "_trading_date", return_value="2026-11-02"
+            ):
+                still_stopped = restarted_guard.evaluate(9_500, 5, 10, 7)
+            self.assertFalse(still_stopped.allowed)
+            self.assertTrue(still_stopped.overall_stopped)
+            self.assertFalse(still_stopped.daily_stopped)
+            restarted_guard.reset_overall_baseline(9_500, 7)
+            with mock.patch.object(
+                DailyLossGuard, "_trading_date", return_value="2026-11-02"
+            ):
+                reset = restarted_guard.evaluate(9_500, 5, 10, 7)
+            self.assertTrue(reset.allowed)
+            self.assertEqual(reset.overall_floor, 8_550)
+
+    def test_manual_overall_reset_does_not_clear_same_day_daily_stop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            guard = DailyLossGuard(Path(temporary) / "risk.json")
+            with mock.patch.object(
+                DailyLossGuard, "_trading_date", return_value="2026-10-30"
+            ):
+                guard.evaluate(10_000, 5, 10, 7)
+                guard.evaluate(9_499, 5, 10, 7)
+                guard.reset_overall_baseline(9_499, 7)
+                status = guard.evaluate(9_499, 5, 10, 7)
+            self.assertFalse(status.allowed)
+            self.assertTrue(status.daily_stopped)
+
+    def test_equity_baseline_is_bound_to_the_mt5_account(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            guard = DailyLossGuard(Path(temporary) / "risk.json")
+            with mock.patch.object(
+                DailyLossGuard, "_trading_date", return_value="2026-10-30"
+            ):
+                guard.evaluate(10_000, 5, 10, 7)
+                switched_account = guard.evaluate(10_000, 5, 10, 8)
+            self.assertFalse(switched_account.allowed)
+            self.assertTrue(switched_account.account_mismatch)
+            self.assertIn("different MT5 account", switched_account.message)
+
+    def test_emergency_close_rechecks_equity_before_closing_winners(self):
+        losing = PositionSnapshot(101, "EURUSD", "BUY", 0.1, 0, 0, -100, DESK_MAGIC)
+        winning = PositionSnapshot(102, "EURUSD", "SELL", 0.1, 0, 0, 25, DESK_MAGIC)
+        manual = PositionSnapshot(103, "EURUSD", "BUY", 0.1, 0, 0, -500, 999)
+
+        class FakeGateway:
+            def __init__(self, equity_after_losses):
+                self.equity = 9_400
+                self.equity_after_losses = equity_after_losses
+                self.positions = [losing, winning, manual]
+                self.close_calls = []
+                self.read_count = 0
+
+            def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
+                _ = symbols
+                self.read_count += 1
+                if self.read_count == 2:
+                    self.equity = self.equity_after_losses
+                pair = PairSnapshot(
+                    "EURUSD",
+                    "EURUSD",
+                    (),
+                    1.0,
+                    1.0001,
+                    0.0001,
+                    0.0001,
+                    10,
+                    0.01,
+                    10,
+                    0.01,
+                    5,
+                    0,
+                    tuple(self.positions),
+                )
+                return BrokerSnapshot(
+                    AccountSnapshot(self.equity, self.equity, 0, "USD", 7),
+                    (pair,),
+                )
+
+            def calculate_demo_volume(
+                self,
+                pair: PairSnapshot,
+                equity: float,
+                risk_percent: float,
+                stop_distance: float,
+            ) -> tuple[float, str]:
+                _ = pair, equity, risk_percent, stop_distance
+                return 0.01, "risk sized"
+
+            def place_demo_buy(self, *args, **kwargs):
+                _ = args, kwargs
+                return "unexpected buy"
+
+            def place_demo_sell(self, *args, **kwargs):
+                _ = args, kwargs
+                return "unexpected sell"
+
+            def close_demo_position(self, ticket: int, symbol: str) -> str:
+                _ = symbol
+                self.close_calls.append(ticket)
+                self.positions = [position for position in self.positions if position.ticket != ticket]
+                return f"closed {ticket}"
+
+        class AvailableNews:
+            def fetch(self):
+                return [
+                    NewsItem(
+                        int(time.time()),
+                        "Wire",
+                        "Forex markets update",
+                        "",
+                        "https://example.test",
+                    )
+                ], "Finnhub: 1 Forex headline(s) retrieved."
+
+        for equity_after_losses, expected_closes, expected_remaining in (
+            (9_400, [101, 102], [103]),
+            (9_600, [101], [102, 103]),
+        ):
+            with self.subTest(equity_after_losses=equity_after_losses):
+                with tempfile.TemporaryDirectory() as temporary:
+                    gateway = FakeGateway(equity_after_losses)
+                    coordinator = DeskAgentCoordinator(
+                        gateway=gateway,
+                        news_agent=AvailableNews(),
+                        calendar_agent=AvailableCalendar(),
+                        journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
+                        state_path=Path(temporary) / "risk.json",
+                    )
+                    coordinator.daily_guard.evaluate(10_000, 5, 10, 7)
+                    result = coordinator.run_cycle(
+                        auto_demo_enabled=True,
+                        risk_percent=0.25,
+                        reward_risk=2,
+                        max_daily_loss_percent=5,
+                        max_overall_loss_percent=10,
+                    )
+                self.assertEqual(gateway.close_calls, expected_closes)
+                self.assertIn("loss", result.bot_status.lower())
+                self.assertEqual(
+                    [position.ticket for position in gateway.positions],
+                    expected_remaining,
+                )
+
+    def test_coordinator_sends_only_a_challenged_demo_proposal(self):
+        timeframes = aligned_timeframes([100.0] * 45 + [101.0])
+        candles = timeframes["H1"]
+        pair = PairSnapshot(
+            "EURUSD", "EURUSD", candles, 100.9999, 101.0, 0.0001,
+            0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0, (),
+            candles_by_timeframe=timeframes,
+        )
+
+        class FakeGateway:
+            orders = []
+
+            def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
+                _ = symbols
+                return BrokerSnapshot(
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    (pair,),
+                )
+
+            def calculate_demo_volume(
+                self,
+                pair: PairSnapshot,
+                equity: float,
+                risk_percent: float,
+                stop_distance: float,
+            ) -> tuple[float, str]:
+                _ = pair, equity, risk_percent, stop_distance
+                return 0.01, "risk sized"
+
+            def place_demo_buy(
+                self,
+                pair: PairSnapshot,
+                analysis: PairAnalysis,
+                *,
+                risk_percent: float,
+                reward_risk: float,
+            ) -> str:
+                _ = pair, analysis, risk_percent, reward_risk
+                self.orders.append("buy")
+                return "BUY EURUSD filled; ticket 345, volume 0.01, entry 1.1, SL 1.09, TP 1.12."
+
+            def place_demo_sell(
+                self,
+                pair: PairSnapshot,
+                analysis: PairAnalysis,
+                *,
+                risk_percent: float,
+                reward_risk: float,
+            ) -> str:
+                _ = pair, analysis, risk_percent, reward_risk
+                self.orders.append("sell")
+                return "demo sell sent"
+
+            def close_demo_position(self, ticket: int, symbol: str) -> str:
+                return f"closed {ticket} on {symbol}"
+
+        class AvailableNews:
+            def fetch(self):
+                return [
+                    NewsItem(int(time.time()), "Wire", "Forex markets update", "", "https://example.test")
+                ], "Finnhub: 1 Forex headline(s) retrieved."
+
+        with tempfile.TemporaryDirectory() as temporary:
+            gateway = FakeGateway()
+            journal = DemoTradeJournal(Path(temporary) / "journal.sqlite3")
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=AvailableNews(),
+                calendar_agent=AvailableCalendar(),
+                journal=journal,
+                state_path=Path(temporary) / "risk.json",
+            )
+            result = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+            self.assertEqual(gateway.orders, ["buy"])
+            self.assertIn("filled; ticket 345", result.reports[0].action)
+            now = int(time.time()) * 1000
+            journal.record_deals(
+                (
+                    DemoDeal(
+                        800, now, "EURUSD", "BUY", "IN", 0.01, 1.1,
+                        0, 0, 0, 0, "EXPERT", 900, 345, 77,
+                    ),
+                    DemoDeal(
+                        801, now + 60_000, "EURUSD", "SELL", "OUT", 0.01, 1.12,
+                        20, 0, 0, 0, "TP", 900, 346, 77,
+                    ),
+                ),
+            )
+            learned = journal.learning_report()
+            self.assertEqual(learned.completed_trades, 1)
+            self.assertIn("H4: UP", learned.recent_trades[0].decision_context)
+
+    def test_coordinator_routes_aligned_short_signal_to_demo_sell(self):
+        timeframes = aligned_timeframes([100.0] * 45 + [99.0])
+        pair = PairSnapshot(
+            "EURUSD", "EURUSD", timeframes["H1"], 98.99, 99.0, 0.01,
+            0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0, (),
+            candles_by_timeframe=timeframes,
+        )
+
+        class FakeGateway:
+            orders = []
+
+            def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
+                _ = symbols
+                return BrokerSnapshot(
+                    AccountSnapshot(10_000, 10_000, 0, "USD"),
+                    (pair,),
+                )
+
+            def calculate_demo_volume(
+                self,
+                pair: PairSnapshot,
+                equity: float,
+                risk_percent: float,
+                stop_distance: float,
+            ) -> tuple[float, str]:
+                _ = pair, equity, risk_percent, stop_distance
+                return 0.01, "risk sized"
+
+            def place_demo_buy(
+                self,
+                pair: PairSnapshot,
+                analysis: PairAnalysis,
+                *,
+                risk_percent: float,
+                reward_risk: float,
+            ) -> str:
+                _ = pair, analysis, risk_percent, reward_risk
+                self.orders.append("buy")
+                return "demo buy sent"
+
+            def place_demo_sell(
+                self,
+                pair: PairSnapshot,
+                analysis: PairAnalysis,
+                *,
+                risk_percent: float,
+                reward_risk: float,
+            ) -> str:
+                _ = pair, analysis, risk_percent, reward_risk
+                self.orders.append("sell")
+                return "demo sell sent"
+
+            def close_demo_position(self, ticket: int, symbol: str) -> str:
+                return f"closed {ticket} on {symbol}"
+
+        class AvailableNews:
+            def fetch(self):
+                return [
+                    NewsItem(
+                        int(time.time()),
+                        "Wire",
+                        "Forex markets update",
+                        "",
+                        "https://example.test",
+                    )
+                ], "Finnhub: 1 Forex headline(s) retrieved."
+
+        with tempfile.TemporaryDirectory() as temporary:
+            gateway = FakeGateway()
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=AvailableNews(),
+                calendar_agent=AvailableCalendar(),
+                journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
+                state_path=Path(temporary) / "risk.json",
+            )
+            result = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+        self.assertEqual(result.reports[0].analysis.signal, "SELL")
+        self.assertEqual(gateway.orders, ["sell"])
+        self.assertEqual(result.reports[0].action, "demo sell sent")
+
+    def test_coordinator_blocks_entries_at_three_desk_positions(self):
+        timeframes = aligned_timeframes([100.0] * 45 + [101.0])
+        symbols = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
+        pairs = tuple(
+            PairSnapshot(
+                symbol,
+                symbol,
+                timeframes["H1"] if symbol == "EURUSD" else (),
+                100.0,
+                100.0001,
+                0.0001,
+                0.0001,
+                10.0,
+                0.01,
+                10.0,
+                0.01,
+                5,
+                0.0,
+                (
+                    PositionSnapshot(
+                        index,
+                        symbol,
+                        "BUY",
+                        0.01,
+                        0,
+                        0,
+                        0,
+                        DESK_MAGIC,
+                    ),
+                ) if symbol != "EURUSD" else (),
+                candles_by_timeframe=timeframes if symbol == "EURUSD" else {},
+            )
+            for index, symbol in enumerate(symbols, start=1)
+        )
+
+        class FakeGateway:
+            orders = []
+
+            def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
+                _ = symbols
+                return BrokerSnapshot(
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 7),
+                    pairs,
+                )
+
+            def calculate_demo_volume(
+                self,
+                pair: PairSnapshot,
+                equity: float,
+                risk_percent: float,
+                stop_distance: float,
+            ) -> tuple[float, str]:
+                _ = pair, equity, risk_percent, stop_distance
+                return 0.01, "risk sized"
+
+            def place_demo_buy(self, *args, **kwargs):
+                _ = args, kwargs
+                self.orders.append("buy")
+                return "demo buy sent"
+
+            def place_demo_sell(self, *args, **kwargs):
+                _ = args, kwargs
+                self.orders.append("sell")
+                return "demo sell sent"
+
+            def close_demo_position(self, ticket, symbol):
+                return f"closed {ticket} on {symbol}"
+
+        class AvailableNews:
+            def fetch(self):
+                return [
+                    NewsItem(
+                        int(time.time()),
+                        "Wire",
+                        "Forex markets update",
+                        "",
+                        "https://example.test",
+                    )
+                ], "Finnhub: 1 Forex headline(s) retrieved."
+
+        with tempfile.TemporaryDirectory() as temporary:
+            gateway = FakeGateway()
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=AvailableNews(),
+                calendar_agent=AvailableCalendar(),
+                journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
+                state_path=Path(temporary) / "risk.json",
+            )
+            result = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=5,
+            )
+        self.assertEqual(gateway.orders, [])
+        self.assertIn("limit of 3", result.reports[0].action)
+
+    def test_coordinator_never_opens_when_news_feed_fails(self):
+        timeframes = aligned_timeframes([100.0] * 45 + [101.0])
+        candles = timeframes["H1"]
+        pair = PairSnapshot(
+            "EURUSD", "EURUSD", candles, 100.9999, 101.0, 0.0001,
+            0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0, (),
+            candles_by_timeframe=timeframes,
+        )
+
+        class FakeGateway:
+            orders = []
+
+            def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
+                _ = symbols
+                return BrokerSnapshot(
+                    AccountSnapshot(10_000, 10_000, 0, "USD"),
+                    (pair,),
+                )
+
+            def calculate_demo_volume(
+                self,
+                pair: PairSnapshot,
+                equity: float,
+                risk_percent: float,
+                stop_distance: float,
+            ) -> tuple[float, str]:
+                _ = pair, equity, risk_percent, stop_distance
+                return 0.01, "risk sized"
+
+            def place_demo_buy(
+                self,
+                pair: PairSnapshot,
+                analysis: PairAnalysis,
+                *,
+                risk_percent: float,
+                reward_risk: float,
+            ) -> str:
+                _ = pair, analysis, risk_percent, reward_risk
+                self.orders.append("buy")
+                return "demo buy sent"
+
+            def place_demo_sell(
+                self,
+                pair: PairSnapshot,
+                analysis: PairAnalysis,
+                *,
+                risk_percent: float,
+                reward_risk: float,
+            ) -> str:
+                _ = pair, analysis, risk_percent, reward_risk
+                self.orders.append("sell")
+                return "demo sell sent"
+
+            def close_demo_position(self, ticket: int, symbol: str) -> str:
+                return f"closed {ticket} on {symbol}"
+
+        class FailedNews:
+            def fetch(self):
+                return [], "Finnhub news unavailable."
+
+        with tempfile.TemporaryDirectory() as temporary:
+            gateway = FakeGateway()
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=FailedNews(),
+                calendar_agent=AvailableCalendar(),
+                journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
+                state_path=Path(temporary) / "risk.json",
+            )
+            result = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+        self.assertEqual(gateway.orders, [])
+        self.assertFalse(result.reports[0].challenge.approved)
+
+    def test_session_classification_uses_utc(self):
+        self.assertEqual(session_for_timestamp(0), "Asia")
+        self.assertEqual(session_for_timestamp(8 * 3600), "London")
+        self.assertEqual(session_for_timestamp(14 * 3600), "New York")
+
+    def test_news_agent_matches_currency_names_and_codes(self):
+        self.assertTrue(news_mentions_currency("Eurozone inflation rises", "EUR"))
+        self.assertTrue(news_mentions_currency("Bank of Japan policy", "JPY"))
+        self.assertTrue(news_mentions_currency("Gold prices advance", "XAU"))
+        self.assertFalse(news_mentions_currency("FedEx expands routes", "USD"))
+
+
+if __name__ == "__main__":
+    unittest.main()

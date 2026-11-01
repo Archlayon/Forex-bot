@@ -1,0 +1,108 @@
+import os
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+
+import json
+import MetaTrader5 as mt5
+import pandas as pd
+import backtrader as bt
+
+def run_backtest(pfast, pslow):
+    # 1. Initialize MT5 and fetch data
+    if not mt5.initialize():
+        print("initialize() failed")
+        return None
+
+    symbol = "EURUSD"
+    timeframe = mt5.TIMEFRAME_H1
+    num_bars = 1000
+    rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, num_bars)
+    mt5.shutdown()
+
+    # Convert to Pandas DataFrame
+    df = pd.DataFrame(rates)
+    df['time'] = pd.to_datetime(df['time'], unit='s')
+    df = df.set_index('time')
+    df = df[['open', 'high', 'low', 'close', 'tick_volume']]
+    df = df.rename(columns={'tick_volume': 'volume'})
+
+    # 2. Define Strategy with dynamic parameters
+    class SmaCross(bt.Strategy):
+        params = (('pfast', pfast), ('pslow', pslow),)
+
+        def __init__(self):
+            sma1 = bt.indicators.SMA(period=self.params.pfast)
+            sma2 = bt.indicators.SMA(period=self.params.pslow)
+            self.crossover = bt.indicators.CrossOver(sma1, sma2)
+
+        def next(self):
+            if not self.position:
+                if self.crossover > 0:
+                    self.buy()
+            elif self.crossover < 0:
+                self.close()
+
+    # 3. Run Cerebro
+    cerebro = bt.Cerebro()
+    cerebro.addstrategy(SmaCross)
+
+    data = bt.feeds.PandasData(dataname=df)
+    cerebro.adddata(data)
+
+    cerebro.broker.setcash(10000.0)
+    starting_value = cerebro.broker.getvalue()
+    
+    cerebro.run()
+    
+    final_value = cerebro.broker.getvalue()
+    return final_value
+
+# 4. Automated Optimization Loop with Feedback Export
+if __name__ == "__main__":
+    print("Starting Strategy Optimization Loop...\n")
+    
+    # Define ranges to test
+    fast_periods = [5, 10, 15]
+    slow_periods = [25, 30, 40, 50]
+    
+    best_result = -1
+    best_params = None
+    
+    results_log = []
+
+    for pfast in fast_periods:
+        for pslow in slow_periods:
+            if pfast >= pslow:
+                continue # Fast period must be less than slow period
+                
+            print(f"Testing Fast MA: {pfast}, Slow MA: {pslow}...")
+            final_val = run_backtest(pfast, pslow)
+            
+            if final_val is not None:
+                profit_loss = final_val - 10000.0
+                results_log.append({
+                    "pfast": pfast, 
+                    "pslow": pslow, 
+                    "final_value": final_val, 
+                    "profit": profit_loss
+                })
+                print(f" -> Final Value: {final_val:.2f} (P/L: {profit_loss:.2f})")
+                
+                if final_val > best_result:
+                    best_result = final_val
+                    best_params = (pfast, pslow)
+
+    print("\n--- Optimization Complete ---")
+    print(f"Best Parameters Found: Fast MA = {best_params[0]}, Slow MA = {best_params[1]}")
+    print(f"Best Final Portfolio Value: {best_result:.2f}")
+
+    # Export feedback log for AI evaluation
+    feedback_data = {
+        "best_params": {"pfast": best_params[0], "pslow": best_params[1]},
+        "best_final_value": best_result,
+        "results_history": results_log
+    }
+
+    with open("strategy_feedback.json", "w") as f:
+        json.dump(feedback_data, f, indent=4)
+
+    print("\nResults successfully saved to 'strategy_feedback.json'!")
