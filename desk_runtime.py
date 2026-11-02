@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 from typing import Callable, Protocol, Sequence, runtime_checkable
 
+from agent_debate import DebateVerdict, debate_signal, compute_dynamic_confluence
 from desk_agents import (
     PAIR_CURRENCIES,
     CalendarEvent,
@@ -33,9 +34,24 @@ from desk_backtest import (
     run_portfolio_validation,
     run_strategy_validation,
 )
-from desk_journal import DemoTradeJournal
+from desk_journal import DemoTradeJournal, TradeMemoryReview
 from desk_learning import TradePathMetrics, TradeTick, analyze_trade_path
-from desk_paths import STATE_PATH, ensure_user_data_directory, migrate_legacy_state
+from desk_projection import TradeProjection, project_trade
+from desk_trade_review import TradeReview, review_completed_trade
+from desk_learned_setups import LearnedSetupsStore
+from desk_blocked_trades import BlockedTradeStore
+from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
+from local_llm_trader import LLMTradeDecision, LocalLLMTrader
+from desk_paths import (
+    STATE_PATH,
+    KILL_SWITCH_PATH,
+    STRATEGY_SELECTION_PATH,
+    ensure_user_data_directory,
+    migrate_legacy_state,
+)
+from desk_kill_switch import PortfolioKillSwitch
+from desk_kronos import KronosAdapter
+from desk_strategy_selection import StrategySelectionStore
 from mt5_demo import (
     DESK_MAGIC,
     AccountSnapshot,
@@ -46,8 +62,47 @@ from mt5_demo import (
 )
 
 
+
+
+@dataclass(frozen=True)
+class StrategyLabResult:
+    symbol: str
+    report_text: str
+    report: object
+    candles: tuple
+
+
+@dataclass(frozen=True)
+class StrategySweepResult:
+    symbol: str
+    scores: tuple
+    best_strategy_id: str | None
+
+
+def latest_completed_bar_timestamp(candles: tuple) -> int | None:
+    if not candles:
+        return None
+    return max(c.timestamp for c in candles)
+
 SYMBOLS = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
 MAX_OPEN_DESK_POSITIONS = 3
+
+
+@dataclass(frozen=True)
+class DeskLiveQuote:
+    account: Any = None
+    quotes: tuple = ()
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class DeskPairQuote:
+    symbol: str
+    bid: float
+    ask: float
+    spread: float | None
+    timestamp: int
+    positions: tuple = ()
 
 
 class DeskGateway(Protocol):
@@ -178,6 +233,11 @@ class PairAgentReport:
     lot_preview: float | None
     lot_note: str
     action: str
+    memory_review: TradeMemoryReview | None = None
+    trader_decision: LLMTradeDecision | None = None
+    trade_projection: TradeProjection | None = None
+    llm_advisory: LocalLLMAdvisory | None = None
+    agent_verdict: DebateVerdict | None = None
 
 
 @dataclass(frozen=True)
@@ -386,15 +446,31 @@ class DeskAgentCoordinator:
         calendar_agent: CalendarProvider | None = None,
         journal: DemoTradeJournal | None = None,
         state_path: Path | None = None,
+        kill_switch_path: Path | None = None,
+        enable_kronos: bool | None = None,
+        kronos_adapter: KronosAdapter | None = None,
+        strategy_selection_path: Path | None = None,
+        local_llm_reviewer: LocalLLMReviewer | None = None,
+        local_llm_trader: LocalLLMTrader | None = None,
     ):
         self.gateway = gateway or MT5DemoGateway()
         self.news_agent = news_agent or NewsResearchAgent()
         self.calendar_agent = calendar_agent or FinanceCalendarAgent()
         self.journal = journal or DemoTradeJournal()
         self.pair_agents = {symbol: PairResearchAgent() for symbol in SYMBOLS}
-        self.challenge_agent = ChallengeAgent()
+        self.challenge_agent = ChallengeAgent(
+            local_llm_reviewer=local_llm_reviewer,
+            blocked_trades_store=BlockedTradeStore.load(),
+        )
         self.scenario_agent = ScenarioAgent()
         self.daily_guard = DailyLossGuard(state_path)
+        if kill_switch_path is None and state_path is not None:
+            kill_switch_path = state_path.with_name("portfolio_kill_switch.json")
+        self.portfolio_kill_switch = PortfolioKillSwitch(kill_switch_path)
+        self.local_llm_reviewer = local_llm_reviewer or LocalLLMReviewer()
+        self.local_llm_trader = local_llm_trader or LocalLLMTrader()
+        self.learned_setups = LearnedSetupsStore.load()
+        self.blocked_trades = self.challenge_agent.blocked_trades_store
 
     def run_backtest(
         self,
@@ -715,6 +791,8 @@ class DeskAgentCoordinator:
 
         reports = []
         for pair in broker.pairs:
+            trade_projection = None
+            trader_decision = None
             pair_agent = self.pair_agents.get(pair.requested_symbol)
             if pair_agent is None:
                 pair_agent = PairResearchAgent()
@@ -737,6 +815,57 @@ class DeskAgentCoordinator:
                 data_available=pair.error is None,
             )
             simulation = self.scenario_agent.simulate(pair.candles, matched_news)
+
+            # Local LLM trader decision + advisory
+            trader_decision = None
+            llm_advisory = None
+            if self.local_llm_trader.enabled and analysis.signal in {"BUY", "SELL"}:
+                try:
+                    trader_context = TraderContext(
+                        symbol=pair.requested_symbol,
+                        candles_by_timeframe=pair.candles_by_timeframe,
+                        positions=tuple(p for p in pair.positions if p.magic == DESK_MAGIC),
+                        account_equity=broker.account.equity,
+                        account_balance=broker.account.balance,
+                        spread_points=pair.spread,
+                        atr_points=analysis.atr,
+                        h1_bias="UP" if analysis.fast_sma and analysis.slow_sma and analysis.fast_sma > analysis.slow_sma else "DOWN",
+                        m15_bias="UP" if analysis.fast_sma and analysis.slow_sma and analysis.fast_sma > analysis.slow_sma else "DOWN",
+                        m5_crossover="UP",
+                        confluence_score=analysis.confluence_score,
+                        news_headlines=tuple(h.headline for h in matched_news),
+                        strategy_id=analysis.strategy_id,
+                        fast_sma_period=FAST_PERIOD,
+                        slow_sma_period=SLOW_PERIOD,
+                        stop_atr_multiplier=STOP_ATR_MULTIPLIER,
+                        max_open_positions=MAX_OPEN_DESK_POSITIONS,
+                        spread_max_atr_percent=15.0,
+                        confluence_threshold=0.50,
+                        min_confidence=50,
+                        risk_percent_per_trade=risk_percent,
+                    )
+                    trader_decision = self.local_llm_trader.decide(trader_context)
+                except Exception:
+                    trader_decision = None
+
+            # Local LLM shadow advisory (always runs for context)
+            try:
+                setup = {
+                    "symbol": pair.requested_symbol,
+                    "signal": analysis.signal,
+                    "strategy": analysis.strategy_id,
+                    "session": analysis.session,
+                    "regime": analysis.market_regime if hasattr(analysis, "market_regime") else "UNKNOWN",
+                    "confluence": analysis.confluence_score,
+                    "memory": "No comparable setups stored.",
+                    "deterministic_risk_veto": not challenge.approved,
+                    "research_summary": analysis.reason,
+                    "timeframe_context": "; ".join(analysis.timeframe_status),
+                }
+                llm_advisory = self.local_llm_reviewer.review(setup, purpose="setup")
+            except Exception:
+                llm_advisory = None
+
             lot_preview = None
             lot_note = "Lot sizing unavailable until MT5 symbol specifications are loaded."
             if analysis.stop_distance is not None:
@@ -746,6 +875,27 @@ class DeskAgentCoordinator:
                     risk_percent,
                     analysis.stop_distance,
                 )
+
+            # Agent debate with dynamic confluence threshold
+            agent_verdict = None
+            if analysis.signal in {"BUY", "SELL"}:
+                try:
+                    # Compute dynamic confluence based on recent performance
+                    # Use a simple heuristic: if daily guard is near limit, tighten
+                    dynamic_min_confluence = compute_dynamic_confluence(
+                        recent_win_rate=None,  # Will be populated from trade history
+                        recent_drawdown_r=None,  # Will be populated from equity curve
+                    )
+                    agent_verdict = debate_signal(
+                        analysis.signal,
+                        analysis.confluence_score or 0.0,
+                        challenge.approved and lot_preview is not None,
+                        strategy_id=analysis.strategy_id,
+                        risk_reason="; ".join(challenge.reasons) or None,
+                        min_confluence=dynamic_min_confluence,
+                    )
+                except Exception:
+                    agent_verdict = None
 
             action = risk_actions.get(pair.requested_symbol, "No action.")
             if analysis.signal in {"BUY", "SELL"}:
@@ -813,15 +963,49 @@ class DeskAgentCoordinator:
                         action = "Automation stopped before submitting this entry."
                     elif not challenge.approved:
                         action = "BLOCKED: " + "; ".join(challenge.reasons)
+                    elif agent_verdict is not None and not agent_verdict.approved:
+                        action = (
+                            "BLOCKED: agent debate rejected the signal ("
+                            + agent_verdict.rationale
+                            + ")"
+                        )
+                    elif trader_decision is not None and trader_decision.action == "WAIT":
+                        action = (
+                            "BLOCKED: local LLM trader recommends WAIT. "
+                            + trader_decision.reasoning
+                        )
+                    elif (
+                        trader_decision is not None
+                        and trader_decision.action in {"BUY", "SELL"}
+                        and trader_decision.action != analysis.signal
+                    ):
+                        action = (
+                            f"BLOCKED: local LLM trader recommends "
+                            f"{trader_decision.action} but analysis signal is "
+                            f"{analysis.signal}. {trader_decision.reasoning}"
+                        )
                     elif lot_preview is None:
                         action = f"BLOCKED: {lot_note}"
                     else:
+                        # Use trader's risk params if auto-execute, otherwise desk defaults
+                        trader_risk = (
+                            trader_decision.risk_percent
+                            if trader_decision is not None
+                            and self.local_llm_trader.auto_execute
+                            else risk_percent
+                        )
+                        trader_rr = (
+                            trader_decision.reward_risk
+                            if trader_decision is not None
+                            and self.local_llm_trader.auto_execute
+                            else reward_risk
+                        )
                         action = self._place_order(
                             pair,
                             analysis,
                             broker.account,
-                            risk_percent=risk_percent,
-                            reward_risk=reward_risk,
+                            risk_percent=trader_risk,
+                            reward_risk=trader_rr,
                             allow_live_orders=allow_live_orders,
                         )
                         if "filled;" in action:
@@ -879,6 +1063,30 @@ class DeskAgentCoordinator:
                                         " Learning review warning: order was filled, "
                                         f"but its decision context could not be saved ({error})."
                                     )
+                                # Generate trade projection for the filled order
+                                try:
+                                    m5_candles = pair.candles_by_timeframe.get("M5", ())
+                                    ref_price = (
+                                        pair.ask
+                                        if analysis.signal == "BUY"
+                                        else pair.bid
+                                    )
+                                    if ref_price is not None and analysis.stop_distance is not None:
+                                        trade_projection = project_trade(
+                                            symbol=pair.requested_symbol,
+                                            side=analysis.signal,
+                                            strategy_id=analysis.strategy_id,
+                                            strategy_label=STRATEGY_LABELS.get(
+                                                analysis.strategy_id, analysis.strategy_id
+                                            ),
+                                            entry_price=ref_price,
+                                            stop_distance=analysis.stop_distance,
+                                            reward_risk=trader_rr,
+                                            candles=m5_candles,
+                                            entry_time=int(time.time()),
+                                        )
+                                except Exception:
+                                    trade_projection = None
                         open_position_count += 1
             if analysis.signal in {"BUY", "SELL"}:
                 self.journal.record_decision(
@@ -900,6 +1108,11 @@ class DeskAgentCoordinator:
                     lot_preview=lot_preview,
                     lot_note=lot_note,
                     action=action,
+                    memory_review=None,
+                    trader_decision=trader_decision,
+                    trade_projection=trade_projection,
+                    llm_advisory=llm_advisory,
+                    agent_verdict=agent_verdict,
                 )
             )
 

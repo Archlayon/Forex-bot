@@ -7,6 +7,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Generator, Sequence
 
@@ -97,6 +98,34 @@ class TradeLearningReport:
     net_pnl: float
     patterns: tuple[TradePattern, ...]
     recent_trades: tuple[CompletedTradeReview, ...]
+
+
+@dataclass(frozen=True)
+class TradeReflection:
+    account_login: int
+    position_id: int
+    symbol: str
+    side: str
+    strategy_id: str
+    session: str
+    market_regime: str
+    high_impact_event: bool
+    net_pnl: float
+    actual_net_r: float | None
+    closed_at: int
+    reflection: str
+
+
+@dataclass(frozen=True)
+class TradeMemoryReview:
+    similar_positions: int = 0
+    scored_positions: int = 0
+    wins: int = 0
+    losses: int = 0
+    net_r: float = 0.0
+    average_net_r: float | None = None
+    blocks_entry: bool = False
+    message: str = "No comparable completed setups are stored in local memory."
 
 
 class DemoTradeJournal:
@@ -279,8 +308,46 @@ class DemoTradeJournal:
                 """
             )
             connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS trade_reflections (
+                    account_login INTEGER NOT NULL,
+                    position_id INTEGER NOT NULL,
+                    symbol TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL,
+                    strategy_version TEXT NOT NULL,
+                    session TEXT NOT NULL,
+                    market_regime TEXT NOT NULL,
+                    high_impact_event INTEGER NOT NULL,
+                    net_pnl REAL NOT NULL,
+                    actual_net_r REAL,
+                    closed_at INTEGER NOT NULL,
+                    reflection TEXT NOT NULL,
+                    PRIMARY KEY (account_login, position_id)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_journal_notes (
+                    journal_date TEXT PRIMARY KEY,
+                    note TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
+            connection.execute(
                 "CREATE INDEX IF NOT EXISTS journal_events_timestamp "
                 "ON journal_events(timestamp DESC, id DESC)"
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS trade_reflections_memory_lookup
+                ON trade_reflections(
+                    account_login, symbol, strategy_id, side, market_regime,
+                    session, high_impact_event, closed_at DESC
+                )
+                """
             )
 
     @contextmanager
@@ -387,9 +454,16 @@ class DemoTradeJournal:
                 ),
             )
 
-    def learning_report(self, limit: int = 25) -> TradeLearningReport:
+    def learning_report(
+        self,
+        limit: int = 25,
+        *,
+        account_login: int | None = None,
+    ) -> TradeLearningReport:
         if not 1 <= limit <= 100:
             raise ValueError("Learning report limit must be between 1 and 100.")
+        if account_login is not None and account_login <= 0:
+            raise ValueError("Learning report account login must be positive.")
         with self._connect() as connection:
             groups = connection.execute(
                 """
@@ -420,6 +494,7 @@ class DemoTradeJournal:
                                THEN volume ELSE 0 END), 0)
                 FROM journal_events p
                 WHERE p.kind = 'deal' AND p.position_id IS NOT NULL AND p.position_id > 0
+                  AND (? IS NULL OR p.account_login = ?)
                 GROUP BY p.account_login, p.position_id, p.symbol
                 HAVING SUM(CASE WHEN p.action = 'MT5 deal IN' THEN p.volume ELSE 0 END) > 0
                    AND SUM(CASE WHEN action IN
@@ -427,7 +502,8 @@ class DemoTradeJournal:
                        THEN volume ELSE 0 END)
                        >= SUM(CASE WHEN action = 'MT5 deal IN' THEN volume ELSE 0 END) - 0.00000001
                 ORDER BY MAX(p.timestamp) DESC
-                """
+                """,
+                (account_login, account_login),
             ).fetchall()
             contexts = {
                 (int(account_login), int(order_ticket)): context_json
@@ -555,6 +631,268 @@ class DemoTradeJournal:
             net_pnl=sum(trade.net_pnl for trade in reviews),
             patterns=patterns,
             recent_trades=reviews[:limit],
+        )
+
+    def reflect_completed_trades(self, account_login: int) -> int:
+        if account_login <= 0:
+            raise ValueError("A verified account login is required for trade reflection.")
+        report = self.learning_report(limit=100, account_login=account_login)
+        reflected = 0
+        with self._connect() as connection:
+            for trade in report.recent_trades:
+                try:
+                    context = json.loads(trade.decision_context)
+                except json.JSONDecodeError:
+                    context = {}
+                if not isinstance(context, dict):
+                    context = {}
+                strategy_id = context.get("strategy_id")
+                strategy_version = context.get("strategy_version")
+                session = context.get("session")
+                market_regime = context.get("market_regime")
+                high_impact_event = context.get("high_impact_event")
+                strategy_id = strategy_id if isinstance(strategy_id, str) else ""
+                strategy_version = (
+                    strategy_version if isinstance(strategy_version, str) else ""
+                )
+                session = session if isinstance(session, str) else ""
+                market_regime = market_regime if isinstance(market_regime, str) else ""
+                high_impact_event = high_impact_event is True
+                outcome = (
+                    "positive"
+                    if trade.net_pnl > 0
+                    else "negative"
+                    if trade.net_pnl < 0
+                    else "breakeven"
+                )
+                details = [
+                    f"Observed {outcome} net P/L {trade.net_pnl:+.2f}",
+                    f"exit reason: {trade.exit_reasons}",
+                ]
+                if strategy_id:
+                    details.append(f"strategy: {strategy_id}")
+                if trade.actual_net_r is not None:
+                    details.append(f"realized result: {trade.actual_net_r:+.2f}R")
+                rationale = context.get("rationale")
+                if isinstance(rationale, str) and rationale:
+                    details.append(f"entry rationale: {rationale}")
+                challenge_reasons = context.get("challenge_reasons")
+                if isinstance(challenge_reasons, (list, tuple)):
+                    notes = [
+                        item for item in challenge_reasons if isinstance(item, str) and item
+                    ]
+                    if notes:
+                        details.append("entry challenge notes: " + ", ".join(notes))
+                if high_impact_event:
+                    event_names = context.get("relevant_high_impact_events")
+                    if isinstance(event_names, (list, tuple)):
+                        names = [
+                            item for item in event_names if isinstance(item, str) and item
+                        ]
+                        if names:
+                            details.append("relevant high-impact events: " + ", ".join(names))
+                        else:
+                            details.append("entry context included a relevant high-impact event")
+                    else:
+                        details.append("entry context included a relevant high-impact event")
+                committee = context.get("agent_committee")
+                if isinstance(committee, str) and committee:
+                    details.append(f"committee review: {committee}")
+                if session or market_regime:
+                    details.append(
+                        f"market tags: session={session or 'unknown'}, "
+                        f"regime={market_regime or 'unknown'}"
+                    )
+                if trade.mfe_r is not None and trade.mae_r is not None:
+                    details.append(
+                        f"observed path MFE {trade.mfe_r:+.2f}R / MAE {trade.mae_r:+.2f}R"
+                    )
+                reflection = (
+                    "; ".join(details)
+                    + ". Observation only; a single trade does not establish causation."
+                )
+                cursor = connection.execute(
+                    """
+                    INSERT INTO trade_reflections
+                        (account_login, position_id, symbol, side, strategy_id,
+                         strategy_version, session, market_regime, high_impact_event,
+                         net_pnl, actual_net_r, closed_at, reflection)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(account_login, position_id) DO UPDATE SET
+                        strategy_id = excluded.strategy_id,
+                        strategy_version = excluded.strategy_version,
+                        session = excluded.session,
+                        market_regime = excluded.market_regime,
+                        high_impact_event = excluded.high_impact_event,
+                        net_pnl = excluded.net_pnl,
+                        actual_net_r = COALESCE(
+                            excluded.actual_net_r, trade_reflections.actual_net_r
+                        ),
+                        closed_at = excluded.closed_at,
+                        reflection = excluded.reflection
+                    WHERE strategy_id IS NOT excluded.strategy_id
+                       OR strategy_version IS NOT excluded.strategy_version
+                       OR session IS NOT excluded.session
+                       OR market_regime IS NOT excluded.market_regime
+                       OR high_impact_event IS NOT excluded.high_impact_event
+                       OR net_pnl IS NOT excluded.net_pnl
+                       OR actual_net_r IS NOT COALESCE(
+                           excluded.actual_net_r, trade_reflections.actual_net_r
+                       )
+                       OR closed_at IS NOT excluded.closed_at
+                       OR reflection IS NOT excluded.reflection
+                    """,
+                    (
+                        account_login,
+                        trade.position_id,
+                        trade.symbol,
+                        trade.side,
+                        strategy_id,
+                        strategy_version,
+                        session,
+                        market_regime,
+                        int(high_impact_event),
+                        trade.net_pnl,
+                        trade.actual_net_r,
+                        trade.closed_at,
+                        reflection,
+                    ),
+                )
+                reflected += cursor.rowcount > 0
+        return reflected
+
+    def review_trade_memory(
+        self,
+        *,
+        account_login: int,
+        symbol: str,
+        side: str,
+        strategy_id: str,
+        strategy_version: str,
+        session: str,
+        market_regime: str,
+        high_impact_event: bool,
+        limit: int = 10,
+    ) -> TradeMemoryReview:
+        if account_login <= 0:
+            raise ValueError("A verified account login is required for memory lookup.")
+        if not symbol or side not in {"BUY", "SELL"} or not strategy_id:
+            raise ValueError("Memory lookup requires a symbol, strategy, and directional signal.")
+        if not 1 <= limit <= 20:
+            raise ValueError("Memory lookup limit must be between 1 and 20.")
+        if not market_regime:
+            return TradeMemoryReview()
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT actual_net_r, net_pnl, session, high_impact_event, reflection
+                FROM trade_reflections
+                WHERE account_login = ?
+                  AND symbol = ?
+                  AND side = ?
+                  AND strategy_id = ?
+                  AND strategy_version = ?
+                  AND market_regime = ?
+                ORDER BY (session = ?) DESC,
+                         (high_impact_event = ?) DESC,
+                         closed_at DESC
+                LIMIT ?
+                """,
+                (
+                    account_login,
+                    symbol,
+                    side,
+                    strategy_id,
+                    strategy_version,
+                    market_regime,
+                    session,
+                    int(high_impact_event),
+                    limit,
+                ),
+            ).fetchall()
+        scored = [
+            float(row[0])
+            for row in rows
+            if row[0] is not None and math.isfinite(float(row[0]))
+        ]
+        if not scored:
+            if not rows:
+                return TradeMemoryReview()
+            return TradeMemoryReview(
+                similar_positions=len(rows),
+                message=(
+                    f"Found {len(rows)} similar completed setup(s), but none have "
+                    "a verified net-R result; memory remains advisory."
+                ),
+            )
+        losses = sum(value < 0 for value in scored)
+        wins = sum(value > 0 for value in scored)
+        net_r = sum(scored)
+        average_net_r = net_r / len(scored)
+        blocks_entry = (
+            len(scored) >= 5
+            and losses / len(scored) >= 0.8
+            and net_r < 0
+        )
+        verdict = (
+            "Memory critic veto: at least five same-pair, same-strategy, same-side "
+            "and same-regime outcomes show >=80% losses and negative total R."
+            if blocks_entry
+            else "Memory is advisory; the evidence threshold for a veto was not met."
+        )
+        return TradeMemoryReview(
+            similar_positions=len(rows),
+            scored_positions=len(scored),
+            wins=wins,
+            losses=losses,
+            net_r=net_r,
+            average_net_r=average_net_r,
+            blocks_entry=blocks_entry,
+            message=(
+                f"{len(scored)} scored similar setup(s): {wins} wins / {losses} losses, "
+                f"net {net_r:+.2f}R, average {average_net_r:+.2f}R. {verdict}"
+            ),
+        )
+
+    def recent_trade_reflections(
+        self,
+        limit: int = 20,
+        *,
+        account_login: int | None = None,
+    ) -> tuple[TradeReflection, ...]:
+        if not 1 <= limit <= 100:
+            raise ValueError("Trade-reflection limit must be between 1 and 100.")
+        if account_login is not None and account_login <= 0:
+            raise ValueError("Trade-reflection account login must be positive.")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT account_login, position_id, symbol, side, strategy_id, session,
+                       market_regime, high_impact_event, net_pnl, actual_net_r,
+                       closed_at, reflection
+                FROM trade_reflections
+                WHERE (? IS NULL OR account_login = ?)
+                ORDER BY closed_at DESC
+                LIMIT ?
+                """,
+                (account_login, account_login, limit),
+            ).fetchall()
+        return tuple(
+            TradeReflection(
+                account_login=int(row[0]),
+                position_id=int(row[1]),
+                symbol=str(row[2]),
+                side=str(row[3]),
+                strategy_id=str(row[4]),
+                session=str(row[5]),
+                market_regime=str(row[6]),
+                high_impact_event=bool(row[7]),
+                net_pnl=float(row[8]),
+                actual_net_r=float(row[9]) if row[9] is not None else None,
+                closed_at=int(row[10]),
+                reflection=str(row[11]),
+            )
+            for row in rows
         )
 
     def pending_path_reviews(
@@ -752,6 +1090,103 @@ class DemoTradeJournal:
             ).fetchall()
         return tuple(JournalEntry(*row) for row in rows)
 
+    def recent_deals_for_account(
+        self,
+        account_login: int,
+        *,
+        since_timestamp: int = 0,
+        limit: int = 100,
+    ) -> tuple[JournalEntry, ...]:
+        if account_login <= 0:
+            raise ValueError("A verified MT5 account login is required.")
+        if since_timestamp < 0:
+            raise ValueError("The deal-history start time cannot be negative.")
+        if not 1 <= limit <= 1000:
+            raise ValueError("Journal row limit must be between 1 and 1,000.")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT timestamp, kind, symbol, side, price, volume, pnl, signal,
+                       challenge, action, details
+                FROM journal_events
+                WHERE kind = 'deal'
+                  AND account_login = ?
+                  AND timestamp >= ?
+                  AND action IN ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+                """,
+                (account_login, since_timestamp, limit),
+            ).fetchall()
+        return tuple(JournalEntry(*row) for row in rows)
+
+    @staticmethod
+    def _validated_journal_date(journal_date: str) -> date:
+        try:
+            parsed = date.fromisoformat(journal_date)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Journal date must use YYYY-MM-DD format.") from error
+        if parsed.isoformat() != journal_date:
+            raise ValueError("Journal date must use YYYY-MM-DD format.")
+        return parsed
+
+    def daily_note(self, journal_date: str) -> str:
+        self._validated_journal_date(journal_date)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT note FROM daily_journal_notes WHERE journal_date = ?",
+                (journal_date,),
+            ).fetchone()
+        return str(row[0]) if row else ""
+
+    def save_daily_note(self, journal_date: str, note: str) -> None:
+        self._validated_journal_date(journal_date)
+        if not isinstance(note, str):
+            raise ValueError("Journal note must be text.")
+        if len(note) > 20_000:
+            raise ValueError("Journal note must be 20,000 characters or fewer.")
+        with self._connect() as connection:
+            if not note.strip():
+                connection.execute(
+                    "DELETE FROM daily_journal_notes WHERE journal_date = ?",
+                    (journal_date,),
+                )
+                return
+            connection.execute(
+                """
+                INSERT INTO daily_journal_notes (journal_date, note, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(journal_date) DO UPDATE SET
+                    note = excluded.note,
+                    updated_at = excluded.updated_at
+                """,
+                (journal_date, note, int(time.time())),
+            )
+
+    def daily_pnl_for_month(self, year: int, month: int) -> dict[int, float]:
+        try:
+            month_start = datetime(year, month, 1, tzinfo=timezone.utc)
+        except ValueError as error:
+            raise ValueError("A valid calendar year and month are required.") from error
+        if month == 12:
+            next_month = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
+        else:
+            next_month = datetime(year, month + 1, 1, tzinfo=timezone.utc)
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT date(timestamp, 'unixepoch'), COALESCE(SUM(pnl), 0)
+                FROM journal_events
+                WHERE kind = 'deal'
+                  AND action IN ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                  AND timestamp >= ?
+                  AND timestamp < ?
+                GROUP BY date(timestamp, 'unixepoch')
+                """,
+                (int(month_start.timestamp()), int(next_month.timestamp())),
+            ).fetchall()
+        return {int(str(day).rsplit("-", 1)[1]): float(pnl) for day, pnl in rows}
+
     def summary(self, day_start_timestamp: int) -> JournalSummary:
         with self._connect() as connection:
             row = connection.execute(
@@ -802,6 +1237,46 @@ class DemoTradeJournal:
             total_net=float(row[3]),
             average_net=float(row[4]),
         )
+
+    def consecutive_losses(self, account_login: int, limit: int = 3) -> int:
+        if account_login <= 0:
+            raise ValueError("A valid MT5 account login is required.")
+        if not 1 <= limit <= 100:
+            raise ValueError("Loss-streak lookback must be between 1 and 100 positions.")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                WITH position_totals AS (
+                    SELECT position_id, symbol,
+                           SUM(pnl) AS net_pnl,
+                           SUM(CASE WHEN action = 'MT5 deal IN' THEN volume ELSE 0 END)
+                               AS entry_volume,
+                           SUM(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN volume ELSE 0 END) AS exit_volume,
+                           MAX(timestamp) AS closed_at
+                    FROM journal_events
+                    WHERE kind = 'deal'
+                      AND account_login = ?
+                      AND position_id IS NOT NULL
+                      AND position_id > 0
+                    GROUP BY position_id, symbol
+                    HAVING entry_volume > 0
+                       AND exit_volume >= entry_volume - 0.00000001
+                )
+                SELECT net_pnl
+                FROM position_totals
+                ORDER BY closed_at DESC, position_id DESC
+                LIMIT ?
+                """,
+                (account_login, limit),
+            ).fetchall()
+        streak = 0
+        for (net_pnl,) in rows:
+            if float(net_pnl) >= 0:
+                break
+            streak += 1
+        return streak
 
     def daily_net_history(
         self,

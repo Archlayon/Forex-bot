@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from calendar import month_name, monthrange
+from datetime import date, datetime, timezone
 from tkinter import ttk
 import tkinter as tk
 from typing import Protocol
 
-from desk_journal import TradeLearningReport
+from desk_journal import TradeLearningReport, TradeReflection
 from desk_runtime import DeskCycle
 from mt5_demo import DESK_MAGIC
 from native_desk_theme import COLORS
@@ -16,14 +17,34 @@ from native_desk_theme import COLORS
 class LearningJournal(Protocol):
     def learning_report(self) -> TradeLearningReport: ...
 
+    def recent_trade_reflections(
+        self,
+        limit: int = 20,
+        *,
+        account_login: int | None = None,
+    ) -> tuple[TradeReflection, ...]: ...
+
+
+class DailyJournal(Protocol):
+    def daily_note(self, journal_date: str) -> str: ...
+
+    def save_daily_note(self, journal_date: str, note: str) -> None: ...
+
+    def daily_pnl_for_month(self, year: int, month: int) -> dict[int, float]: ...
+
 
 class LearningCoordinator(Protocol):
     journal: LearningJournal
 
 
+class DailyJournalCoordinator(Protocol):
+    journal: DailyJournal
+
+
 class LearningPageHost(Protocol):
     coordinator: LearningCoordinator
     last_cycle: DeskCycle | None
+    learning_llm_review_status: tk.StringVar
     risk_percent: tk.StringVar
     reward_risk: tk.StringVar
     daily_loss_limit: tk.StringVar
@@ -32,7 +53,22 @@ class LearningPageHost(Protocol):
 
     def refresh(self) -> None: ...
 
+    def review_learning_memory(self) -> None: ...
+
     def reset_overall_baseline(self) -> None: ...
+
+    def _open_journal(self) -> None: ...
+
+    def _page_title(self, parent: tk.Misc, title: str, subtitle: str) -> None: ...
+
+    @staticmethod
+    def _card(parent: tk.Misc, title: str | None = None) -> tk.Frame: ...
+
+
+class DailyJournalPageHost(Protocol):
+    coordinator: DailyJournalCoordinator
+
+    def refresh(self) -> None: ...
 
     def _open_journal(self) -> None: ...
 
@@ -56,6 +92,180 @@ def configure_pnl_tags(table: ttk.Treeview) -> None:
     table.tag_configure("pnl_even", foreground=COLORS["text"])
 
 
+def build_daily_journal_page(desk: DailyJournalPageHost, parent: tk.Misc) -> None:
+    desk._page_title(
+        parent,
+        "Daily Journal",
+        "Write a private daily review beside your synced realized P&L. Journal dates and the P&L calendar use UTC.",
+    )
+    toolbar = tk.Frame(parent, bg=COLORS["background"])
+    toolbar.pack(fill="x", pady=(0, 8))
+    ttk.Button(toolbar, text="Refresh account data", command=desk.refresh).pack(side="left")
+    ttk.Button(toolbar, text="Synced trade history", command=desk._open_journal).pack(
+        side="left", padx=6
+    )
+
+    card = desk._card(parent, "MONTHLY REALIZED P&L · UTC")
+    card.pack(fill="x", pady=(0, 8))
+    calendar_header = tk.Frame(card, bg=COLORS["panel"])
+    calendar_header.pack(fill="x", padx=10, pady=(7, 4))
+    month_state = [date.today().year, date.today().month]
+    month_label = tk.Label(
+        calendar_header,
+        bg=COLORS["panel"],
+        fg=COLORS["text"],
+        font=("Segoe UI", 10, "bold"),
+    )
+    month_label.pack(side="left", expand=True)
+    pnl_label = tk.Label(
+        calendar_header,
+        bg=COLORS["panel"],
+        fg=COLORS["muted"],
+        font=("Segoe UI", 9, "bold"),
+    )
+    pnl_label.pack(side="right", padx=(0, 8))
+    calendar_grid = tk.Frame(card, bg=COLORS["panel"])
+    calendar_grid.pack(fill="x", padx=8, pady=(0, 8))
+    for column, weekday in enumerate(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")):
+        calendar_grid.grid_columnconfigure(column, weight=1)
+        tk.Label(
+            calendar_grid,
+            text=weekday,
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8, "bold"),
+        ).grid(row=0, column=column, sticky="ew", padx=2, pady=2)
+    selected_date = [date.today()]
+    day_buttons: dict[int, tk.Button] = {}
+    note_status = tk.StringVar(value="")
+    note_text = tk.Text(
+        parent,
+        height=8,
+        wrap="word",
+        bg=COLORS["panel"],
+        fg=COLORS["text"],
+        insertbackground=COLORS["text"],
+        relief="flat",
+        padx=10,
+        pady=8,
+        font=("Segoe UI", 9),
+    )
+    note_text.pack(fill="both", expand=True, pady=(0, 6))
+
+    def update_selection_style() -> None:
+        for day_number, button in day_buttons.items():
+            if day_number == selected_date[0].day:
+                button.configure(bg=COLORS["green_dim"], fg=COLORS["green"])
+            else:
+                pnl = pnl_values.get(day_number, 0.0)
+                color = (
+                    COLORS["green"]
+                    if pnl > 0
+                    else COLORS["red"]
+                    if pnl < 0
+                    else COLORS["text"]
+                )
+                button.configure(bg=COLORS["panel_alt"], fg=color)
+
+    pnl_values: dict[int, float] = {}
+
+    def select_day(day_number: int) -> None:
+        selected_date[0] = date(month_state[0], month_state[1], day_number)
+        note_text.delete("1.0", "end")
+        try:
+            note_text.insert("1.0", desk.coordinator.journal.daily_note(
+                selected_date[0].isoformat()
+            ))
+        except (OSError, sqlite3.Error, ValueError) as error:
+            note_status.set(f"Could not load this day's note: {error}")
+        else:
+            note_status.set(f"Notes for {selected_date[0].isoformat()}")
+        update_selection_style()
+
+    def render_calendar() -> None:
+        for widget in calendar_grid.grid_slaves():
+            if int(widget.grid_info()["row"]) > 0:
+                widget.destroy()
+        day_buttons.clear()
+        year, month = month_state
+        month_label.configure(text=f"{month_name[month]} {year}")
+        try:
+            pnl_values.clear()
+            pnl_values.update(desk.coordinator.journal.daily_pnl_for_month(year, month))
+        except (OSError, sqlite3.Error, ValueError) as error:
+            pnl_label.configure(text=f"P&L unavailable: {error}", fg=COLORS["red"])
+        else:
+            month_total = sum(pnl_values.values())
+            pnl_label.configure(
+                text=f"Month: {month_total:+.2f}",
+                fg=COLORS["green"] if month_total >= 0 else COLORS["red"],
+            )
+
+        first_weekday, day_count = monthrange(year, month)
+        for day_number in range(1, day_count + 1):
+            row, column = divmod(first_weekday + day_number - 1, 7)
+            daily_pnl = pnl_values.get(day_number, 0.0)
+            pnl_text = f"{daily_pnl:+.2f}" if daily_pnl else "—"
+            button = tk.Button(
+                calendar_grid,
+                text=f"{day_number}\n{pnl_text}",
+                command=lambda selected=day_number: select_day(selected),
+                bg=COLORS["panel_alt"],
+                fg=COLORS["text"],
+                activebackground=COLORS["green_dim"],
+                activeforeground=COLORS["green"],
+                relief="flat",
+                bd=0,
+                font=("Segoe UI", 8),
+                height=2,
+            )
+            button.grid(row=row + 1, column=column, sticky="nsew", padx=2, pady=2)
+            day_buttons[day_number] = button
+        if selected_date[0].year != year or selected_date[0].month != month:
+            selected_date[0] = date(year, month, 1)
+        select_day(selected_date[0].day)
+
+    def move_month(offset: int) -> None:
+        year, month = month_state
+        month_index = year * 12 + month - 1 + offset
+        month_state[:] = [month_index // 12, month_index % 12 + 1]
+        render_calendar()
+
+    ttk.Button(calendar_header, text="‹", width=3, command=lambda: move_month(-1)).pack(
+        side="left"
+    )
+    ttk.Button(calendar_header, text="›", width=3, command=lambda: move_month(1)).pack(
+        side="right"
+    )
+    render_calendar()
+
+    note_toolbar = tk.Frame(parent, bg=COLORS["background"])
+    note_toolbar.pack(fill="x")
+    ttk.Button(
+        note_toolbar,
+        text="Save daily note",
+        command=lambda: save_note(),
+    ).pack(side="left")
+    tk.Label(
+        note_toolbar,
+        textvariable=note_status,
+        bg=COLORS["background"],
+        fg=COLORS["muted"],
+        anchor="w",
+    ).pack(side="left", padx=10)
+
+    def save_note() -> None:
+        try:
+            desk.coordinator.journal.save_daily_note(
+                selected_date[0].isoformat(),
+                note_text.get("1.0", "end-1c"),
+            )
+        except (OSError, sqlite3.Error, ValueError) as error:
+            note_status.set(f"Could not save this day's note: {error}")
+            return
+        note_status.set(f"Saved notes for {selected_date[0].isoformat()}.")
+
+
 def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
     desk._page_title(
         parent,
@@ -67,6 +277,23 @@ def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
         text="Refresh trade history",
         command=desk.refresh,
     ).pack(anchor="w", pady=(0, 8))
+    llm_review_row = ttk.Frame(parent)
+    llm_review_row.pack(fill="x", pady=(0, 8))
+    ttk.Button(
+        llm_review_row,
+        text="Review recent trades with local model",
+        command=desk.review_learning_memory,
+    ).pack(side="left")
+    tk.Label(
+        llm_review_row,
+        textvariable=desk.learning_llm_review_status,
+        bg=COLORS["panel"],
+        fg=COLORS["muted"],
+        anchor="w",
+        justify="left",
+        wraplength=760,
+        padx=10,
+    ).pack(side="left", fill="x", expand=True)
     try:
         report = desk.coordinator.journal.learning_report()
     except (OSError, sqlite3.Error, ValueError) as error:
@@ -129,14 +356,67 @@ def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
         padx=12,
         pady=8,
     ).pack(fill="x")
+    memory_card = desk._card(parent, "LOCAL EPISODIC MEMORY · AUTOMATED TRADE REFLECTIONS")
+    memory_card.pack(fill="x", pady=(0, 8))
+    try:
+        reflections = desk.coordinator.journal.recent_trade_reflections(limit=10)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        memory_text = f"Trade reflections could not be loaded: {error}"
+        memory_color = COLORS["red"]
+    else:
+        memory_text = "\n".join(
+            f"Account {item.account_login} · {item.symbol} {item.side} · "
+            f"{item.strategy_id or 'unattributed strategy'} · "
+            f"{item.actual_net_r:+.2f}R"
+            f"{' · HIGH-IMPACT EVENT' if item.high_impact_event else ''}: "
+            f"{item.reflection}"
+            if item.actual_net_r is not None
+            else (
+                f"Account {item.account_login} · {item.symbol} {item.side} · "
+                f"{item.strategy_id or 'unattributed strategy'} · net {item.net_pnl:+.2f}: "
+                f"{item.reflection}"
+            )
+            for item in reflections
+        ) or "No completed trades have been reflected into local memory yet."
+        memory_color = COLORS["text"]
+    tk.Label(
+        memory_card,
+        text=memory_text,
+        bg=COLORS["panel"],
+        fg=memory_color,
+        anchor="w",
+        justify="left",
+        wraplength=950,
+        padx=12,
+        pady=8,
+    ).pack(fill="x")
     tk.Label(
         parent,
         text=(
-            "Learning is currently review-only: it groups realized position outcomes and captured entry context. "
+            "Optional local-model review uses only the current account's recent numeric "
+            "trade outcomes and market tags. It is separate from deterministic memory "
+            "and cannot change rankings, strategy rules, approvals, or orders."
+        ),
+        bg=COLORS["panel_alt"],
+        fg=COLORS["muted"],
+        anchor="w",
+        justify="left",
+        wraplength=950,
+        padx=12,
+        pady=8,
+    ).pack(fill="x", pady=(0, 8))
+    tk.Label(
+        parent,
+        text=(
+            "Completed positions receive deterministic, local post-trade reflections from recorded outcomes, exit reasons, "
+            "entry context, and tick-path metrics when available. Similarity recall uses account/pair/strategy/side/regime "
+            "and session/event tags in SQLite; it is structured memory, not a vector database or an LLM. "
+            "Five or more scored same-regime matches with at least 80% losses and negative total R trigger a memory-critic "
+            "veto for new entries. This conservative veto cannot open trades or alter strategy rules. "
             "Tick-path reviews report MFE/MAE and time-to-extremes when MT5 provides complete history. "
             "Alternative exits are hypothetical gross-R estimates that exclude costs and slippage; "
-            "partial or unavailable history is labeled and is not treated as complete evidence. "
-            "Small samples are descriptive, not proof of an edge. It does not change live rules. "
+            "partial or unavailable history is labeled and is not treated as scored evidence. "
+            "Small samples are descriptive, not proof of an edge. "
             "A proposed change must first pass the full-strategy chronological holdout and walk-forward validation, "
             "then be explicitly approved."
         ),

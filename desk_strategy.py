@@ -3,16 +3,177 @@ from __future__ import annotations
 from typing import Protocol, Sequence
 
 
-FAST_PERIOD = 10
-SLOW_PERIOD = 30
+FAST_PERIOD = 8
+SLOW_PERIOD = 25
 ATR_PERIOD = 14
-STOP_ATR_MULTIPLIER = 1.5
+STOP_ATR_MULTIPLIER = 1.0
+
+BASELINE_STRATEGY = "mtf_sma_baseline"
+STRATEGY_LIBRARY_VERSION = "v1"
+TREND_PULLBACK_STRATEGY = "trend_pullback"
+BREAKOUT_STRATEGY = "trend_breakout"
+MEAN_REVERSION_STRATEGY = "range_mean_reversion"
+HYBRID_STRATEGY = "regime_hybrid"
+STRATEGY_CANDIDATES = (
+    BASELINE_STRATEGY,
+    TREND_PULLBACK_STRATEGY,
+    BREAKOUT_STRATEGY,
+    MEAN_REVERSION_STRATEGY,
+    HYBRID_STRATEGY,
+)
+STRATEGY_LABELS = {
+    BASELINE_STRATEGY: "Multi-timeframe SMA baseline",
+    TREND_PULLBACK_STRATEGY: "Trend pullback recovery",
+    BREAKOUT_STRATEGY: "Trend range breakout",
+    MEAN_REVERSION_STRATEGY: "Range RSI mean reversion",
+    HYBRID_STRATEGY: "Regime-switching hybrid",
+}
 
 
 class CandleLike(Protocol):
-    high: float
-    low: float
-    close: float
+    @property
+    def high(self) -> float: ...
+
+    @property
+    def low(self) -> float: ...
+
+    @property
+    def close(self) -> float: ...
+
+
+def _rsi_at(values: Sequence[float], end: int, period: int = 14) -> float | None:
+    if period <= 0 or end < period or end >= len(values):
+        return None
+    changes = [
+        values[index] - values[index - 1]
+        for index in range(end - period + 1, end + 1)
+    ]
+    gains = sum(max(change, 0.0) for change in changes) / period
+    losses = sum(max(-change, 0.0) for change in changes) / period
+    if losses == 0:
+        return 100.0 if gains > 0 else 50.0
+    return 100 - 100 / (1 + gains / losses)
+
+
+def _fast_sma_recovery(values: Sequence[float], end: int) -> str | None:
+    if end <= 0:
+        return None
+    previous_average = sma_at(values, end - 1, FAST_PERIOD)
+    current_average = sma_at(values, end, FAST_PERIOD)
+    if previous_average is None or current_average is None:
+        return None
+    if values[end - 1] <= previous_average and values[end] > current_average:
+        return "BUY"
+    if values[end - 1] >= previous_average and values[end] < current_average:
+        return "SELL"
+    return None
+
+
+def strategy_signal(
+    strategy_id: str,
+    daily_bias: str,
+    h4_bias: str,
+    h1_bias: str,
+    m30_bias: str,
+    m15_bias: str,
+    m5_candles: Sequence[CandleLike],
+    m5_index: int,
+    *,
+    m5_closes: Sequence[float] | None = None,
+) -> str | None:
+    if strategy_id not in STRATEGY_CANDIDATES:
+        raise ValueError(f"Unknown strategy id: {strategy_id}")
+    if m5_index < 0 or m5_index >= len(m5_candles):
+        raise ValueError("M5 strategy index is outside the candle history.")
+
+    closes = m5_closes if m5_closes is not None else [bar.close for bar in m5_candles]
+    cross = crossover_direction(closes, m5_index)
+    baseline = multi_timeframe_signal(
+        daily_bias, h4_bias, h1_bias, m30_bias, m15_bias, cross or "NONE"
+    )
+
+    trend_biases = (daily_bias, h4_bias, h1_bias, m15_bias)
+    if (
+        strategy_id == BASELINE_STRATEGY
+        or (
+            strategy_id == HYBRID_STRATEGY
+            and daily_bias == h4_bias
+            and daily_bias in {"UP", "DOWN"}
+        )
+    ):
+        if strategy_id == BASELINE_STRATEGY:
+            return baseline
+        breakout = strategy_signal(
+            BREAKOUT_STRATEGY,
+            daily_bias,
+            h4_bias,
+            h1_bias,
+            m30_bias,
+            m15_bias,
+            m5_candles,
+            m5_index,
+            m5_closes=closes,
+        )
+        return breakout or strategy_signal(
+            TREND_PULLBACK_STRATEGY,
+            daily_bias,
+            h4_bias,
+            h1_bias,
+            m30_bias,
+            m15_bias,
+            m5_candles,
+            m5_index,
+            m5_closes=closes,
+        )
+
+    if strategy_id == TREND_PULLBACK_STRATEGY:
+        if (
+            daily_bias == h4_bias == h1_bias == m15_bias
+            and daily_bias in {"UP", "DOWN"}
+            and m30_bias in {daily_bias, "FLAT"}
+        ):
+            recovery = _fast_sma_recovery(closes, m5_index)
+            if recovery == "BUY" and daily_bias == "UP":
+                return "BUY"
+            if recovery == "SELL" and daily_bias == "DOWN":
+                return "SELL"
+        return None
+
+    if strategy_id == BREAKOUT_STRATEGY:
+        if (
+            len(set(trend_biases)) != 1
+            or daily_bias not in {"UP", "DOWN"}
+            or m30_bias not in {daily_bias, "FLAT"}
+            or m5_index < 20
+        ):
+            return None
+        prior = m5_candles[m5_index - 20 : m5_index]
+        if not prior:
+            return None
+        current = m5_candles[m5_index]
+        if daily_bias == "UP" and current.close > max(bar.high for bar in prior):
+            return "BUY"
+        if daily_bias == "DOWN" and current.close < min(bar.low for bar in prior):
+            return "SELL"
+        return None
+
+    if strategy_id == MEAN_REVERSION_STRATEGY or (
+        strategy_id == HYBRID_STRATEGY
+        and daily_bias == h4_bias == "FLAT"
+    ):
+        if daily_bias != "FLAT" or h4_bias != "FLAT" or m5_index < 15:
+            return None
+        current_rsi = _rsi_at(closes, m5_index)
+        previous_rsi = _rsi_at(closes, m5_index - 1)
+        if current_rsi is None or previous_rsi is None:
+            return None
+        if previous_rsi <= 30 and current_rsi > 30:
+            return "BUY"
+        if previous_rsi >= 70 and current_rsi < 70:
+            return "SELL"
+        return None
+
+    return None
 
 
 def sma_at(values: Sequence[float], end: int, period: int) -> float | None:
@@ -63,7 +224,12 @@ def crossover_direction(values: Sequence[float], end: int) -> str:
     slow_now = sma_at(values, end, SLOW_PERIOD)
     fast_previous = sma_at(values, end - 1, FAST_PERIOD)
     slow_previous = sma_at(values, end - 1, SLOW_PERIOD)
-    if any(value is None for value in (fast_now, slow_now, fast_previous, slow_previous)):
+    if (
+        fast_now is None
+        or slow_now is None
+        or fast_previous is None
+        or slow_previous is None
+    ):
         return "NONE"
     if fast_previous <= slow_previous and fast_now > slow_now:
         return "UP"
@@ -73,15 +239,65 @@ def crossover_direction(values: Sequence[float], end: int) -> str:
 
 
 def multi_timeframe_signal(
+    daily: str,
     h4: str,
     h1: str,
     m30: str,
     m15: str,
     m5_crossover: str,
 ) -> str | None:
-    higher_timeframes = (h4, h1, m30, m15)
-    if all(value == "UP" for value in higher_timeframes) and m5_crossover == "UP":
+    return confluence_signal(daily, h4, h1, m30, m15, m5_crossover)
+
+
+def weighted_confluence_score(
+    daily: str,
+    h4: str,
+    h1: str,
+    m30: str,
+    m15: str,
+    m5_crossover: str,
+) -> float:
+    weights = {
+        "daily": 0.35,
+        "h4": 0.25,
+        "h1": 0.05,
+        "m30": 0.05,
+        "m15": 0.15,
+        "m5": 0.15,
+    }
+    score = 0.0
+    for label, value in (
+        ("daily", daily),
+        ("h4", h4),
+        ("h1", h1),
+        ("m30", m30),
+        ("m15", m15),
+    ):
+        if value == "UP":
+            score += weights[label]
+        elif value == "DOWN":
+            score -= weights[label]
+    if m5_crossover == "UP":
+        score += weights["m5"]
+    elif m5_crossover == "DOWN":
+        score -= weights["m5"]
+    return score
+
+
+def confluence_signal(
+    daily: str,
+    h4: str,
+    h1: str,
+    m30: str,
+    m15: str,
+    m5_crossover: str,
+    threshold: float = 0.50,
+) -> str | None:
+    score = weighted_confluence_score(
+        daily, h4, h1, m30, m15, m5_crossover
+    )
+    if score >= threshold:
         return "BUY"
-    if all(value == "DOWN" for value in higher_timeframes) and m5_crossover == "DOWN":
+    if score <= -threshold:
         return "SELL"
     return None

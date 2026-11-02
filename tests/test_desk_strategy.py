@@ -1,7 +1,6 @@
 import unittest
 
 from desk_agents import Candle, PairResearchAgent
-from desk_backtest import _direction, _m5_signal
 from desk_strategy import (
     atr,
     atr_at,
@@ -18,20 +17,29 @@ class SharedStrategyTests(unittest.TestCase):
         values = [100.0] * 45 + [101.0]
         self.assertEqual(trend_direction(values, len(values) - 1), "UP")
         self.assertEqual(crossover_direction(values, len(values) - 1), "UP")
-        self.assertEqual(_direction(values, len(values) - 1), "BUY")
-        self.assertEqual(_m5_signal(values, len(values) - 1), "BUY")
 
     def test_shared_multi_timeframe_decision_rejects_mixed_bias(self):
         self.assertEqual(
-            multi_timeframe_signal("UP", "UP", "UP", "UP", "UP"),
+            multi_timeframe_signal("UP", "UP", "UP", "UP", "UP", "UP"),
             "BUY",
         )
         self.assertEqual(
-            multi_timeframe_signal("DOWN", "DOWN", "DOWN", "DOWN", "DOWN"),
+            multi_timeframe_signal("DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN"),
             "SELL",
         )
-        self.assertIsNone(multi_timeframe_signal("UP", "UP", "DOWN", "UP", "UP"))
-        self.assertIsNone(multi_timeframe_signal("UP", "UP", "UP", "UP", "NONE"))
+        self.assertIsNone(
+            multi_timeframe_signal("UP", "DOWN", "UP", "UP", "UP", "UP")
+        )
+        self.assertIsNone(
+            multi_timeframe_signal("UP", "UP", "UP", "UP", "UP", "DOWN")
+        )
+        self.assertIsNone(
+            multi_timeframe_signal("UP", "UP", "DOWN", "DOWN", "UP", "UP")
+        )
+        self.assertEqual(
+            multi_timeframe_signal("UP", "UP", "FLAT", "FLAT", "UP", "UP"),
+            "BUY",
+        )
 
     def test_shared_sma_and_atr_preserve_indexed_and_latest_behavior(self):
         candles = tuple(
@@ -54,6 +62,7 @@ class SharedStrategyTests(unittest.TestCase):
         report = PairResearchAgent().analyze(
             "EURUSD",
             candles,
+            daily_candles=candles,
             h4_candles=candles,
             m30_candles=candles,
             m15_candles=candles,

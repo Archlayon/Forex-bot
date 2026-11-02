@@ -6,12 +6,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
-from desk_agents import ATR_PERIOD, FAST_PERIOD, SLOW_PERIOD, STOP_ATR_MULTIPLIER, Candle
+from desk_agents import ATR_PERIOD, SLOW_PERIOD, STOP_ATR_MULTIPLIER, Candle
 from desk_strategy import (
+    BASELINE_STRATEGY,
+    STRATEGY_CANDIDATES,
+    STRATEGY_LABELS,
     atr_at,
-    crossover_direction,
-    multi_timeframe_signal,
-    sma_at,
+    strategy_signal,
     trend_direction,
 )
 
@@ -43,6 +44,9 @@ class BacktestTrade:
     exit_time: int
     net_r: float
     exit_reason: str
+    entry_price: float | None = None
+    exit_price: float | None = None
+    stop_distance: float | None = None
 
 
 @dataclass(frozen=True)
@@ -73,11 +77,15 @@ class BacktestReport:
     walk_forward_folds: tuple[BacktestMetrics, ...]
     cost_summary: str
     warning: str
+    holdout_trades: tuple[BacktestTrade, ...] = ()
+    holdout_start_index: int = 0
+    strategy_id: str = BASELINE_STRATEGY
 
 
 @dataclass(frozen=True)
 class PortfolioInstrument:
     symbol: str
+    daily: Sequence[Candle]
     h4: Sequence[Candle]
     h1: Sequence[Candle]
     m30: Sequence[Candle]
@@ -120,22 +128,8 @@ class _OpenTrade:
     entry_time: int
 
 
-def _sma(values: Sequence[float], end: int, period: int) -> float | None:
-    return sma_at(values, end, period)
-
-
 def _atr(candles: Sequence[Candle], end: int, period: int = ATR_PERIOD) -> float | None:
     return atr_at(candles, end, period)
-
-
-def _direction(values: Sequence[float], end: int) -> str:
-    direction = trend_direction(values, end)
-    return {"UP": "BUY", "DOWN": "SELL"}.get(direction, "FLAT")
-
-
-def _m5_signal(values: Sequence[float], end: int) -> str | None:
-    direction = crossover_direction(values, end)
-    return {"UP": "BUY", "DOWN": "SELL"}.get(direction)
 
 
 def _metrics(trades: Sequence[BacktestTrade], unresolved: int) -> BacktestMetrics:
@@ -166,6 +160,7 @@ def _metrics(trades: Sequence[BacktestTrade], unresolved: int) -> BacktestMetric
 
 
 def _simulate_window_trades(
+    daily: Sequence[Candle],
     h4: Sequence[Candle],
     h1: Sequence[Candle],
     m30: Sequence[Candle],
@@ -179,12 +174,15 @@ def _simulate_window_trades(
     tick_value: float,
     reward_risk: float,
     costs: BacktestCosts,
+    strategy_id: str = BASELINE_STRATEGY,
 ) -> tuple[tuple[BacktestTrade, ...], int]:
+    daily_closes = [bar.close for bar in daily]
     h4_closes = [bar.close for bar in h4]
     h1_closes = [bar.close for bar in h1]
     m30_closes = [bar.close for bar in m30]
     m15_closes = [bar.close for bar in m15]
     m5_closes = [bar.close for bar in m5]
+    daily_close_times = [bar.timestamp + 24 * 3600 for bar in daily]
     h4_close_times = [bar.timestamp + 4 * 3600 for bar in h4]
     h1_close_times = [bar.timestamp + 3600 for bar in h1]
     m30_close_times = [bar.timestamp + 1800 for bar in m30]
@@ -200,23 +198,28 @@ def _simulate_window_trades(
     for index in range(first, last):
         candle = m5[index]
         completed_at = m5_close_times[index]
+        daily_index = bisect.bisect_right(daily_close_times, completed_at) - 1
         h4_index = bisect.bisect_right(h4_close_times, completed_at) - 1
         h1_index = bisect.bisect_right(h1_close_times, completed_at) - 1
         m30_index = bisect.bisect_right(m30_close_times, completed_at) - 1
         m15_index = bisect.bisect_right(m15_close_times, completed_at) - 1
-        if min(h4_index, h1_index, m30_index, m15_index) < SLOW_PERIOD - 1:
+        if min(daily_index, h4_index, h1_index, m30_index, m15_index) < SLOW_PERIOD - 1:
             continue
-        h4_bias = _direction(h4_closes, h4_index)
-        h1_bias = _direction(h1_closes, h1_index)
-        m30_bias = _direction(m30_closes, m30_index)
-        m15_bias = _direction(m15_closes, m15_index)
-        cross = _m5_signal(m5_closes, index)
-        signal = multi_timeframe_signal(
-            *(
-                {"BUY": "UP", "SELL": "DOWN", "FLAT": "FLAT"}[bias]
-                for bias in (h4_bias, h1_bias, m30_bias, m15_bias)
-            ),
-            {"BUY": "UP", "SELL": "DOWN", None: "NONE"}[cross],
+        daily_bias = trend_direction(daily_closes, daily_index)
+        h4_bias = trend_direction(h4_closes, h4_index)
+        h1_bias = trend_direction(h1_closes, h1_index)
+        m30_bias = trend_direction(m30_closes, m30_index)
+        m15_bias = trend_direction(m15_closes, m15_index)
+        signal = strategy_signal(
+            strategy_id,
+            daily_bias,
+            h4_bias,
+            h1_bias,
+            m30_bias,
+            m15_bias,
+            m5,
+            index,
+            m5_closes=m5_closes,
         )
         next_bar = m5[index + 1]
         next_spread = max(0.0, next_bar.spread_points) * point
@@ -279,6 +282,9 @@ def _simulate_window_trades(
                         next_bar.timestamp,
                         net_r,
                         exit_reason,
+                        position.entry,
+                        exit_price,
+                        position.stop_distance,
                     )
                 )
                 position = None
@@ -321,6 +327,7 @@ def _simulate_window_trades(
 
 
 def _simulate_window(
+    daily: Sequence[Candle],
     h4: Sequence[Candle],
     h1: Sequence[Candle],
     m30: Sequence[Candle],
@@ -334,8 +341,10 @@ def _simulate_window(
     tick_value: float,
     reward_risk: float,
     costs: BacktestCosts,
+    strategy_id: str = BASELINE_STRATEGY,
 ) -> BacktestMetrics:
     trades, unresolved = _simulate_window_trades(
+        daily,
         h4,
         h1,
         m30,
@@ -348,6 +357,7 @@ def _simulate_window(
         tick_value=tick_value,
         reward_risk=reward_risk,
         costs=costs,
+        strategy_id=strategy_id,
     )
     return _metrics(trades, unresolved)
 
@@ -371,6 +381,7 @@ def _validate_candles(name: str, candles: Sequence[Candle]) -> None:
 
 def run_strategy_validation(
     symbol: str,
+    daily: Sequence[Candle],
     h4: Sequence[Candle],
     h1: Sequence[Candle],
     m30: Sequence[Candle],
@@ -382,8 +393,12 @@ def run_strategy_validation(
     tick_value: float,
     reward_risk: float,
     costs: BacktestCosts,
+    strategy_id: str = BASELINE_STRATEGY,
 ) -> BacktestReport:
     costs.validate()
+    if strategy_id not in STRATEGY_CANDIDATES:
+        raise ValueError(f"Unknown strategy id: {strategy_id}")
+    _validate_candles("D1", daily)
     _validate_candles("H4", h4)
     _validate_candles("H1", h1)
     _validate_candles("M30", m30)
@@ -402,7 +417,7 @@ def run_strategy_validation(
         raise ValueError("Not enough post-warmup M5 bars for out-of-sample validation.")
     split = warmup + int(usable * 0.7)
     train = _simulate_window(
-        h4, h1, m30, m15, m5,
+        daily, h4, h1, m30, m15, m5,
         start_index=warmup,
         end_index=split,
         point=point,
@@ -410,9 +425,10 @@ def run_strategy_validation(
         tick_value=tick_value,
         reward_risk=reward_risk,
         costs=costs,
+        strategy_id=strategy_id,
     )
-    holdout = _simulate_window(
-        h4, h1, m30, m15, m5,
+    holdout_trades, holdout_unresolved = _simulate_window_trades(
+        daily, h4, h1, m30, m15, m5,
         start_index=split,
         end_index=total - 1,
         point=point,
@@ -420,21 +436,25 @@ def run_strategy_validation(
         tick_value=tick_value,
         reward_risk=reward_risk,
         costs=costs,
+        strategy_id=strategy_id,
     )
+    holdout = _metrics(holdout_trades, holdout_unresolved)
     walk_start = warmup + usable // 2
-    fold_size = max(1, (total - 1 - walk_start) // 5)
+    walk_end = split
+    fold_size = max(1, (walk_end - walk_start) // 5)
     folds = []
     for fold in range(5):
         fold_start = walk_start + fold * fold_size
         fold_end = (
-            total - 1
+            walk_end
             if fold == 4
-            else min(total - 1, fold_start + fold_size)
+            else min(walk_end, fold_start + fold_size)
         )
         if fold_start >= fold_end:
             continue
         folds.append(
             _simulate_window(
+                daily,
                 h4,
                 h1,
                 m30,
@@ -447,6 +467,7 @@ def run_strategy_validation(
                 tick_value=tick_value,
                 reward_risk=reward_risk,
                 costs=costs,
+                strategy_id=strategy_id,
             )
         )
     spread_bars = sum(bar.spread_points > 0 for bar in m5)
@@ -485,6 +506,9 @@ def run_strategy_validation(
         walk_forward_folds=tuple(folds),
         cost_summary=cost_summary,
         warning=" ".join(warnings),
+        holdout_trades=holdout_trades,
+        holdout_start_index=split,
+        strategy_id=strategy_id,
     )
 
 
@@ -651,6 +675,7 @@ def run_portfolio_validation(
     warmups = {}
     for instrument in instruments:
         _validate_candles("H4", instrument.h4)
+        _validate_candles("D1", instrument.daily)
         _validate_candles("H1", instrument.h1)
         _validate_candles("M30", instrument.m30)
         _validate_candles("M15", instrument.m15)
@@ -697,6 +722,7 @@ def run_portfolio_validation(
             if start_index >= end_index - 1:
                 continue
             trades, unresolved_count = _simulate_window_trades(
+                instrument.daily,
                 instrument.h4,
                 instrument.h1,
                 instrument.m30,
@@ -803,7 +829,7 @@ def format_validation_report(report: BacktestReport) -> str:
     )
     return "\n".join(
         (
-            f"{report.symbol} · exact H4/H1/M30/M15/M5 strategy · {report.bars} M5 bars (~"
+            f"{report.symbol} · {STRATEGY_LABELS[report.strategy_id]} · {report.bars} M5 bars (~"
             f"{report.bars * 5 / 1440:.0f} calendar days)",
             line("In-sample (first 70%)", report.train),
             line("Out-of-sample (last 30%)", report.holdout),

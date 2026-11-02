@@ -14,6 +14,8 @@ APP_DATA_DIRECTORY = (
 PROJECT_DIRECTORY = Path(__file__).resolve().parent
 STATE_PATH = APP_DATA_DIRECTORY / "native_desk_state.json"
 JOURNAL_PATH = APP_DATA_DIRECTORY / "demo_trade_journal.sqlite3"
+KILL_SWITCH_PATH = APP_DATA_DIRECTORY / "portfolio_kill_switch.json"
+STRATEGY_SELECTION_PATH = APP_DATA_DIRECTORY / "strategy_selection.json"
 
 
 def ensure_user_data_directory() -> None:

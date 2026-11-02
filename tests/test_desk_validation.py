@@ -20,21 +20,23 @@ from desk_backtest import (
     BacktestCosts,
     BacktestTrade,
     PortfolioInstrument,
-    _PortfolioTrade,
     _portfolio_metrics,
+    _PortfolioTrade,
     _simulate_window,
+    _simulate_window_trades,
     format_portfolio_validation_report,
     run_portfolio_validation,
     run_strategy_validation,
 )
 from desk_journal import DemoTradeJournal
 from desk_learning import TradeTick, analyze_trade_path
+from desk_strategy import trend_direction
 from mt5_demo import DESK_MAGIC, DemoDeal, MT5DemoGateway
 
 
 def validation_bars():
     m5 = []
-    for index in range(3000):
+    for index in range(18_000):
         step = (index % 240) // 40
         price = 1.1 + (index // 240) * 0.0008 + step * 0.001
         m5.append(
@@ -62,15 +64,16 @@ def validation_bars():
         )
 
     return (
-        higher_timeframe(4 * 3600, 300),
-        higher_timeframe(3600, 300),
-        higher_timeframe(1800, 600),
-        higher_timeframe(900, 1200),
+        higher_timeframe(24 * 3600, 120),
+        higher_timeframe(4 * 3600, 500),
+        higher_timeframe(3600, 2000),
+        higher_timeframe(1800, 4000),
+        higher_timeframe(900, 8000),
         tuple(m5),
     )
 
 
-class CalendarValidationTests(unittest.TestCase):
+class CalendarTimedEventTests(unittest.TestCase):
     def test_calendar_parser_reads_timed_event_and_requests_one_week(self):
         class Response:
             status = 200
@@ -114,6 +117,77 @@ class CalendarValidationTests(unittest.TestCase):
         self.assertIn("country=US%2CGB%2CJP%2CEU", opener.call_args.args[0].full_url)
         self.assertNotIn("token=", opener.call_args.args[0].full_url)
 
+class BacktestPointInTimeTests(unittest.TestCase):
+    def test_backtest_uses_only_closed_higher_timeframe_bars(self):
+        periods = (24 * 3600, 4 * 3600, 3600, 1800, 900)
+
+        def candles(period, count):
+            return tuple(
+                Candle(index * period, 1.1, 1.101, 1.099, 1.1, 1)
+                for index in range(count)
+            )
+
+        daily, h4, h1, m30, m15 = (
+            candles(period, count)
+            for period, count in zip(periods, (52, 320, 1300, 2500, 5000))
+        )
+        m5 = candles(300, 14_403)
+        decision_indices = []
+        observed_timeframe_indices = []
+
+        def track_trend(values, end):
+            observed_timeframe_indices.append(end)
+            return trend_direction(values, end)
+
+        def record_signal(*args, **kwargs):
+            _ = kwargs
+            decision_indices.append((args[7], tuple(observed_timeframe_indices[-5:])))
+            return None
+
+        with (
+            mock.patch(
+                "desk_backtest.trend_direction",
+                side_effect=track_trend,
+            ),
+            mock.patch(
+                "desk_backtest.strategy_signal",
+                side_effect=record_signal,
+            ),
+        ):
+            _simulate_window_trades(
+                daily,
+                h4,
+                h1,
+                m30,
+                m15,
+                m5,
+                start_index=14_400,
+                end_index=14_403,
+                point=0.00001,
+                tick_size=0.00001,
+                tick_value=1,
+                reward_risk=2,
+                costs=BacktestCosts(),
+            )
+
+        self.assertEqual(len(decision_indices), 2)
+        decision_time = m5[14_400].timestamp + 300
+        expected_indices = tuple(
+            max(
+                index
+                for index, bar in enumerate(timeframe)
+                if bar.timestamp + period <= decision_time
+            )
+            for timeframe, period in zip(
+                (daily, h4, h1, m30, m15),
+                periods,
+            )
+        )
+        self.assertEqual(decision_indices[0], (14_400, expected_indices))
+        self.assertEqual(decision_indices[0][1][0], 49)
+        self.assertEqual(decision_indices[0][1][2], 1199)
+
+class CalendarDateOnlyValidationTests(unittest.TestCase):
     def test_calendar_parser_keeps_date_only_event_and_blocks_full_utc_day(self):
         class Response:
             status = 200
@@ -340,10 +414,11 @@ class HistoricalStrategyValidationTests(unittest.TestCase):
         self.assertEqual(overall_stopped.skipped_entries, 1)
 
     def test_portfolio_validation_uses_common_period_and_all_symbols(self):
-        h4, h1, m30, m15, m5 = validation_bars()
+        daily, h4, h1, m30, m15, m5 = validation_bars()
         instruments = tuple(
             PortfolioInstrument(
                 symbol=symbol,
+                daily=daily,
                 h4=h4,
                 h1=h1,
                 m30=m30,
@@ -380,9 +455,10 @@ class HistoricalStrategyValidationTests(unittest.TestCase):
         self.assertIn("independently", report.warning)
 
     def test_reports_chronological_holdout_folds_and_explicit_costs(self):
-        h4, h1, m30, m15, m5 = validation_bars()
+        daily, h4, h1, m30, m15, m5 = validation_bars()
         report = run_strategy_validation(
             "EURUSD",
+            daily,
             h4,
             h1,
             m30,
@@ -401,6 +477,7 @@ class HistoricalStrategyValidationTests(unittest.TestCase):
         )
         no_cost_report = run_strategy_validation(
             "EURUSD",
+            daily,
             h4,
             h1,
             m30,
@@ -421,7 +498,7 @@ class HistoricalStrategyValidationTests(unittest.TestCase):
         self.assertLess(report.train.end_time or 0, report.holdout.start_time or 0)
 
     def test_future_only_higher_timeframe_data_does_not_create_signals(self):
-        h4, h1, m30, m15, m5 = validation_bars()
+        daily, h4, h1, m30, m15, m5 = validation_bars()
         shifted_h1 = tuple(
             Candle(
                 bar.timestamp + 10_000_000,
@@ -455,6 +532,17 @@ class HistoricalStrategyValidationTests(unittest.TestCase):
             )
             for bar in h4
         )
+        shifted_daily = tuple(
+            Candle(
+                bar.timestamp + 10_000_000,
+                bar.open,
+                bar.high,
+                bar.low,
+                bar.close,
+                bar.spread_points,
+            )
+            for bar in daily
+        )
         shifted_m30 = tuple(
             Candle(
                 bar.timestamp + 10_000_000,
@@ -468,6 +556,7 @@ class HistoricalStrategyValidationTests(unittest.TestCase):
         )
         report = run_strategy_validation(
             "EURUSD",
+            shifted_daily,
             shifted_h4,
             shifted_h1,
             shifted_m30,
@@ -483,9 +572,20 @@ class HistoricalStrategyValidationTests(unittest.TestCase):
         self.assertEqual(report.holdout.trades, 0)
 
     def test_same_bar_stop_and_target_uses_adverse_gapped_stop_fill(self):
+        offset = 40 * 86400
+        daily = tuple(
+            Candle(
+                index * 86400,
+                1.1 + index * 0.001,
+                1.11 + index * 0.001,
+                1.09 + index * 0.001,
+                1.1 + index * 0.001,
+            )
+            for index in range(50)
+        )
         h4 = tuple(
             Candle(
-                108_000 - (100 - index) * 4 * 3600,
+                offset - (100 - index) * 4 * 3600,
                 1.1 + index * 0.001,
                 1.11 + index * 0.001,
                 1.09 + index * 0.001,
@@ -495,7 +595,7 @@ class HistoricalStrategyValidationTests(unittest.TestCase):
         )
         h1 = tuple(
             Candle(
-                index * 3600,
+                offset - (100 - index) * 3600,
                 1.1 + index * 0.001,
                 1.11 + index * 0.001,
                 1.09 + index * 0.001,
@@ -505,7 +605,7 @@ class HistoricalStrategyValidationTests(unittest.TestCase):
         )
         m15 = tuple(
             Candle(
-                index * 900,
+                offset - (400 - index) * 900,
                 1.1 + index * 0.001,
                 1.11 + index * 0.001,
                 1.09 + index * 0.001,
@@ -515,7 +615,7 @@ class HistoricalStrategyValidationTests(unittest.TestCase):
         )
         m30 = tuple(
             Candle(
-                108_000 - (200 - index) * 1800,
+                offset - (200 - index) * 1800,
                 1.1 + index * 0.001,
                 1.11 + index * 0.001,
                 1.09 + index * 0.001,
@@ -524,20 +624,32 @@ class HistoricalStrategyValidationTests(unittest.TestCase):
             for index in range(200)
         )
         m5 = [
-            Candle(108_000 + index * 300, 1.1, 1.1001, 1.0999, 1.1, 1)
+            Candle(offset + index * 300, 1.1, 1.1001, 1.0999, 1.1, 1)
             for index in range(60)
         ]
-        m5[42] = Candle(108_000 + 42 * 300, 1.0, 1.2, 0.9, 1.1, 1)
+        m5[42] = Candle(offset + 42 * 300, 1.0, 1.2, 0.9, 1.1, 1)
 
-        def signal_at_index(values: Sequence[float], end: int) -> str | None:
-            _ = values
+        def signal_at_index(
+            _strategy_id: str,
+            _daily_bias: str,
+            _h4_bias: str,
+            _h1_bias: str,
+            _m30_bias: str,
+            _m15_bias: str,
+            _candles: Sequence[Candle],
+            end: int,
+            *,
+            m5_closes: Sequence[float] | None = None,
+        ) -> str | None:
+            _ = m5_closes
             return "BUY" if end == 40 else None
 
         with mock.patch(
-            "desk_backtest._m5_signal",
+            "desk_backtest.strategy_signal",
             side_effect=signal_at_index,
         ):
             result = _simulate_window(
+                daily,
                 h4,
                 h1,
                 m30,
@@ -556,12 +668,13 @@ class HistoricalStrategyValidationTests(unittest.TestCase):
         self.assertLess(result.net_r, -1.0)
 
     def test_validation_rejects_invalid_costs_and_unsorted_bars(self):
-        h4, h1, m30, m15, m5 = validation_bars()
+        daily, h4, h1, m30, m15, m5 = validation_bars()
         with self.assertRaises(ValueError):
             BacktestCosts(commission_per_lot_round_turn=-1).validate()
         with self.assertRaisesRegex(ValueError, "ordered"):
             run_strategy_validation(
                 "EURUSD",
+                daily,
                 h4,
                 h1,
                 m30,
@@ -1069,6 +1182,7 @@ class DemoJournalTests(unittest.TestCase):
             symbol_info=mock.Mock(return_value=info),
             symbol_select=mock.Mock(return_value=True),
             copy_rates_from_pos=mock.Mock(return_value=[rate]),
+            TIMEFRAME_D1=6,
             TIMEFRAME_H1=1,
             TIMEFRAME_M15=2,
             TIMEFRAME_M5=3,
@@ -1081,7 +1195,7 @@ class DemoJournalTests(unittest.TestCase):
         self.assertEqual(pair.point, 0.00001)
         self.assertEqual(pair.tick_value, 1.0)
         self.assertEqual(pair.candles_by_timeframe["M5"][0].spread_points, 12)
-        self.assertEqual(mt5.copy_rates_from_pos.call_count, 5)
+        self.assertEqual(mt5.copy_rates_from_pos.call_count, 6)
         mt5.shutdown.assert_called_once()
 
     def test_mt5_deal_history_is_demo_only_and_filters_the_desk_magic(self):

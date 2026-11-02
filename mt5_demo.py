@@ -1,19 +1,69 @@
 from __future__ import annotations
 
+import calendar
 import importlib
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping
+from functools import wraps
+from typing import Any, Callable, Mapping, ParamSpec, TypeVar
 
 from desk_agents import Candle, PairAnalysis, calculate_volume
 from desk_learning import TradeTick
-
+from desk_strategy import ATR_PERIOD, STOP_ATR_MULTIPLIER, atr
 
 SYMBOL_SUFFIXES = ("m", ".m", "_m", "c", "pro")
 DESK_MAGIC = 234001
 MAX_TRADE_PATH_TICKS = 250_000
 MAX_TRADE_PATH_DAYS = 90
+_MT5_API_LOCK = threading.RLock()
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _serialize_mt5_call(function: Callable[_P, _R]) -> Callable[_P, _R]:
+    @wraps(function)
+    def serialized(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with _MT5_API_LOCK:
+            return function(*args, **kwargs)
+
+    return serialized
+
+
+def _metaquotes_demo_server_offset(now: float) -> int:
+    current = datetime.fromtimestamp(now, timezone.utc)
+    year = current.year
+    march_last_day = calendar.monthrange(year, 3)[1]
+    march_last_sunday = march_last_day - (
+        datetime(year, 3, march_last_day).weekday() + 1
+    ) % 7
+    october_last_day = calendar.monthrange(year, 10)[1]
+    october_last_sunday = october_last_day - (
+        datetime(year, 10, october_last_day).weekday() + 1
+    ) % 7
+    daylight_start = datetime(
+        year, 3, march_last_sunday, 1, tzinfo=timezone.utc
+    ).timestamp()
+    daylight_end = datetime(
+        year, 10, october_last_sunday, 1, tzinfo=timezone.utc
+    ).timestamp()
+    return 3 * 60 * 60 if daylight_start <= now < daylight_end else 2 * 60 * 60
+
+
+def _quote_age_seconds(tick: Any, server: str, *, now: float | None = None) -> float:
+    current = time.time() if now is None else now
+    timestamp_msc = int(getattr(tick, "time_msc", 0) or 0)
+    timestamp = (
+        timestamp_msc / 1000
+        if timestamp_msc > 0
+        else float(getattr(tick, "time", 0) or 0)
+    )
+    if timestamp <= 0:
+        return float("inf")
+    if server.casefold().startswith("metaquotes-demo"):
+        timestamp -= _metaquotes_demo_server_offset(current)
+    return current - timestamp
 
 
 @dataclass(frozen=True)
@@ -116,6 +166,7 @@ class MT5DemoGateway:
                 return candidate
         return None
 
+    @_serialize_mt5_call
     def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
         mt5 = self._module()
         if not mt5.initialize():
@@ -135,11 +186,15 @@ class MT5DemoGateway:
                 margin_level=float(raw_account.margin_level) if getattr(raw_account, "margin_level", None) is not None else None,
                 server=str(getattr(raw_account, "server", "")),
             )
-            pairs = tuple(self._read_pair(mt5, symbol) for symbol in symbols)
+            pairs = tuple(
+                self._read_pair(mt5, symbol, server=account.server)
+                for symbol in symbols
+            )
             return BrokerSnapshot(account, pairs)
         finally:
             mt5.shutdown()
 
+    @_serialize_mt5_call
     def read_backtest_pair(self, requested: str, count: int = 50_000) -> PairSnapshot:
         if not 1_000 <= count <= 100_000:
             raise ValueError("Historical M5 bar count must be between 1,000 and 100,000.")
@@ -154,6 +209,7 @@ class MT5DemoGateway:
             if info is None:
                 raise RuntimeError(f"MT5 specifications are unavailable for {actual}.")
             timeframes = {
+                "D1": mt5.TIMEFRAME_D1,
                 "H4": mt5.TIMEFRAME_H4,
                 "H1": mt5.TIMEFRAME_H1,
                 "M30": mt5.TIMEFRAME_M30,
@@ -161,6 +217,7 @@ class MT5DemoGateway:
                 "M5": mt5.TIMEFRAME_M5,
             }
             bars_per_m5_bar = {
+                "D1": 288,
                 "H4": 48,
                 "H1": 12,
                 "M30": 6,
@@ -221,6 +278,7 @@ class MT5DemoGateway:
         finally:
             mt5.shutdown()
 
+    @_serialize_mt5_call
     def read_demo_deals(
         self,
         days: int = 30,
@@ -289,6 +347,7 @@ class MT5DemoGateway:
         finally:
             mt5.shutdown()
 
+    @_serialize_mt5_call
     def read_trade_ticks(
         self,
         symbol: str,
@@ -366,7 +425,13 @@ class MT5DemoGateway:
         finally:
             mt5.shutdown()
 
-    def _read_pair(self, mt5: Any, requested: str) -> PairSnapshot:
+    def _read_pair(
+        self,
+        mt5: Any,
+        requested: str,
+        *,
+        server: str = "",
+    ) -> PairSnapshot:
         actual = self._resolve_symbol(mt5, requested)
         if actual is None:
             return PairSnapshot(
@@ -382,6 +447,7 @@ class MT5DemoGateway:
         info = mt5.symbol_info(actual)
         tick = mt5.symbol_info_tick(actual)
         timeframe_constants = {
+            "D1": mt5.TIMEFRAME_D1,
             "H4": mt5.TIMEFRAME_H4,
             "H1": mt5.TIMEFRAME_H1,
             "M30": mt5.TIMEFRAME_M30,
@@ -431,11 +497,13 @@ class MT5DemoGateway:
         )
         bid = float(tick.bid) if tick is not None else None
         ask = float(tick.ask) if tick is not None else None
-        tick_time = int(getattr(tick, "time", 0) or 0) if tick is not None else 0
         quote_error = None
         if tick is None:
             quote_error = "Live MT5 tick unavailable."
-        elif tick_time <= 0 or time.time() - tick_time > 180 or tick_time - time.time() > 30:
+        elif (
+            _quote_age_seconds(tick, server) > 180
+            or _quote_age_seconds(tick, server) < -30
+        ):
             quote_error = "MT5 quote is stale or has an invalid timestamp."
         elif missing_timeframes:
             quote_error = (
@@ -533,6 +601,57 @@ class MT5DemoGateway:
             expected_account_login=expected_account_login,
         )
 
+    @_serialize_mt5_call
+    def place_demo_test_order(
+        self,
+        symbol: str,
+        side: str,
+        *,
+        expected_account_login: int,
+    ) -> str:
+        if side not in {"BUY", "SELL"}:
+            return "BLOCKED: demo test side must be BUY or SELL."
+
+        snapshot = self.read_snapshot((symbol,))
+        account = snapshot.account
+        if account is None or not account.is_demo:
+            return "BLOCKED: demo test orders are disabled unless MT5 confirms a demo account."
+        if account.login != expected_account_login:
+            return "BLOCKED: the connected MT5 account changed; no test order was sent."
+
+        pair = snapshot.pairs[0]
+        stop_atr = atr(pair.candles, ATR_PERIOD)
+        if stop_atr is None or stop_atr <= 0:
+            return f"BLOCKED: MT5 did not provide enough valid {pair.symbol} candles to size a test stop."
+        close = pair.ask if side == "BUY" else pair.bid
+        if close is None:
+            return f"BLOCKED: MT5 did not provide a current {pair.symbol} quote."
+        analysis = PairAnalysis(
+            symbol=pair.symbol,
+            signal=side,
+            close=close,
+            fast_sma=None,
+            slow_sma=None,
+            rsi=None,
+            atr=stop_atr,
+            stop_distance=stop_atr * STOP_ATR_MULTIPLIER,
+            session="Demo test",
+            reason="Explicit one-shot demo connectivity test; not a strategy signal.",
+            timeframe_status=("One-shot demo test",),
+        )
+        return self._place_demo_order(
+            pair,
+            analysis,
+            side=side,
+            risk_percent=0.1,
+            reward_risk=1,
+            expected_account_login=expected_account_login,
+            required_trade_mode=0,
+            close_after_fill=True,
+            test_order=True,
+            order_comment="ForexDesk demo test",
+        )
+
     def place_live_buy(
         self,
         pair: PairSnapshot,
@@ -579,6 +698,7 @@ class MT5DemoGateway:
             required_trade_mode=2,
         )
 
+    @_serialize_mt5_call
     def _place_demo_order(
         self,
         pair: PairSnapshot,
@@ -590,6 +710,9 @@ class MT5DemoGateway:
         allow_live_orders: bool = False,
         expected_account_login: int | None = None,
         required_trade_mode: int | None = None,
+        close_after_fill: bool = False,
+        test_order: bool = False,
+        order_comment: str | None = None,
     ) -> str:
         if (
             analysis.signal != side
@@ -629,13 +752,19 @@ class MT5DemoGateway:
                 return f"BLOCKED: MT5 could not verify open positions for {actual}."
             if open_positions:
                 return f"BLOCKED: an open position already exists for {actual}."
+            if test_order:
+                pending_orders = mt5.orders_get(symbol=actual)
+                if pending_orders is None:
+                    return f"BLOCKED: MT5 could not verify pending orders for {actual}."
+                if pending_orders:
+                    return f"BLOCKED: a pending order already exists for {actual}."
 
             info = mt5.symbol_info(actual)
             tick = mt5.symbol_info_tick(actual)
             if info is None or tick is None:
                 return "BLOCKED: MT5 symbol specifications or live prices are unavailable."
-            tick_time = int(getattr(tick, "time", 0) or 0)
-            if tick_time <= 0 or time.time() - tick_time > 120 or tick_time - time.time() > 30:
+            quote_age = _quote_age_seconds(tick, str(getattr(account, "server", "")))
+            if quote_age > 120 or quote_age < -30:
                 return "BLOCKED: live MT5 quote is stale or has an invalid timestamp."
             tick_value = float(
                 getattr(info, "trade_tick_value_loss", 0)
@@ -682,24 +811,96 @@ class MT5DemoGateway:
                 "tp": take_profit,
                 "deviation": 20,
                 "magic": DESK_MAGIC,
-                "comment": f"ForexDesk multi-timeframe {side.lower()}",
+                "comment": (order_comment or f"ForexDesk {side.lower()}")[:32],
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
-            checked = mt5.order_check(request)
-            if checked is None or checked.retcode != 0:
-                return (
-                    "BLOCKED: MT5 pre-trade check failed: "
+            filling_modes = []
+            fill_mode_flag = int(getattr(info, "trade_filling_mode", 0) or 0)
+            for mode_name, mode_value in (
+                ("ORDER_FILLING_FOK", getattr(mt5, "ORDER_FILLING_FOK", 1)),
+                ("ORDER_FILLING_IOC", getattr(mt5, "ORDER_FILLING_IOC", 2)),
+                ("ORDER_FILLING_RETURN", getattr(mt5, "ORDER_FILLING_RETURN", 4)),
+            ):
+                if fill_mode_flag & mode_value:
+                    filling_modes.append(mode_value)
+            if not filling_modes:
+                filling_modes = [mt5.ORDER_FILLING_IOC]
+            last_check_error = None
+            checked = None
+            for fill_mode in filling_modes:
+                trial_request = dict(request)
+                trial_request["type_filling"] = fill_mode
+                checked = mt5.order_check(trial_request)
+                if checked is not None and checked.retcode == 0:
+                    request = trial_request
+                    break
+                last_check_error = (
+                    f"filling mode {fill_mode}: "
                     f"{getattr(checked, 'comment', 'no result')} "
-                    f"(retcode {getattr(checked, 'retcode', 'unknown')})."
+                    f"(retcode {getattr(checked, 'retcode', 'unknown')})"
                 )
+            if checked is not None and checked.retcode != 0:
+                error_detail = last_check_error or (
+                    f"MT5 order_check returned no result: {mt5.last_error()}"
+                )
+                return f"BLOCKED: MT5 pre-trade check failed: {error_detail}"
             result = mt5.order_send(request)
             if result is None:
+                if close_after_fill:
+                    return (
+                        "TEST ORDER STATUS UNKNOWN: MT5 returned no result for order_send; "
+                        f"check positions and Journal for {actual} before retrying."
+                    )
                 return f"MT5 order_send returned no result: {mt5.last_error()}"
             if result.retcode != mt5.TRADE_RETCODE_DONE:
+                if close_after_fill:
+                    return (
+                        "TEST ORDER STATUS UNKNOWN: MT5 did not confirm a complete test fill: "
+                        f"{result.comment} (retcode {result.retcode}). Check positions and "
+                        "Journal before retrying."
+                    )
                 return (
                     f"MT5 rejected the order: {result.comment} "
                     f"(retcode {result.retcode})."
+                )
+            if close_after_fill:
+                order_ticket = int(getattr(result, "order", 0) or 0)
+                positions = mt5.positions_get(symbol=actual)
+                if positions is None:
+                    return (
+                        f"TEST ORDER OPEN: {side} {actual} filled; ticket {order_ticket}, "
+                        "but MT5 could not verify the position for automatic closure. "
+                        "Close it in MT5 before resuming automation."
+                    )
+                matched_positions = [
+                    position
+                    for position in positions
+                    if int(getattr(position, "ticket", 0) or 0) == order_ticket
+                    or int(getattr(position, "identifier", 0) or 0) == order_ticket
+                ]
+                if order_ticket <= 0 or len(matched_positions) != 1:
+                    return (
+                        f"TEST ORDER OPEN: {side} {actual} filled; ticket {order_ticket}, "
+                        "but the exact position could not be verified for safe automatic "
+                        "closure. Check MT5 and close it before resuming automation."
+                    )
+                position_ticket = int(matched_positions[0].ticket)
+                close_status = self.close_demo_position(
+                    position_ticket,
+                    actual,
+                    expected_account_login=expected_account_login,
+                    required_trade_mode=0,
+                )
+                if close_status != f"Position {position_ticket} closed.":
+                    return (
+                        f"TEST ORDER OPEN: {side} {actual} filled; ticket {position_ticket}, "
+                        f"but automatic closure was not confirmed: {close_status} "
+                        "Check MT5 and close it before resuming automation."
+                    )
+                return (
+                    f"TEST COMPLETE: {side} {actual} was filled and immediately closed; "
+                    f"ticket {position_ticket}, volume {volume:g}. {risk_message}"
                 )
             return (
                 f"{side} {actual} filled; ticket {result.order}, volume {volume:g}, "
@@ -708,6 +909,7 @@ class MT5DemoGateway:
         finally:
             mt5.shutdown()
 
+    @_serialize_mt5_call
     def close_demo_position(
         self,
         ticket: int,
@@ -746,8 +948,8 @@ class MT5DemoGateway:
             tick = mt5.symbol_info_tick(symbol)
             if tick is None:
                 return f"Cannot close {ticket}: current MT5 tick is unavailable."
-            tick_time = int(getattr(tick, "time", 0) or 0)
-            if tick_time <= 0 or time.time() - tick_time > 120 or tick_time - time.time() > 30:
+            quote_age = _quote_age_seconds(tick, str(getattr(account, "server", "")))
+            if quote_age > 120 or quote_age < -30:
                 return f"Cannot close {ticket}: live MT5 quote is stale or has an invalid timestamp."
             is_buy = int(position.type) == mt5.POSITION_TYPE_BUY
             request = {
@@ -808,3 +1010,96 @@ class MT5DemoGateway:
             allow_live_orders=True,
             expected_account_login=expected_account_login,
         )
+
+    @_serialize_mt5_call
+    def read_live_quotes(self, symbols: tuple[str, ...]) -> DeskLiveQuote:
+        from desk_runtime import DeskLiveQuote, DeskPairQuote  # deferred to avoid circular import
+
+        mt5 = self._module()
+        if not mt5.initialize():
+            raise RuntimeError(f"MetaTrader 5 initialize failed: {mt5.last_error()}")
+        try:
+            raw_account = mt5.account_info()
+            if raw_account is None:
+                raise RuntimeError(
+                    f"MT5 account information unavailable: {mt5.last_error()}"
+                )
+            account = AccountSnapshot(
+                balance=float(raw_account.balance),
+                equity=float(raw_account.equity),
+                trade_mode=int(raw_account.trade_mode),
+                currency=str(getattr(raw_account, "currency", "")),
+                login=int(raw_account.login) if getattr(raw_account, "login", None) is not None else None,
+                margin=float(raw_account.margin) if getattr(raw_account, "margin", None) is not None else None,
+                free_margin=float(raw_account.margin_free) if getattr(raw_account, "margin_free", None) is not None else None,
+                margin_level=float(raw_account.margin_level) if getattr(raw_account, "margin_level", None) is not None else None,
+                server=str(getattr(raw_account, "server", "")),
+            )
+            quotes = []
+            for requested in symbols:
+                actual = self._resolve_symbol(mt5, requested)
+                if actual is None:
+                    quotes.append(
+                        DeskPairQuote(
+                            symbol=requested,
+                            bid=None,
+                            ask=None,
+                            spread=None,
+                            positions=(),
+                            timestamp=int(time.time()),
+                        )
+                    )
+                    continue
+                if not mt5.symbol_select(actual, True):
+                    quotes.append(
+                        DeskPairQuote(
+                            symbol=requested,
+                            bid=None,
+                            ask=None,
+                            spread=None,
+                            positions=(),
+                            timestamp=int(time.time()),
+                        )
+                    )
+                    continue
+                tick = mt5.symbol_info_tick(actual)
+                bid = float(tick.bid) if tick is not None else None
+                ask = float(tick.ask) if tick is not None else None
+                spread = (ask - bid) if bid is not None and ask is not None else None
+                raw_positions = mt5.positions_get(symbol=actual)
+                positions = ()
+                if raw_positions is not None:
+                    positions = tuple(
+                        PositionSnapshot(
+                            ticket=int(position.ticket),
+                            symbol=str(position.symbol),
+                            side=(
+                                "BUY"
+                                if int(position.type) == mt5.POSITION_TYPE_BUY
+                                else "SELL"
+                            ),
+                            volume=float(position.volume),
+                            stop_loss=float(position.sl),
+                            take_profit=float(position.tp),
+                            profit=float(position.profit),
+                            magic=int(position.magic),
+                        )
+                        for position in raw_positions
+                    )
+                quotes.append(
+                    DeskPairQuote(
+                        symbol=requested,
+                        bid=bid,
+                        ask=ask,
+                        spread=spread,
+                        positions=positions,
+                        timestamp=int(time.time()),
+                    )
+                )
+            return DeskLiveQuote(
+                account=account,
+                quotes=tuple(quotes),
+                error=None,
+            )
+        finally:
+            mt5.shutdown()

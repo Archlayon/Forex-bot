@@ -6,8 +6,18 @@ import MetaTrader5 as mt5
 import pandas as pd
 import backtrader as bt
 
-def run_backtest(pfast, pslow):
-    # 1. Initialize MT5 and fetch data
+def walk_forward_splits(total_bars: int, train_size: int, test_size: int):
+    splits = []
+    start = 0
+    while start + train_size + test_size <= total_bars:
+        train_end = start + train_size
+        test_end = train_end + test_size
+        splits.append((start, train_end, test_end))
+        start += test_size
+    return splits
+
+
+def run_backtest(pfast: int, pslow: int):
     if not mt5.initialize():
         print("initialize() failed")
         return None
@@ -18,14 +28,15 @@ def run_backtest(pfast, pslow):
     rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, num_bars)
     mt5.shutdown()
 
-    # Convert to Pandas DataFrame
+    if rates is None or len(rates) == 0:
+        return None
+
     df = pd.DataFrame(rates)
     df['time'] = pd.to_datetime(df['time'], unit='s')
     df = df.set_index('time')
     df = df[['open', 'high', 'low', 'close', 'tick_volume']]
     df = df.rename(columns={'tick_volume': 'volume'})
 
-    # 2. Define Strategy with dynamic parameters
     class SmaCross(bt.Strategy):
         params = (('pfast', pfast), ('pslow', pslow),)
 
@@ -41,7 +52,6 @@ def run_backtest(pfast, pslow):
             elif self.crossover < 0:
                 self.close()
 
-    # 3. Run Cerebro
     cerebro = bt.Cerebro()
     cerebro.addstrategy(SmaCross)
 
@@ -49,12 +59,9 @@ def run_backtest(pfast, pslow):
     cerebro.adddata(data)
 
     cerebro.broker.setcash(10000.0)
-    starting_value = cerebro.broker.getvalue()
-    
     cerebro.run()
-    
-    final_value = cerebro.broker.getvalue()
-    return final_value
+
+    return cerebro.broker.getvalue()
 
 # 4. Automated Optimization Loop with Feedback Export
 if __name__ == "__main__":
@@ -92,17 +99,20 @@ if __name__ == "__main__":
                     best_params = (pfast, pslow)
 
     print("\n--- Optimization Complete ---")
-    print(f"Best Parameters Found: Fast MA = {best_params[0]}, Slow MA = {best_params[1]}")
-    print(f"Best Final Portfolio Value: {best_result:.2f}")
+    if best_params is not None:
+        print(f"Best Parameters Found: Fast MA = {best_params[0]}, Slow MA = {best_params[1]}")
+        print(f"Best Final Portfolio Value: {best_result:.2f}")
 
-    # Export feedback log for AI evaluation
-    feedback_data = {
-        "best_params": {"pfast": best_params[0], "pslow": best_params[1]},
-        "best_final_value": best_result,
-        "results_history": results_log
-    }
+        # Export feedback log for AI evaluation
+        feedback_data = {
+            "best_params": {"pfast": best_params[0], "pslow": best_params[1]},
+            "best_final_value": best_result,
+            "results_history": results_log
+        }
 
-    with open("strategy_feedback.json", "w") as f:
-        json.dump(feedback_data, f, indent=4)
+        with open("strategy_feedback.json", "w") as f:
+            json.dump(feedback_data, f, indent=4)
 
-    print("\nResults successfully saved to 'strategy_feedback.json'!")
+        print("\nResults successfully saved to 'strategy_feedback.json'!")
+    else:
+        print("No valid parameter combinations were tested.")

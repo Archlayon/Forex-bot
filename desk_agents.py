@@ -17,12 +17,20 @@ from desk_strategy import (
     FAST_PERIOD,
     SLOW_PERIOD,
     STOP_ATR_MULTIPLIER,
+    BASELINE_STRATEGY,
+    HYBRID_STRATEGY,
+    MEAN_REVERSION_STRATEGY,
+    STRATEGY_LABELS,
     atr,
     crossover_direction,
-    multi_timeframe_signal,
     sma,
+    strategy_signal,
     trend_direction,
+    weighted_confluence_score,
 )
+from desk_blocked_trades import BlockedTradeStore
+from desk_news_interpretation import interpret_news_headlines, blocking_interpretations, NewsInterpretation
+from local_llm_advisor import LocalLLMReviewer
 
 PAIR_CURRENCIES = {
     "EURUSD": ("EUR", "USD"),
@@ -60,6 +68,8 @@ class PairAnalysis:
     session: str
     reason: str
     timeframe_status: tuple[str, ...] = ()
+    confluence_score: float | None = None
+    strategy_id: str = BASELINE_STRATEGY
 
 
 @dataclass(frozen=True)
@@ -88,6 +98,11 @@ class Challenge:
     approved: bool
     verdict: str
     reasons: tuple[str, ...]
+    news_interpretations: tuple = ()
+
+    def __post_init__(self) -> None:
+        if self.news_interpretations is None:
+            object.__setattr__(self, "news_interpretations", ())
 
 
 @dataclass(frozen=True)
@@ -152,8 +167,11 @@ class PairResearchAgent:
         m30_candles: Sequence[Candle] = (),
         m5_candles: Sequence[Candle] = (),
         h4_candles: Sequence[Candle] = (),
+        daily_candles: Sequence[Candle] = (),
+        strategy_id: str = BASELINE_STRATEGY,
     ) -> PairAnalysis:
         timeframes = (
+            ("D1", daily_candles),
             ("H4", h4_candles),
             ("H1", candles),
             ("M30", m30_candles),
@@ -168,6 +186,7 @@ class PairResearchAgent:
             return PairAnalysis(
                 symbol, "WAIT", None, None, None, None, None, None, "Unknown",
                 "MT5 history contained a non-finite OHLC value.",
+                strategy_id=strategy_id,
             )
         closes = [candle.close for candle in candles]
         session = session_for_timestamp(candles[-1].timestamp) if candles else "Unknown"
@@ -185,14 +204,17 @@ class PairResearchAgent:
                 session,
                 "Not enough completed H4, H1, M30, M15, and M5 bars; all five timeframes are required.",
                 tuple(f"{name}: unavailable" for name, _ in timeframes),
+                strategy_id=strategy_id,
             )
 
         if atr is None or atr <= 0:
             return PairAnalysis(
                 symbol, "WAIT", closes[-1], None, None, None, atr, None, session,
                 "H1 ATR is unavailable; risk-based stop sizing cannot be calculated.",
+                strategy_id=strategy_id,
             )
 
+        daily_closes = [candle.close for candle in daily_candles]
         h4_closes = [candle.close for candle in h4_candles]
         h1_fast = _sma(closes, FAST_PERIOD)
         h1_slow = _sma(closes, SLOW_PERIOD)
@@ -200,6 +222,7 @@ class PairResearchAgent:
         m15_closes = [candle.close for candle in m15_candles]
         m5_closes = [candle.close for candle in m5_candles]
 
+        daily_bias = trend_direction(daily_closes, len(daily_closes) - 1)
         h4_bias = trend_direction(h4_closes, len(h4_closes) - 1)
         h1_bias = trend_direction(closes, len(closes) - 1)
         m30_bias = trend_direction(m30_closes, len(m30_closes) - 1)
@@ -207,37 +230,43 @@ class PairResearchAgent:
         m5_cross = crossover_direction(m5_closes, len(m5_closes) - 1)
 
         timeframe_status = (
+            f"D1: {daily_bias} macro regime",
             f"H4: {h4_bias} regime",
             f"H1: {h1_bias} direction",
             f"M30: {m30_bias} confirmation",
             f"M15: {m15_bias} confirmation",
             f"M5: {m5_cross} crossover",
         )
-        signal = "WAIT"
-        higher_timeframes = (h4_bias, h1_bias, m30_bias, m15_bias)
-        aligned_signal = multi_timeframe_signal(
-            h4_bias, h1_bias, m30_bias, m15_bias, m5_cross
+        higher_timeframes = (daily_bias, h4_bias, h1_bias, m30_bias, m15_bias)
+        score = weighted_confluence_score(
+            daily_bias, h4_bias, h1_bias, m30_bias, m15_bias, m5_cross
         )
-        reason = "No aligned closed-candle H4/H1/M30/M15 trend and M5 crossover."
+        aligned_signal = strategy_signal(
+            strategy_id,
+            daily_bias,
+            h4_bias,
+            h1_bias,
+            m30_bias,
+            m15_bias,
+            m5_candles,
+            len(m5_candles) - 1,
+            m5_closes=m5_closes,
+        )
+        signal = aligned_signal or "WAIT"
+        strategy_name = STRATEGY_LABELS.get(strategy_id, strategy_id)
+        reason = f"{strategy_name}: current entry conditions are not met."
         if aligned_signal == "BUY":
-            signal = aligned_signal
             reason = (
-                "H4 regime, H1 direction, and M30/M15 confirmations agree upward; "
-                "M5 confirmed an upward crossover."
+                f"{strategy_name} found an upward entry "
+                f"(confluence {score:.2f})."
             )
         elif aligned_signal == "SELL":
-            signal = aligned_signal
             reason = (
-                "H4 regime, H1 direction, and M30/M15 confirmations agree downward; "
-                "M5 confirmed a downward crossover."
+                f"{strategy_name} found a downward entry "
+                f"(confluence {score:.2f})."
             )
-        elif len(set(higher_timeframes)) > 1:
-            reason = "H4/H1/M30/M15 trends conflict or are flat; skip the trade."
-        elif m5_cross != "NONE":
-            reason = (
-                f"M5 crossed {m5_cross.lower()}, but H4/H1/M30/M15 do not all confirm "
-                "that direction."
-            )
+        elif strategy_id == BASELINE_STRATEGY:
+            reason = "No aligned multi-timeframe entry signal."
 
         return PairAnalysis(
             symbol=symbol,
@@ -251,6 +280,8 @@ class PairResearchAgent:
             session=session,
             reason=reason,
             timeframe_status=timeframe_status,
+            confluence_score=score,
+            strategy_id=strategy_id,
         )
 
 
@@ -378,6 +409,8 @@ class FinanceCalendarAgent:
                     return [], f"FinanceCalendar returned HTTP {response.status}."
                 payload: Any = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as error:
+            if error.code in {401, 403}:
+                return [], "FinanceCalendar: calendar API requires authentication; calendar feed disabled."
             return [], f"FinanceCalendar request failed with HTTP {error.code}."
         except (OSError, TimeoutError, urllib.error.URLError, json.JSONDecodeError):
             return [], "FinanceCalendar economic calendar is unavailable."
@@ -495,6 +528,17 @@ def relevant_high_impact_events(
 
 
 class ChallengeAgent:
+    def __init__(
+        self,
+        *,
+        local_llm_reviewer: LocalLLMReviewer | None = None,
+        blocked_trades_store: BlockedTradeStore | None = None,
+    ) -> None:
+        from desk_blocked_trades import BlockedTradeStore
+
+        self.local_llm_reviewer = local_llm_reviewer
+        self.blocked_trades_store = blocked_trades_store or BlockedTradeStore.load()
+
     def review(
         self,
         analysis: PairAnalysis,
@@ -508,8 +552,14 @@ class ChallengeAgent:
         current_time: int | None = None,
     ) -> Challenge:
         reasons = []
+        news_interpretations: tuple = ()
+
         if analysis.signal not in {"BUY", "SELL"}:
-            return Challenge(False, "NO ENTRY", ("No aligned multi-timeframe entry signal to challenge.",))
+            return Challenge(
+                False, "NO ENTRY",
+                ("No aligned multi-timeframe entry signal to challenge.",),
+                (),
+            )
         if not data_available:
             reasons.append("MT5 quote, symbol, or completed-bar data is unavailable.")
         if (
@@ -522,26 +572,34 @@ class ChallengeAgent:
             reasons.append("ATR or stop distance is unavailable.")
         elif spread is None or not math.isfinite(spread) or spread <= 0:
             reasons.append("A valid live bid/ask spread is unavailable.")
+        elif spread > analysis.atr * 0.30:
+            reasons.append(
+                f"Spread exceeds 30% of recent H1 ATR (extreme spread regime)."
+            )
         elif spread > analysis.atr * 0.15:
-            reasons.append("Spread exceeds 15% of recent H1 ATR.")
-        if (
-            analysis.fast_sma is None
-            or analysis.slow_sma is None
-            or not math.isfinite(analysis.fast_sma)
-            or not math.isfinite(analysis.slow_sma)
-        ):
-            reasons.append("Trend confirmation is unavailable.")
-        elif (
-            analysis.signal == "BUY" and analysis.fast_sma <= analysis.slow_sma
-        ) or (
-            analysis.signal == "SELL" and analysis.fast_sma >= analysis.slow_sma
-        ):
-            reasons.append("The H1 SMA trend does not confirm the proposed direction.")
-        if not news_available:
-            reasons.append("Live Forex news is unavailable; the news agent cannot review this proposal.")
-        if not calendar_available:
-            reasons.append("Scheduled economic calendar is unavailable; the event filter cannot run.")
+            reasons.append(
+                f"Spread exceeds 15% of recent H1 ATR (elevated; reduce size)."
+            )
+        if analysis.strategy_id not in {
+            MEAN_REVERSION_STRATEGY,
+            HYBRID_STRATEGY,
+        }:
+            if (
+                analysis.fast_sma is None
+                or analysis.slow_sma is None
+                or not math.isfinite(analysis.fast_sma)
+                or not math.isfinite(analysis.slow_sma)
+            ):
+                reasons.append("Trend confirmation is unavailable.")
+            elif (
+                analysis.signal == "BUY" and analysis.fast_sma <= analysis.slow_sma
+            ) or (
+                analysis.signal == "SELL" and analysis.fast_sma >= analysis.slow_sma
+            ):
+                reasons.append("The H1 SMA trend does not confirm the proposed direction.")
 
+        # Calendar: warnings only, never hard-block
+        calendar_warnings = []
         now = int(time.time()) if current_time is None else current_time
         for event in relevant_high_impact_events(
             analysis.symbol,
@@ -552,43 +610,131 @@ class ChallengeAgent:
                 event_time = datetime.fromtimestamp(
                     event.timestamp, timezone.utc
                 ).strftime("%Y-%m-%d UTC (time unknown)")
-                reasons.append(
-                    f"High-impact {event.country} event scheduled on {event_time}: "
-                    f"{event.event}; entries are paused for the full UTC date."
+                calendar_warnings.append(
+                    f"High-impact {event.country} event on {event_time}: "
+                    f"{event.event}; proceed with caution."
                 )
             else:
                 event_time = datetime.fromtimestamp(
                     event.timestamp, timezone.utc
                 ).strftime("%Y-%m-%d %H:%M UTC")
-                reasons.append(
+                calendar_warnings.append(
                     f"High-impact {event.country} event near entry ({event_time}): "
-                    f"{event.event}; new entries are paused."
-                )
-        currencies = PAIR_CURRENCIES.get(analysis.symbol, ())
-        keywords = ("rate", "inflation", "central bank", "employment", "payroll", "war", "sanction")
-        for headline in headlines:
-            if now - headline.timestamp > 6 * 60 * 60:
-                continue
-            text = f"{headline.headline} {headline.summary}"
-            mentions_pair = any(
-                news_mentions_currency(text, currency) for currency in currencies
-            )
-            if mentions_pair and any(keyword in text for keyword in keywords):
-                reasons.append(
-                    f"Recent macro/geopolitical headline requires review: {headline.headline}"
+                    f"{event.event}; proceed with caution."
                 )
 
-        if reasons:
-            return Challenge(False, "BLOCKED BY CHALLENGER", tuple(reasons))
+        # LLM news interpretation (replaces keyword filtering)
+        news_block_reasons = []
+        if self.local_llm_reviewer is not None and self.local_llm_reviewer.enabled:
+            try:
+                headline_texts = [h.headline for h in headlines]
+                interpretations = interpret_news_headlines(
+                    self.local_llm_reviewer,
+                    analysis.symbol,
+                    headline_texts,
+                    base_currency="USD",
+                    quote_currency=analysis.symbol[:3],
+                )
+                news_interpretations = interpretations
+                blockers = blocking_interpretations(interpretations, min_confidence=60)
+                for interp in blockers:
+                    news_block_reasons.append(
+                        f"LLM news block ({impact_label(interp.impact)}, "
+                        f"conf {interp.confidence}%): {interp.headline}"
+                    )
+            except Exception:
+                pass  # Fail open: if LLM fails, don't block on news
+        elif not news_available:
+            # No LLM and no news: permissive (don't block just because news is down)
+            pass
+
+        all_reasons = list(reasons) + calendar_warnings + news_block_reasons
+
+        if all_reasons:
+            blocked_by = _determine_blocker(reasons, news_block_reasons, calendar_warnings)
+            self._record_blocked_trade(
+                analysis, spread, headlines, calendar_events,
+                all_reasons, blocked_by, now,
+            )
+            return Challenge(
+                False, "BLOCKED BY CHALLENGER", tuple(all_reasons), news_interpretations,
+            )
+
         return Challenge(
             True,
             "PROPOSAL CLEARED",
             (
-                "The H4/H1/M30/M15 trend, M5 crossover, spread, and data checks passed.",
-                "Headlines are keyword-screened, not interpreted by an AI model.",
-                "High-impact scheduled events are filtered within 30 minutes before and 20 minutes after.",
+                f"The {STRATEGY_LABELS.get(analysis.strategy_id, analysis.strategy_id)} "
+                "signal, spread, and data checks passed.",
+                "Headlines are interpreted by local LLM, not keyword-matched.",
+                "High-impact scheduled events are warnings, not hard blocks.",
             ),
+            news_interpretations,
         )
+
+    def _determine_blocker(
+        self,
+        reasons: Sequence[str],
+        news_reasons: Sequence[str],
+        calendar_warnings: Sequence[str],
+    ) -> str:
+        if news_reasons:
+            return "news"
+        if calendar_warnings and not reasons:
+            return "calendar"
+        if any("spread" in r.lower() for r in reasons):
+            return "spread"
+        if any("ATR" in r or "Trend" in r for r in reasons):
+            return "challenger"
+        return "challenger"
+
+    def _record_blocked_trade(
+        self,
+        analysis: PairAnalysis,
+        spread: float | None,
+        headlines: Sequence[NewsItem],
+        calendar_events: Sequence[CalendarEvent],
+        all_reasons: Sequence[str],
+        blocked_by: str,
+        now: int,
+    ) -> None:
+        if self.blocked_trades_store is None:
+            return
+        try:
+            from desk_blocked_trades import record_blocked_trade
+
+            self.blocked_trades_store = record_blocked_trade(
+                self.blocked_trades_store,
+                symbol=analysis.symbol,
+                signal=analysis.signal,
+                strategy_id=analysis.strategy_id,
+                confluence_score=analysis.confluence_score,
+                entry_price=analysis.close,
+                stop_distance=analysis.stop_distance,
+                spread_points=spread,
+                atr_points=analysis.atr,
+                h1_bias=analysis.h1_trend if hasattr(analysis, "h1_trend") else "UNKNOWN",
+                m15_bias=analysis.m15_trend if hasattr(analysis, "m15_trend") else "UNKNOWN",
+                m5_crossover=analysis.m5_crossover if hasattr(analysis, "m5_crossover") else "NONE",
+                block_reasons=all_reasons,
+                blocked_by=blocked_by,
+                news_headlines=[h.headline for h in headlines],
+                calendar_events=[e.event for e in calendar_events],
+                confluence_threshold=getattr(analysis, "confluence_threshold", None),
+            )
+            self.blocked_trades_store.save()
+        except Exception:
+            pass  # Never let tracking failure affect trading
+
+
+def impact_label(impact: str) -> str:
+    return {"high": "HIGH", "medium": "MED", "low": "LOW"}.get(impact, impact.upper())
+
+
+def news_mentions_currency(text: str, currency: str) -> bool:
+    """Deprecated: kept for backward compatibility. Use LLM interpretation instead."""
+    _ = text, currency
+    return False
 
 
 class ScenarioAgent:

@@ -1,3 +1,5 @@
+"""Standalone experimental optimizer; not used by the native desk's strategy runtime."""
+
 import os
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
@@ -7,6 +9,12 @@ import os.path
 import MetaTrader5 as mt5
 import pandas as pd
 import backtrader as bt
+
+try:
+    from rd_feedback import evaluate_hypothesis
+except ImportError:
+    evaluate_hypothesis = None
+
 
 def run_backtest(symbol, pfast, pslow, mode, stop_param, rsi_period, rsi_upper):
     if not mt5.initialize():
@@ -129,7 +137,15 @@ def run_evolution_cycle():
             print(f" -> Candidate Result: Final Value = {final_val:.2f} (P/L: {profit:+.2f})")
 
             # GATEKEEPER RULE: Must be strictly profitable AND beat the historical best
-            if final_val > 10000.0 and final_val > current_best_val:
+            hypothesis = (
+                f"{symbol} pfast={pfast} pslow={pslow} mode={config['mode']} "
+                f"stop={stop_param} rsi={rsi_period}/{rsi_upper}"
+            )
+            promoted = final_val > 10000.0 and final_val > current_best_val
+            if evaluate_hypothesis is not None:
+                promoted = promoted and evaluate_hypothesis(hypothesis, final_val, current_best_val).accepted
+
+            if promoted:
                 print(f" ✅ PROMOTED! New profitable strategy discovered and gated for {symbol}.")
                 current_best_val = final_val
                 best_params = {
