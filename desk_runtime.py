@@ -973,7 +973,9 @@ class DeskAgentCoordinator:
                         )
                     elif lot_preview is None:
                         action = f"BLOCKED: {lot_note}"
-                    elif self.portfolio_kill_switch.is_stopped():
+                    elif self.portfolio_kill_switch.is_stopped(
+                        self.journal, broker.account.login if broker.account else None
+                    ):
                         action = (
                             "BLOCKED: portfolio kill switch is active "
                             f"({self.portfolio_kill_switch.status.consecutive_losses} "

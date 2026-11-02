@@ -7,10 +7,11 @@ order placement and persists state to disk so it survives restarts.
 
 from __future__ import annotations
 
+import json
+import sqlite3
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-import json
-import time
 
 
 @dataclass
@@ -43,7 +44,8 @@ class PortfolioKillSwitch:
                     total_wins=data.get("total_wins", 0),
                 )
             except (OSError, json.JSONDecodeError):
-                pass
+                # Fail closed: an unreadable or corrupt state file blocks entries.
+                self.status.loss_stopped = True
 
     def save(self) -> None:
         if self.path:
@@ -72,9 +74,28 @@ class PortfolioKillSwitch:
             except OSError:
                 pass
 
-    def is_stopped(self) -> bool:
-        """Return True if new entries should be blocked."""
-        return self.status.loss_stopped
+    def is_stopped(
+        self,
+        journal: object | None = None,
+        account_login: int | None = None,
+    ) -> bool:
+        """Return True if new entries should be blocked.
+
+        Checks the persisted loss-stopped latch first, then the journal's
+        consecutive-loss count for the account. Fail closed: an unreadable
+        journal or corrupt state file blocks entries.
+        """
+        if self.status.loss_stopped:
+            return True
+        if journal is not None and account_login is not None:
+            try:
+                if journal.consecutive_losses(account_login) >= self.status.loss_threshold:
+                    self.status.loss_stopped = True
+                    self.save()
+                    return True
+            except (ValueError, sqlite3.Error):
+                return True
+        return False
 
     def record_loss(self) -> None:
         """Record a losing trade. Increments consecutive losses; if the
