@@ -34,12 +34,11 @@ def run_backtest(pfast: int, pslow: int):
     if rates is None or len(rates) == 0:
         return None
 
-    df = pd.DataFrame(rates)
-    df['time'] = pd.to_datetime(df['time'], unit='s')
-    df = df.set_index('time')
-    df = df.sort_index()
-    df = df[['open', 'high', 'low', 'close', 'tick_volume']]
-    df = df.rename(columns={'tick_volume': 'volume'})
+df = pd.DataFrame(rates)
+df['time'] = pd.to_datetime(df['time'], unit='s')
+df = df.set_index('time')
+df = df[['open', 'high', 'low', 'close', 'tick_volume']]
+df = df.rename(columns={'tick_volume': 'volume'})
 
     class SmaCross(bt.Strategy):
         params = (('pfast', pfast), ('pslow', pslow),)

@@ -21,7 +21,6 @@ mt5.shutdown()
 df = pd.DataFrame(rates)
 df['time'] = pd.to_datetime(df['time'], unit='s')
 df = df.set_index('time')
-df = df.sort_index()
 df = df[['open', 'high', 'low', 'close', 'tick_volume']] # Backtrader needs these columns
 df = df.rename(columns={'tick_volume': 'volume'})
 
