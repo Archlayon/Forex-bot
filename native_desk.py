@@ -5904,7 +5904,7 @@ class NativeDesk:
                 fg=COLORS["text"],
             )
             self.performance_labels["closed"].configure(
-                text=str(journal_summary.closed_deals),
+                text=str(journal_summary.closed_positions),
                 fg=COLORS["text"],
             )
         if journal_summary and journal_summary.closed_positions:
