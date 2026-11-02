@@ -570,11 +570,15 @@ class ChallengeAgent:
         *,
         local_llm_reviewer: LocalLLMReviewer | None = None,
         blocked_trades_store: BlockedTradeStore | None = None,
+        news_gate_mode: str = "required",
     ) -> None:
         from desk_blocked_trades import BlockedTradeStore
 
+        if news_gate_mode not in {"required", "off"}:
+            raise ValueError("news_gate_mode must be 'required' or 'off'")
         self.local_llm_reviewer = local_llm_reviewer
         self.blocked_trades_store = blocked_trades_store or BlockedTradeStore.load()
+        self.news_gate_mode = news_gate_mode
 
     def review(
         self,
@@ -590,6 +594,7 @@ class ChallengeAgent:
     ) -> Challenge:
         reasons = []
         news_interpretations: tuple = ()
+        info_notes: list[str] = []
 
         if analysis.signal not in {"BUY", "SELL"}:
             return Challenge(
@@ -670,7 +675,11 @@ class ChallengeAgent:
 
         # LLM news interpretation: fail closed.
         news_block_reasons = []
-        if not news_available:
+        if self.news_gate_mode == "off":
+            info_notes.append(
+                "News gate is set to off; entries proceed without news filtering."
+            )
+        elif not news_available:
             news_block_reasons.append("News feed is unavailable; entries blocked.")
         elif self.local_llm_reviewer is None or not self.local_llm_reviewer.enabled:
             news_block_reasons.append("News interpreter is off; entries blocked.")
@@ -714,6 +723,7 @@ class ChallengeAgent:
                 "signal, spread, and data checks passed.",
                 "Headlines are interpreted by local LLM, not keyword-matched.",
                 "High-impact scheduled events and missing calendar/news feeds block entries.",
+                *info_notes,
             ),
             news_interpretations,
         )

@@ -443,6 +443,27 @@ class CalendarDateOnlyValidationTests(unittest.TestCase):
             f"Expected unmapped-symbol block, got: {result.reasons}",
         )
 
+    def test_challenger_allows_entry_when_news_gate_off(self):
+        now = 1_800_000_000
+        agent = ChallengeAgent(news_gate_mode="off")
+        result = agent.review(
+            self._make_analysis(),
+            0.0001,
+            [],
+            news_available=False,
+            calendar_available=True,
+            current_time=now,
+        )
+        self.assertTrue(result.approved)
+        self.assertTrue(
+            any("News gate is set to off" in r for r in result.reasons),
+            f"Expected news-gate-off notice, got: {result.reasons}",
+        )
+
+    def test_challenger_rejects_invalid_news_gate_mode(self):
+        with self.assertRaises(ValueError):
+            ChallengeAgent(news_gate_mode="permissive")
+
 
 class HistoricalStrategyValidationTests(unittest.TestCase):
     def test_portfolio_metrics_apply_position_cap_and_compound_risk(self):
