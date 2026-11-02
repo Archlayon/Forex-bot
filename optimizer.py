@@ -1,10 +1,13 @@
 import os
+
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 import json
+
+import backtrader as bt
 import MetaTrader5 as mt5
 import pandas as pd
-import backtrader as bt
+
 
 def walk_forward_splits(total_bars: int, train_size: int, test_size: int):
     splits = []
@@ -34,6 +37,7 @@ def run_backtest(pfast: int, pslow: int):
     df = pd.DataFrame(rates)
     df['time'] = pd.to_datetime(df['time'], unit='s')
     df = df.set_index('time')
+    df = df.sort_index()
     df = df[['open', 'high', 'low', 'close', 'tick_volume']]
     df = df.rename(columns={'tick_volume': 'volume'})
 

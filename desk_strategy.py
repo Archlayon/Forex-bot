@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import Protocol, Sequence
 
-
 FAST_PERIOD = 8
 SLOW_PERIOD = 25
 ATR_PERIOD = 14
@@ -302,6 +301,17 @@ def confluence_signal(
     m5_crossover: str,
     threshold: float = 0.50,
 ) -> str | None:
+    # Daily and H4 must agree on direction; mixed higher timeframes never fire.
+    if daily == "FLAT" or h4 == "FLAT" or daily != h4:
+        return None
+    # M5 crossover is required and must align with the daily/H4 direction.
+    if m5_crossover != daily:
+        return None
+    # H1 and M30 must not oppose the daily/H4 direction.
+    if h1 not in ("FLAT", daily):
+        return None
+    if m30 not in ("FLAT", daily):
+        return None
     score = weighted_confluence_score(
         daily, h4, h1, m30, m15, m5_crossover
     )

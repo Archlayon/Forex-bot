@@ -1,9 +1,10 @@
 import os
+
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
+import backtrader as bt
 import MetaTrader5 as mt5
 import pandas as pd
-import backtrader as bt
 
 # 1. Initialize MT5 and fetch data
 if not mt5.initialize():
@@ -18,10 +19,9 @@ mt5.shutdown()
 
 # Convert to Pandas DataFrame
 df = pd.DataFrame(rates)
-# Convert to Pandas DataFrame
-df = pd.DataFrame(rates)
 df['time'] = pd.to_datetime(df['time'], unit='s')
 df = df.set_index('time')
+df = df.sort_index()
 df = df[['open', 'high', 'low', 'close', 'tick_volume']] # Backtrader needs these columns
 df = df.rename(columns={'tick_volume': 'volume'})
 
