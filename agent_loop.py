@@ -1,14 +1,15 @@
 """Standalone experimental optimizer; not used by the native desk's strategy runtime."""
 
 import os
+
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 import json
 import random
-import os.path
+
+import backtrader as bt
 import MetaTrader5 as mt5
 import pandas as pd
-import backtrader as bt
 
 try:
     from rd_feedback import evaluate_hypothesis
@@ -112,9 +113,9 @@ def run_evolution_cycle():
         print(f"\n[Evolving Strategy for {symbol}]")
         
         # Load current best or initialize baseline
-        symbol_data = registry.get(symbol, {"best_final_value": 10000.0, "best_params": None})
-        current_best_val = symbol_data["best_final_value"]
-        best_params = symbol_data["best_params"]
+        symbol_data = registry.get(symbol, {})
+        current_best_val = symbol_data.get("best_final_value", 10000.0)
+        best_params = symbol_data.get("best_params")
 
         # Generate random candidate parameters for this generation
         pfast = random.choice([5, 10, 15, 20, 25])
@@ -143,21 +144,22 @@ def run_evolution_cycle():
             )
             promoted = final_val > 10000.0 and final_val > current_best_val
             if evaluate_hypothesis is not None:
-                promoted = promoted and evaluate_hypothesis(hypothesis, final_val, current_best_val).accepted
+                hypothesis_result = evaluate_hypothesis(hypothesis, final_val, current_best_val)
+                promoted = promoted and getattr(hypothesis_result, "accepted", False)
 
             if promoted:
                 print(f" ✅ PROMOTED! New profitable strategy discovered and gated for {symbol}.")
                 current_best_val = final_val
                 best_params = {
                     "pfast": pfast,
-                    "slow": pslow,
+                    "pslow": pslow,
                     "mode": config["mode"],
                     "stop_param": stop_param,
                     "rsi_period": rsi_period,
                     "rsi_upper": rsi_upper
                 }
             else:
-                print(f" ❌ REJECTED. Candidate did not surpass profitability threshold. Keeping previous best.")
+                print(" ❌ REJECTED. Candidate did not surpass profitability threshold. Keeping previous best.")
 
         registry[symbol] = {
             "best_final_value": current_best_val,
