@@ -18,13 +18,17 @@ except ImportError:
 
 
 def run_backtest(symbol, pfast, pslow, mode, stop_param, rsi_period, rsi_upper):
-    if not mt5.initialize():
+    if not mt5.initialize():  # type: ignore[attr-defined]
         return None
 
-    timeframe = mt5.TIMEFRAME_H1
-    num_bars = 5000
-    rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, num_bars)
-    mt5.shutdown()
+    try:
+        timeframe = mt5.TIMEFRAME_H1  # type: ignore[attr-defined]
+        num_bars = 5000
+        rates = mt5.copy_rates_from_pos(  # type: ignore[attr-defined]
+            symbol, timeframe, 0, num_bars
+        )
+    finally:
+        mt5.shutdown()  # type: ignore[attr-defined]
 
     if rates is None or len(rates) == 0:
         return None
