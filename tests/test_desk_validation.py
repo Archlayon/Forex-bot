@@ -31,6 +31,7 @@ from desk_backtest import (
 from desk_journal import DemoTradeJournal
 from desk_learning import TradeTick, analyze_trade_path
 from desk_strategy import trend_direction
+from local_llm_advisor import LocalLLMReviewer
 from mt5_demo import DESK_MAGIC, DemoDeal, MT5DemoGateway
 
 
@@ -320,6 +321,127 @@ class CalendarDateOnlyValidationTests(unittest.TestCase):
         )
         self.assertFalse(blocked.approved)
         self.assertTrue(any("Fed decision" in reason for reason in blocked.reasons))
+
+    def _make_analysis(self, symbol: str = "EURUSD") -> PairAnalysis:
+        return PairAnalysis(
+            symbol,
+            "BUY",
+            1.1,
+            1.11,
+            1.10,
+            55,
+            0.01,
+            0.015,
+            "London",
+            "cross",
+        )
+
+    def test_challenger_blocks_when_calendar_unavailable(self):
+        now = 1_800_000_000
+        result = ChallengeAgent().review(
+            self._make_analysis(),
+            0.0001,
+            [],
+            news_available=True,
+            calendar_available=False,
+            current_time=now,
+        )
+        self.assertFalse(result.approved)
+        self.assertTrue(
+            any("calendar is unavailable" in r for r in result.reasons),
+            f"Expected calendar-unavailable block, got: {result.reasons}",
+        )
+
+    def test_challenger_blocks_when_high_impact_event_in_window(self):
+        now = 1_800_000_000
+        result = ChallengeAgent().review(
+            self._make_analysis(),
+            0.0001,
+            [],
+            news_available=True,
+            calendar_available=True,
+            calendar_events=(
+                CalendarEvent(now + 300, "US", "high", "Fed decision", "", "", ""),
+            ),
+            current_time=now,
+        )
+        self.assertFalse(result.approved)
+        self.assertTrue(
+            any("Fed decision" in r for r in result.reasons),
+            f"Expected Fed decision block, got: {result.reasons}",
+        )
+
+    def test_challenger_blocks_when_news_interpreter_disabled(self):
+        now = 1_800_000_000
+        agent = ChallengeAgent(local_llm_reviewer=LocalLLMReviewer(enabled=False))
+        result = agent.review(
+            self._make_analysis(),
+            0.0001,
+            [],
+            news_available=True,
+            calendar_available=True,
+            current_time=now,
+        )
+        self.assertFalse(result.approved)
+        self.assertTrue(
+            any("News interpreter is off" in r for r in result.reasons),
+            f"Expected news-interpreter-off block, got: {result.reasons}",
+        )
+
+    def test_challenger_blocks_when_news_feed_unavailable(self):
+        now = 1_800_000_000
+        agent = ChallengeAgent(local_llm_reviewer=LocalLLMReviewer(enabled=True))
+        result = agent.review(
+            self._make_analysis(),
+            0.0001,
+            [],
+            news_available=False,
+            calendar_available=True,
+            current_time=now,
+        )
+        self.assertFalse(result.approved)
+        self.assertTrue(
+            any("News feed is unavailable" in r for r in result.reasons),
+            f"Expected news-feed-unavailable block, got: {result.reasons}",
+        )
+
+    def test_challenger_blocks_when_reviewer_raises(self):
+        now = 1_800_000_000
+
+        class FailingReviewer(LocalLLMReviewer):
+            def review(self, setup, *, purpose="setup"):
+                raise RuntimeError("LLM is on fire")
+
+        agent = ChallengeAgent(local_llm_reviewer=FailingReviewer(enabled=True))
+        result = agent.review(
+            self._make_analysis(),
+            0.0001,
+            [SimpleNamespace(headline="Eurozone CPI beats expectations")],
+            news_available=True,
+            calendar_available=True,
+            current_time=now,
+        )
+        self.assertFalse(result.approved)
+        self.assertTrue(
+            any("News interpretation failed" in r or "LLM news block" in r for r in result.reasons),
+            f"Expected reviewer-failure block, got: {result.reasons}",
+        )
+
+    def test_challenger_blocks_unmapped_symbol(self):
+        now = 1_800_000_000
+        result = ChallengeAgent().review(
+            self._make_analysis("EURUSD.m"),
+            0.0001,
+            [],
+            news_available=True,
+            calendar_available=True,
+            current_time=now,
+        )
+        self.assertFalse(result.approved)
+        self.assertTrue(
+            any("No currency mapping" in r for r in result.reasons),
+            f"Expected unmapped-symbol block, got: {result.reasons}",
+        )
 
 
 class HistoricalStrategyValidationTests(unittest.TestCase):

@@ -12,14 +12,19 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Sequence
 
+from desk_blocked_trades import BlockedTradeStore
+from desk_news_interpretation import (
+    blocking_interpretations,
+    interpret_news_headlines,
+)
 from desk_strategy import (
     ATR_PERIOD,
-    FAST_PERIOD,
-    SLOW_PERIOD,
-    STOP_ATR_MULTIPLIER,
     BASELINE_STRATEGY,
+    FAST_PERIOD,
     HYBRID_STRATEGY,
     MEAN_REVERSION_STRATEGY,
+    SLOW_PERIOD,
+    STOP_ATR_MULTIPLIER,
     STRATEGY_LABELS,
     atr,
     crossover_direction,
@@ -28,8 +33,6 @@ from desk_strategy import (
     trend_direction,
     weighted_confluence_score,
 )
-from desk_blocked_trades import BlockedTradeStore
-from desk_news_interpretation import interpret_news_headlines, blocking_interpretations, NewsInterpretation
 from local_llm_advisor import LocalLLMReviewer
 
 PAIR_CURRENCIES = {
@@ -594,6 +597,12 @@ class ChallengeAgent:
                 ("No aligned multi-timeframe entry signal to challenge.",),
                 (),
             )
+        if analysis.symbol not in PAIR_CURRENCIES:
+            return Challenge(
+                False, "NO ENTRY",
+                (f"No currency mapping for {analysis.symbol}; news/calendar gates cannot run.",),
+                (),
+            )
         if not data_available:
             reasons.append("MT5 quote, symbol, or completed-bar data is unavailable.")
         if (
@@ -608,11 +617,11 @@ class ChallengeAgent:
             reasons.append("A valid live bid/ask spread is unavailable.")
         elif spread > analysis.atr * 0.30:
             reasons.append(
-                f"Spread exceeds 30% of recent H1 ATR (extreme spread regime)."
+                "Spread exceeds 30% of recent H1 ATR (extreme spread regime)."
             )
         elif spread > analysis.atr * 0.15:
             reasons.append(
-                f"Spread exceeds 15% of recent H1 ATR (elevated; reduce size)."
+                "Spread exceeds 15% of recent H1 ATR (elevated; reduce size)."
             )
         if analysis.strategy_id not in {
             MEAN_REVERSION_STRATEGY,
@@ -632,9 +641,11 @@ class ChallengeAgent:
             ):
                 reasons.append("The H1 SMA trend does not confirm the proposed direction.")
 
-        # Calendar: warnings only, never hard-block
-        calendar_warnings = []
+        # Calendar: fail closed — missing calendar or high-impact event blocks entries.
+        calendar_blocks = []
         now = int(time.time()) if current_time is None else current_time
+        if not calendar_available:
+            calendar_blocks.append("Economic calendar is unavailable; entries blocked.")
         for event in relevant_high_impact_events(
             analysis.symbol,
             calendar_events,
@@ -644,30 +655,32 @@ class ChallengeAgent:
                 event_time = datetime.fromtimestamp(
                     event.timestamp, timezone.utc
                 ).strftime("%Y-%m-%d UTC (time unknown)")
-                calendar_warnings.append(
-                    f"High-impact {event.country} event on {event_time}: "
-                    f"{event.event}; proceed with caution."
+                calendar_blocks.append(
+                    f"Blocked: high-impact {event.country} event on {event_time}: "
+                    f"{event.event}."
                 )
             else:
                 event_time = datetime.fromtimestamp(
                     event.timestamp, timezone.utc
                 ).strftime("%Y-%m-%d %H:%M UTC")
-                calendar_warnings.append(
-                    f"High-impact {event.country} event near entry ({event_time}): "
-                    f"{event.event}; proceed with caution."
+                calendar_blocks.append(
+                    f"Blocked: high-impact {event.country} event near entry ({event_time}): "
+                    f"{event.event}."
                 )
 
-        # LLM news interpretation (replaces keyword filtering)
+        # LLM news interpretation: fail closed.
         news_block_reasons = []
-        if self.local_llm_reviewer is not None and self.local_llm_reviewer.enabled:
+        if not news_available:
+            news_block_reasons.append("News feed is unavailable; entries blocked.")
+        elif self.local_llm_reviewer is None or not self.local_llm_reviewer.enabled:
+            news_block_reasons.append("News interpreter is off; entries blocked.")
+        else:
             try:
                 headline_texts = [h.headline for h in headlines]
                 interpretations = interpret_news_headlines(
                     self.local_llm_reviewer,
                     analysis.symbol,
                     headline_texts,
-                    base_currency="USD",
-                    quote_currency=analysis.symbol[:3],
                 )
                 news_interpretations = interpretations
                 blockers = blocking_interpretations(interpretations, min_confidence=60)
@@ -676,16 +689,15 @@ class ChallengeAgent:
                         f"LLM news block ({impact_label(interp.impact)}, "
                         f"conf {interp.confidence}%): {interp.headline}"
                     )
-            except Exception:
-                pass  # Fail open: if LLM fails, don't block on news
-        elif not news_available:
-            # No LLM and no news: permissive (don't block just because news is down)
-            pass
+            except Exception as error:
+                news_block_reasons.append(
+                    f"News interpretation failed ({type(error).__name__}); entries blocked."
+                )
 
-        all_reasons = list(reasons) + calendar_warnings + news_block_reasons
+        all_reasons = list(reasons) + calendar_blocks + news_block_reasons
 
         if all_reasons:
-            blocked_by = _determine_blocker(reasons, news_block_reasons, calendar_warnings)
+            blocked_by = self._determine_blocker(reasons, news_block_reasons, calendar_blocks)
             self._record_blocked_trade(
                 analysis, spread, headlines, calendar_events,
                 all_reasons, blocked_by, now,
@@ -701,7 +713,7 @@ class ChallengeAgent:
                 f"The {STRATEGY_LABELS.get(analysis.strategy_id, analysis.strategy_id)} "
                 "signal, spread, and data checks passed.",
                 "Headlines are interpreted by local LLM, not keyword-matched.",
-                "High-impact scheduled events are warnings, not hard blocks.",
+                "High-impact scheduled events and missing calendar/news feeds block entries.",
             ),
             news_interpretations,
         )
