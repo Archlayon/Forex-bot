@@ -46,9 +46,7 @@ def _split_symbol(symbol: str) -> tuple[str, str]:
     symbol = symbol.upper().strip()
     if len(symbol) == 6:
         return symbol[:3], symbol[3:]
-    if len(symbol) == 3:
-        return symbol, "USD"  # Default quote for single-currency symbols
-    return "USD", "USD"  # Fail-safe defaults
+    raise ValueError(f"Cannot split symbol {symbol!r} into base and quote currencies")
 
 
 def interpret_news_headlines(
@@ -161,17 +159,17 @@ def _interpret_single(
             should_block = bool(data.get("should_block", False))
             reasoning = str(data.get("reasoning", advisory.summary))
         else:
-            # No parseable JSON: treat as neutral/low but still block to be safe
+            # No parseable JSON: treat as a hard block with full confidence
             # until the LLM output format is fixed.
             direction = "NEUTRAL"
             impact = "medium"
-            confidence = 50
+            confidence = 100
             should_block = True
             reasoning = f"Unparseable LLM response: {advisory.summary[:100]}; failing closed."
     except (json.JSONDecodeError, ValueError, KeyError, TypeError):
         direction = "NEUTRAL"
         impact = "medium"
-        confidence = 50
+        confidence = 100
         should_block = True
         reasoning = f"LLM response parse error; news gate fails closed."
 
