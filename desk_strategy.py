@@ -29,6 +29,15 @@ STRATEGY_LABELS = {
     HYBRID_STRATEGY: "Regime-switching hybrid",
 }
 
+BAR_SECONDS = {
+    "D1": 86_400,
+    "H4": 14_400,
+    "H1": 3_600,
+    "M30": 1_800,
+    "M15": 900,
+    "M5": 300,
+}
+
 
 class CandleLike(Protocol):
     @property
@@ -300,4 +309,36 @@ def confluence_signal(
         return "BUY"
     if score <= -threshold:
         return "SELL"
+    return None
+
+
+def completed_bar_problem(
+    name: str,
+    candles: Sequence,
+    server_now: int,
+    *,
+    max_age_bars: int = 3,
+) -> str | None:
+    """Check whether the last candle on a timeframe has closed.
+
+    Uses broker server time (server_now) rather than local wall-clock time,
+    because MT5 bar timestamps are broker server time. A bar is complete when
+    its timestamp plus its period is at or before server_now.
+
+    Returns a problem description string, or None when the bar is closed
+    and fresh enough.
+    """
+    period = BAR_SECONDS.get(name)
+    if period is None:
+        return f"{name}: unknown timeframe."
+    if not candles:
+        return f"{name}: no bars."
+    stamps = [c.timestamp for c in candles]
+    if any(b <= a for a, b in zip(stamps, stamps[1:])):
+        return f"{name}: duplicate or out-of-order timestamps."
+    close = stamps[-1] + period
+    if close > server_now:
+        return f"{name}: last bar has not closed."
+    if server_now - close > max_age_bars * period:
+        return f"{name}: last completed bar is stale."
     return None
