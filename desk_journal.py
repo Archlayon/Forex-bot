@@ -129,76 +129,17 @@ class TradeMemoryReview:
 
 
 class DemoTradeJournal:
-    def __init__(self, path: Path | None = None):
+    def __init__(self, path: Path | None = None, read_only: bool = False):
         self.path = JOURNAL_PATH if path is None else path
-        if path is None:
-            ensure_user_data_directory()
-            migrate_legacy_journal(self.path)
-        with self._connect() as connection:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS journal_events (
-                    id INTEGER PRIMARY KEY,
-                    timestamp INTEGER NOT NULL,
-                    timestamp_msc INTEGER,
-                    kind TEXT NOT NULL,
-                    symbol TEXT NOT NULL,
-                    side TEXT NOT NULL,
-                    ticket INTEGER,
-                    price REAL,
-                    volume REAL,
-                    pnl REAL,
-                    signal TEXT NOT NULL,
-                    challenge TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    details TEXT NOT NULL,
-                    order_ticket INTEGER,
-                    position_id INTEGER,
-                    account_login INTEGER
-                )
-                """
-            )
-            columns = {
-                row[1]
-                for row in connection.execute(
-                    "PRAGMA table_info(journal_events)"
-                ).fetchall()
-            }
-            if "order_ticket" not in columns:
-                connection.execute(
-                    "ALTER TABLE journal_events ADD COLUMN order_ticket INTEGER"
-                )
-            if "timestamp_msc" not in columns:
-                connection.execute(
-                    "ALTER TABLE journal_events ADD COLUMN timestamp_msc INTEGER"
-                )
-            if "position_id" not in columns:
-                connection.execute(
-                    "ALTER TABLE journal_events ADD COLUMN position_id INTEGER"
-                )
-            if "account_login" not in columns:
-                connection.execute(
-                    "ALTER TABLE journal_events ADD COLUMN account_login INTEGER"
-                )
-            unique_ticket_index = False
-            for index_row in connection.execute(
-                "PRAGMA index_list(journal_events)"
-            ).fetchall():
-                if not index_row[2]:
-                    continue
-                index_columns = [
-                    row[2]
-                    for row in connection.execute(
-                        f"PRAGMA index_info({index_row[1]})"
-                    ).fetchall()
-                ]
-                if index_columns == ["ticket"]:
-                    unique_ticket_index = True
-                    break
-            if unique_ticket_index:
+        self._read_only = read_only
+        if not read_only:
+            if path is None:
+                ensure_user_data_directory()
+                migrate_legacy_journal(self.path)
+            with self._connect() as connection:
                 connection.execute(
                     """
-                    CREATE TABLE journal_events_rebuild (
+                    CREATE TABLE IF NOT EXISTS journal_events (
                         id INTEGER PRIMARY KEY,
                         timestamp INTEGER NOT NULL,
                         timestamp_msc INTEGER,
@@ -219,146 +160,220 @@ class DemoTradeJournal:
                     )
                     """
                 )
-                connection.execute(
-                    """
-                    INSERT INTO journal_events_rebuild
-                        (id, timestamp, timestamp_msc, kind, symbol, side, ticket, price, volume,
-                         pnl, signal, challenge, action, details, order_ticket,
-                         position_id, account_login)
-                    SELECT id, timestamp, timestamp_msc, kind, symbol, side, ticket, price, volume,
-                           pnl, signal, challenge, action, details, order_ticket,
-                           position_id, account_login
-                    FROM journal_events
-                    """
-                )
-                connection.execute("DROP TABLE journal_events")
-                connection.execute(
-                    "ALTER TABLE journal_events_rebuild RENAME TO journal_events"
-                )
-            legacy_deals = connection.execute(
-                """
-                SELECT id, details FROM journal_events
-                WHERE kind = 'deal' AND position_id IS NULL
-                """
-            ).fetchall()
-            for event_id, details in legacy_deals:
-                match = re.search(r"\bPosition\s+(\d+)\b", str(details))
-                if match is not None:
+                columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(journal_events)"
+                    ).fetchall()
+                }
+                if "order_ticket" not in columns:
                     connection.execute(
-                        "UPDATE journal_events SET position_id = ? WHERE id = ?",
-                        (int(match.group(1)), event_id),
+                        "ALTER TABLE journal_events ADD COLUMN order_ticket INTEGER"
                     )
-            connection.execute(
-                """
-                UPDATE journal_events SET timestamp_msc = timestamp * 1000
-                WHERE kind = 'deal' AND timestamp_msc IS NULL
-                """
-            )
-            connection.execute(
-                """
-                UPDATE journal_events SET account_login = -1
-                WHERE kind = 'deal' AND account_login IS NULL
-                """
-            )
-            connection.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS journal_events_account_ticket
-                ON journal_events(account_login, ticket)
-                WHERE kind = 'deal' AND ticket IS NOT NULL
-                """
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS journal_events_position "
-                "ON journal_events(position_id, action)"
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS journal_events_account_position "
-                "ON journal_events(account_login, position_id, action)"
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS trade_contexts (
-                    account_login INTEGER NOT NULL,
-                    order_ticket INTEGER NOT NULL,
-                    symbol TEXT NOT NULL,
-                    side TEXT NOT NULL,
-                    timestamp INTEGER NOT NULL,
-                    context_json TEXT NOT NULL,
-                    PRIMARY KEY (account_login, order_ticket)
+                if "timestamp_msc" not in columns:
+                    connection.execute(
+                        "ALTER TABLE journal_events ADD COLUMN timestamp_msc INTEGER"
+                    )
+                if "position_id" not in columns:
+                    connection.execute(
+                        "ALTER TABLE journal_events ADD COLUMN position_id INTEGER"
+                    )
+                if "account_login" not in columns:
+                    connection.execute(
+                        "ALTER TABLE journal_events ADD COLUMN account_login INTEGER"
+                    )
+                unique_ticket_index = False
+                for index_row in connection.execute(
+                    "PRAGMA index_list(journal_events)"
+                ).fetchall():
+                    if not index_row[2]:
+                        continue
+                    index_columns = [
+                        row[2]
+                        for row in connection.execute(
+                            f"PRAGMA index_info({index_row[1]})"
+                        ).fetchall()
+                    ]
+                    if index_columns == ["ticket"]:
+                        unique_ticket_index = True
+                        break
+                if unique_ticket_index:
+                    connection.execute(
+                        """
+                        CREATE TABLE journal_events_rebuild (
+                            id INTEGER PRIMARY KEY,
+                            timestamp INTEGER NOT NULL,
+                            timestamp_msc INTEGER,
+                            kind TEXT NOT NULL,
+                            symbol TEXT NOT NULL,
+                            side TEXT NOT NULL,
+                            ticket INTEGER,
+                            price REAL,
+                            volume REAL,
+                            pnl REAL,
+                            signal TEXT NOT NULL,
+                            challenge TEXT NOT NULL,
+                            action TEXT NOT NULL,
+                            details TEXT NOT NULL,
+                            order_ticket INTEGER,
+                            position_id INTEGER,
+                            account_login INTEGER
+                        )
+                        """
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO journal_events_rebuild
+                            (id, timestamp, timestamp_msc, kind, symbol, side, ticket, price, volume,
+                             pnl, signal, challenge, action, details, order_ticket,
+                             position_id, account_login)
+                        SELECT id, timestamp, timestamp_msc, kind, symbol, side, ticket, price, volume,
+                               pnl, signal, challenge, action, details, order_ticket,
+                               position_id, account_login
+                        FROM journal_events
+                        """
+                    )
+                    connection.execute("DROP TABLE journal_events")
+                    connection.execute(
+                        "ALTER TABLE journal_events_rebuild RENAME TO journal_events"
+                    )
+                legacy_deals = connection.execute(
+                    """
+                    SELECT id, details FROM journal_events
+                    WHERE kind = 'deal' AND position_id IS NULL
+                    """
+                ).fetchall()
+                for event_id, details in legacy_deals:
+                    match = re.search(r"\bPosition\s+(\d+)\b", str(details))
+                    if match is not None:
+                        connection.execute(
+                            "UPDATE journal_events SET position_id = ? WHERE id = ?",
+                            (int(match.group(1)), event_id),
+                        )
+                connection.execute(
+                    """
+                    UPDATE journal_events SET timestamp_msc = timestamp * 1000
+                    WHERE kind = 'deal' AND timestamp_msc IS NULL
+                    """
                 )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS trade_path_reviews (
-                    account_login INTEGER NOT NULL,
-                    position_id INTEGER NOT NULL,
-                    status TEXT NOT NULL,
-                    message TEXT NOT NULL,
-                    tick_count INTEGER NOT NULL,
-                    mfe_r REAL,
-                    mae_r REAL,
-                    mfe_time_seconds INTEGER,
-                    mae_time_seconds INTEGER,
-                    actual_net_r REAL,
-                    alternatives_json TEXT NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    PRIMARY KEY (account_login, position_id)
+                connection.execute(
+                    """
+                    UPDATE journal_events SET account_login = -1
+                    WHERE kind = 'deal' AND account_login IS NULL
+                    """
                 )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS trade_reflections (
-                    account_login INTEGER NOT NULL,
-                    position_id INTEGER NOT NULL,
-                    symbol TEXT NOT NULL,
-                    side TEXT NOT NULL,
-                    strategy_id TEXT NOT NULL,
-                    strategy_version TEXT NOT NULL,
-                    session TEXT NOT NULL,
-                    market_regime TEXT NOT NULL,
-                    high_impact_event INTEGER NOT NULL,
-                    net_pnl REAL NOT NULL,
-                    actual_net_r REAL,
-                    closed_at INTEGER NOT NULL,
-                    reflection TEXT NOT NULL,
-                    PRIMARY KEY (account_login, position_id)
+                connection.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS journal_events_account_ticket
+                    ON journal_events(account_login, ticket)
+                    WHERE kind = 'deal' AND ticket IS NOT NULL
+                    """
                 )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS daily_journal_notes (
-                    journal_date TEXT PRIMARY KEY,
-                    note TEXT NOT NULL,
-                    updated_at INTEGER NOT NULL
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS journal_events_position "
+                    "ON journal_events(position_id, action)"
                 )
-                """
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS journal_events_timestamp "
-                "ON journal_events(timestamp DESC, id DESC)"
-            )
-            connection.execute(
-                """
-                CREATE INDEX IF NOT EXISTS trade_reflections_memory_lookup
-                ON trade_reflections(
-                    account_login, symbol, strategy_id, side, market_regime,
-                    session, high_impact_event, closed_at DESC
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS journal_events_account_position "
+                    "ON journal_events(account_login, position_id, action)"
                 )
-                """
-            )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS trade_contexts (
+                        account_login INTEGER NOT NULL,
+                        order_ticket INTEGER NOT NULL,
+                        symbol TEXT NOT NULL,
+                        side TEXT NOT NULL,
+                        timestamp INTEGER NOT NULL,
+                        context_json TEXT NOT NULL,
+                        PRIMARY KEY (account_login, order_ticket)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS trade_path_reviews (
+                        account_login INTEGER NOT NULL,
+                        position_id INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        tick_count INTEGER NOT NULL,
+                        mfe_r REAL,
+                        mae_r REAL,
+                        mfe_time_seconds INTEGER,
+                        mae_time_seconds INTEGER,
+                        actual_net_r REAL,
+                        alternatives_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (account_login, position_id)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS trade_reflections (
+                        account_login INTEGER NOT NULL,
+                        position_id INTEGER NOT NULL,
+                        symbol TEXT NOT NULL,
+                        side TEXT NOT NULL,
+                        strategy_id TEXT NOT NULL,
+                        strategy_version TEXT NOT NULL,
+                        session TEXT NOT NULL,
+                        market_regime TEXT NOT NULL,
+                        high_impact_event INTEGER NOT NULL,
+                        net_pnl REAL NOT NULL,
+                        actual_net_r REAL,
+                        closed_at INTEGER NOT NULL,
+                        reflection TEXT NOT NULL,
+                        PRIMARY KEY (account_login, position_id)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS daily_journal_notes (
+                        journal_date TEXT PRIMARY KEY,
+                        note TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS journal_events_timestamp "
+                    "ON journal_events(timestamp DESC, id DESC)"
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS trade_reflections_memory_lookup
+                    ON trade_reflections(
+                        account_login, symbol, strategy_id, side, market_regime,
+                        session, high_impact_event, closed_at DESC
+                    )
+                    """
+                )
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(self.path, timeout=5)
+        if self._read_only:
+            uri = f"file:{self.path}?mode=ro"
+            connection = sqlite3.connect(uri, uri=True, timeout=5)
+        else:
+            connection = sqlite3.connect(self.path, timeout=5)
         try:
             connection.execute("PRAGMA busy_timeout = 5000")
-            with connection:
+            if self._read_only:
                 yield connection
+            else:
+                with connection:
+                    yield connection
         finally:
             connection.close()
+
+    def _require_write_mode(self) -> None:
+        if self._read_only:
+            raise RuntimeError(
+                "This journal was opened read-only; write operations are not permitted."
+            )
 
     def record_decision(
         self,
@@ -370,17 +385,19 @@ class DemoTradeJournal:
         action: str,
         details: str,
     ) -> None:
+        self._require_write_mode()
         with self._connect() as connection:
             connection.execute(
                 """
                 INSERT INTO journal_events
                     (timestamp, kind, symbol, side, signal, challenge, action, details)
-                VALUES (?, 'decision', ?, ?, ?, ?, ?, ?)
+                    VALUES (?, 'decision', ?, ?, ?, ?, ?, ?)
                 """,
                 (int(time.time()), symbol, side, signal, challenge, action, details),
             )
 
     def record_deals(self, deals: Sequence[DemoDeal]) -> int:
+        self._require_write_mode()
         inserted = 0
         with self._connect() as connection:
             for deal in deals:
@@ -425,6 +442,7 @@ class DemoTradeJournal:
         context: dict[str, object],
         timestamp: int | None = None,
     ) -> None:
+        self._require_write_mode()
         if account_login <= 0:
             raise ValueError("A valid MT5 account login is required for trade context.")
         if order_ticket <= 0:
@@ -454,6 +472,18 @@ class DemoTradeJournal:
                 ),
             )
 
+    def account_logins(self) -> list[int]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT DISTINCT account_login
+                FROM journal_events
+                WHERE kind = 'deal'
+                ORDER BY account_login
+                """
+            ).fetchall()
+        return [int(row[0]) for row in rows if row[0] is not None]
+
     def learning_report(
         self,
         limit: int = 25,
@@ -462,8 +492,10 @@ class DemoTradeJournal:
     ) -> TradeLearningReport:
         if not 1 <= limit <= 100:
             raise ValueError("Learning report limit must be between 1 and 100.")
-        if account_login is not None and account_login <= 0:
-            raise ValueError("Learning report account login must be positive.")
+        if account_login is not None and (account_login == 0 or account_login < -1):
+            raise ValueError(
+                "Learning report account login must be positive, or -1 for legacy/unattributed trades."
+            )
         with self._connect() as connection:
             groups = connection.execute(
                 """
@@ -1030,6 +1062,7 @@ class DemoTradeJournal:
         metrics: TradePathMetrics,
         actual_net_r: float | None,
     ) -> None:
+        self._require_write_mode()
         alternatives = [
             {
                 "name": item.name,
@@ -1140,6 +1173,7 @@ class DemoTradeJournal:
         return str(row[0]) if row else ""
 
     def save_daily_note(self, journal_date: str, note: str) -> None:
+        self._require_write_mode()
         self._validated_journal_date(journal_date)
         if not isinstance(note, str):
             raise ValueError("Journal note must be text.")
