@@ -27,6 +27,7 @@ from desk_strategy import (
     STOP_ATR_MULTIPLIER,
     STRATEGY_LABELS,
     atr,
+    completed_bar_problem,
     crossover_direction,
     sma,
     strategy_signal,
@@ -172,6 +173,7 @@ class PairResearchAgent:
         h4_candles: Sequence[Candle] = (),
         daily_candles: Sequence[Candle] = (),
         strategy_id: str = BASELINE_STRATEGY,
+        server_now: int | None = None,
     ) -> PairAnalysis:
         timeframes = (
             ("D1", daily_candles),
@@ -196,23 +198,24 @@ class PairResearchAgent:
         atr = _atr(candles)
 
         # Enforce completed-bar filter: never trade on a forming (incomplete) bar.
-        # If the last candle on any timeframe is still forming, signals could flip
-        # mid-candle and backtests won't reveal it. Return WAIT until the bar closes.
-        now = int(time.time())
-        bar_periods = {
-            "D1": 86_400,
-            "H4": 14_400,
-            "H1": 3_600,
-            "M30": 1_800,
-            "M15": 900,
-            "M5": 300,
-        }
+        # If server_now is not provided, we cannot verify bar completion and wait.
+        if server_now is None:
+            return PairAnalysis(
+                symbol,
+                "WAIT",
+                closes[-1] if closes else None,
+                None,
+                None,
+                None,
+                atr,
+                None,
+                session,
+                "Server time unavailable; cannot verify bar completion.",
+                strategy_id=strategy_id,
+            )
         for name, timeframe_candles in timeframes:
-            if not timeframe_candles:
-                continue
-            last = timeframe_candles[-1]
-            period = bar_periods.get(name, 300)
-            if last.timestamp + period > now:
+            problem = completed_bar_problem(name, timeframe_candles, server_now)
+            if problem is not None:
                 return PairAnalysis(
                     symbol,
                     "WAIT",
@@ -223,8 +226,7 @@ class PairResearchAgent:
                     atr,
                     None,
                     session,
-                    f"{name} last bar is still forming (timestamp={last.timestamp}, "
-                    f"would close at {last.timestamp + period}); waiting for bar close.",
+                    problem,
                     strategy_id=strategy_id,
                 )
 

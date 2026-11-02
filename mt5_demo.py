@@ -119,6 +119,7 @@ class PairSnapshot:
     candles_by_timeframe: Mapping[str, tuple[Candle, ...]] = field(default_factory=dict)
     positions_available: bool = True
     point: float | None = None
+    server_time: int | None = None
 
 
 @dataclass(frozen=True)
@@ -533,6 +534,7 @@ class MT5DemoGateway:
             error=quote_error,
             candles_by_timeframe=candles_by_timeframe,
             point=float(info.point or 0),
+            server_time=int(tick.time_msc // 1000) if tick and tick.time_msc else None,
         )
 
     def calculate_demo_volume(

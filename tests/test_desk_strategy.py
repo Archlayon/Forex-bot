@@ -57,18 +57,26 @@ class SharedStrategyTests(unittest.TestCase):
 
     def test_live_pair_agent_still_uses_shared_direction_and_crossover(self):
         closes = [100.0] * 45 + [101.0]
-        candles = tuple(
-            Candle(index, close, close + 0.3, close - 0.3, close)
-            for index, close in enumerate(closes)
-        )
+        server_now = 1_700_000_000
+        # Each timeframe gets candles whose last bar closes at server_now,
+        # so all pass the completed-bar check with server time.
+        period_by_tf = {"D1": 86_400, "H4": 14_400, "H1": 3_600,
+                        "M30": 1_800, "M15": 900, "M5": 300}
+        tf_candles = {}
+        for name, period in period_by_tf.items():
+            tf_candles[name] = tuple(
+                Candle(server_now - (len(closes) - i) * period, close, close + 0.3, close - 0.3, close)
+                for i, close in enumerate(closes)
+            )
         report = PairResearchAgent().analyze(
             "EURUSD",
-            candles,
-            daily_candles=candles,
-            h4_candles=candles,
-            m30_candles=candles,
-            m15_candles=candles,
-            m5_candles=candles,
+            tf_candles["H1"],
+            daily_candles=tf_candles["D1"],
+            h4_candles=tf_candles["H4"],
+            m30_candles=tf_candles["M30"],
+            m15_candles=tf_candles["M15"],
+            m5_candles=tf_candles["M5"],
+            server_now=server_now,
         )
         self.assertEqual(report.signal, "BUY")
 

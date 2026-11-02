@@ -26,24 +26,31 @@ class EntryConsensusTests(unittest.TestCase):
         self.assertIn("strategy-specific range rule", hybrid.rationale)
 
     def test_valid_mean_reversion_signal_is_not_blocked_by_flat_confluence(self):
-        flat = tuple(
-            Candle(index * 60, 1.0, 1.01, 0.99, 1.0)
-            for index in range(60)
-        )
+        server_now = 1_700_000_000
+        period_by_tf = {"D1": 86_400, "H4": 14_400, "H1": 3_600,
+                        "M30": 1_800, "M15": 900, "M5": 300}
+        tf_candles = {}
+        for name, period in period_by_tf.items():
+            tf_candles[name] = tuple(
+                Candle(server_now - (60 - i) * period, 1.0, 1.01, 0.99, 1.0)
+                for i in range(60)
+            )
         closes = [100.0 - index for index in range(45)] + [62.0]
         m5 = tuple(
-            Candle(index * 300, close, close + 0.2, close - 0.2, close)
-            for index, close in enumerate(closes)
+            Candle(server_now - (46 - i) * 300, close, close + 0.2, close - 0.2, close)
+            for i, close in enumerate(closes)
         )
+        tf_candles["M5"] = m5
         analysis = PairResearchAgent().analyze(
             "EURUSD",
-            flat,
-            daily_candles=flat,
-            h4_candles=flat,
-            m30_candles=flat,
-            m15_candles=flat,
-            m5_candles=m5,
+            tf_candles["H1"],
+            daily_candles=tf_candles["D1"],
+            h4_candles=tf_candles["H4"],
+            m30_candles=tf_candles["M30"],
+            m15_candles=tf_candles["M15"],
+            m5_candles=tf_candles["M5"],
             strategy_id=MEAN_REVERSION_STRATEGY,
+            server_now=server_now,
         )
 
         self.assertEqual(analysis.signal, "BUY")

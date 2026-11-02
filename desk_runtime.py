@@ -804,6 +804,7 @@ class DeskAgentCoordinator:
                 m30_candles=pair.candles_by_timeframe.get("M30", ()),
                 m5_candles=pair.candles_by_timeframe.get("M5", ()),
                 h4_candles=pair.candles_by_timeframe.get("H4", ()),
+                server_now=pair.server_time,
             )
             matched_news = self._matching_news(pair.requested_symbol, headlines)
             challenge = self.challenge_agent.review(
