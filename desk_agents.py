@@ -191,6 +191,40 @@ class PairResearchAgent:
         closes = [candle.close for candle in candles]
         session = session_for_timestamp(candles[-1].timestamp) if candles else "Unknown"
         atr = _atr(candles)
+
+        # Enforce completed-bar filter: never trade on a forming (incomplete) bar.
+        # If the last candle on any timeframe is still forming, signals could flip
+        # mid-candle and backtests won't reveal it. Return WAIT until the bar closes.
+        now = int(time.time())
+        bar_periods = {
+            "D1": 86_400,
+            "H4": 14_400,
+            "H1": 3_600,
+            "M30": 1_800,
+            "M15": 900,
+            "M5": 300,
+        }
+        for name, timeframe_candles in timeframes:
+            if not timeframe_candles:
+                continue
+            last = timeframe_candles[-1]
+            period = bar_periods.get(name, 300)
+            if last.timestamp + period > now:
+                return PairAnalysis(
+                    symbol,
+                    "WAIT",
+                    closes[-1] if closes else None,
+                    None,
+                    None,
+                    None,
+                    atr,
+                    None,
+                    session,
+                    f"{name} last bar is still forming (timestamp={last.timestamp}, "
+                    f"would close at {last.timestamp + period}); waiting for bar close.",
+                    strategy_id=strategy_id,
+                )
+
         if any(len(timeframe_candles) < SLOW_PERIOD + 1 for _, timeframe_candles in timeframes):
             return PairAnalysis(
                 symbol,

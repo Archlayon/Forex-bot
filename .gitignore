@@ -1,4 +1,5 @@
-i needvenv/
+venv/
+.venv/
 build/
 dist/
 __pycache__/

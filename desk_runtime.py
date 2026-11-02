@@ -673,6 +673,7 @@ class DeskAgentCoordinator:
                             broker.account,
                             allow_live_orders=allow_live_orders,
                         )
+                        self.portfolio_kill_switch.record_loss()
                         previous = risk_actions.get(pair.requested_symbol)
                         risk_actions[pair.requested_symbol] = " ".join(
                             part for part in (previous, action) if part
@@ -969,45 +970,37 @@ class DeskAgentCoordinator:
                             + agent_verdict.rationale
                             + ")"
                         )
-                    elif trader_decision is not None and trader_decision.action == "WAIT":
-                        action = (
-                            "BLOCKED: local LLM trader recommends WAIT. "
-                            + trader_decision.reasoning
-                        )
-                    elif (
-                        trader_decision is not None
-                        and trader_decision.action in {"BUY", "SELL"}
-                        and trader_decision.action != analysis.signal
-                    ):
-                        action = (
-                            f"BLOCKED: local LLM trader recommends "
-                            f"{trader_decision.action} but analysis signal is "
-                            f"{analysis.signal}. {trader_decision.reasoning}"
-                        )
                     elif lot_preview is None:
                         action = f"BLOCKED: {lot_note}"
+                    elif self.portfolio_kill_switch.is_stopped():
+                        action = (
+                            "BLOCKED: portfolio kill switch is active "
+                            f"({self.portfolio_kill_switch.status.consecutive_losses} "
+                            f"consecutive losses >= threshold "
+                            f"{self.portfolio_kill_switch.status.loss_threshold}). "
+                            "New entries are halted until the switch is manually reset."
+                        )
                     else:
-                        # Use trader's risk params if auto-execute, otherwise desk defaults
-                        trader_risk = (
-                            trader_decision.risk_percent
-                            if trader_decision is not None
-                            and self.local_llm_trader.auto_execute
-                            else risk_percent
-                        )
-                        trader_rr = (
-                            trader_decision.reward_risk
-                            if trader_decision is not None
-                            and self.local_llm_trader.auto_execute
-                            else reward_risk
-                        )
+                        # LLM trader is advisory-only: its decision is logged for
+                        # context but deterministic rules own sizing and execution.
+                        # Use desk-default risk and reward/risk, never the LLM's.
+                        advisory_note = ""
+                        if trader_decision is not None and trader_decision.available:
+                            advisory_note = (
+                                f" LLM advisory: {trader_decision.action} "
+                                f"(conf {trader_decision.confidence}%) — "
+                                f"{trader_decision.reasoning[:80]}"
+                            )
                         action = self._place_order(
                             pair,
                             analysis,
                             broker.account,
-                            risk_percent=trader_risk,
-                            reward_risk=trader_rr,
+                            risk_percent=risk_percent,
+                            reward_risk=reward_risk,
                             allow_live_orders=allow_live_orders,
                         )
+                        if advisory_note:
+                            action += advisory_note
                         if "filled;" in action:
                             ticket_match = re.search(
                                 r"\bfilled;\s*ticket\s+(\d+)",

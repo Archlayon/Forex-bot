@@ -1,4 +1,9 @@
-"""Portfolio kill switch - stub implementation."""
+"""Portfolio kill switch — stops all new entries after consecutive losses.
+
+Tracks consecutive losing trades and halts new order placement when the
+configured loss threshold is reached. The kill switch is checked before every
+order placement and persists state to disk so it survives restarts.
+"""
 
 from __future__ import annotations
 
@@ -13,8 +18,11 @@ class KillSwitchStatus:
     loss_stopped: bool = False
     loss_threshold: int = 5
     consecutive_losses: int = 0
+    consecutive_wins: int = 0
     spread_paused_symbols: tuple[str, ...] = ()
     last_updated: int = field(default_factory=lambda: int(time.time()))
+    total_losses: int = 0
+    total_wins: int = 0
 
 
 class PortfolioKillSwitch:
@@ -28,8 +36,11 @@ class PortfolioKillSwitch:
                     loss_stopped=data.get("loss_stopped", False),
                     loss_threshold=data.get("loss_threshold", 5),
                     consecutive_losses=data.get("consecutive_losses", 0),
+                    consecutive_wins=data.get("consecutive_wins", 0),
                     spread_paused_symbols=tuple(data.get("spread_paused_symbols", [])),
                     last_updated=data.get("last_updated", int(time.time())),
+                    total_losses=data.get("total_losses", 0),
+                    total_wins=data.get("total_wins", 0),
                 )
             except (OSError, json.JSONDecodeError):
                 pass
@@ -45,10 +56,13 @@ class PortfolioKillSwitch:
                             "loss_stopped": self.status.loss_stopped,
                             "loss_threshold": self.status.loss_threshold,
                             "consecutive_losses": self.status.consecutive_losses,
+                            "consecutive_wins": self.status.consecutive_wins,
                             "spread_paused_symbols": list(
                                 self.status.spread_paused_symbols
                             ),
                             "last_updated": self.status.last_updated,
+                            "total_losses": self.status.total_losses,
+                            "total_wins": self.status.total_wins,
                         },
                         indent=2,
                     ),
@@ -57,3 +71,34 @@ class PortfolioKillSwitch:
                 tmp.replace(self.path)
             except OSError:
                 pass
+
+    def is_stopped(self) -> bool:
+        """Return True if new entries should be blocked."""
+        return self.status.loss_stopped
+
+    def record_loss(self) -> None:
+        """Record a losing trade. Increments consecutive losses; if the
+        threshold is reached, halt all new entries."""
+        self.status.consecutive_losses += 1
+        self.status.consecutive_wins = 0
+        self.status.total_losses += 1
+        self.status.last_updated = int(time.time())
+        if self.status.consecutive_losses >= self.status.loss_threshold:
+            self.status.loss_stopped = True
+        self.save()
+
+    def record_win(self) -> None:
+        """Record a winning trade. Resets consecutive losses."""
+        self.status.consecutive_wins += 1
+        self.status.consecutive_losses = 0
+        self.status.total_wins += 1
+        self.status.last_updated = int(time.time())
+        self.save()
+
+    def reset(self) -> None:
+        """Manually reset the kill switch (e.g., after review)."""
+        self.status.loss_stopped = False
+        self.status.consecutive_losses = 0
+        self.status.consecutive_wins = 0
+        self.status.last_updated = int(time.time())
+        self.save()

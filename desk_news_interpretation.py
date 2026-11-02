@@ -8,6 +8,10 @@ via the local Ollama model. Each headline is classified as:
 
 The ChallengeAgent then uses this to decide whether a headline should block an entry,
 instead of blocking everything that contains words like "rate", "inflation", etc.
+
+SAFETY: The news gate FAILS CLOSED. If the LLM errors, times out, or the feed is
+down, entries are blocked until news can be manually reviewed. A safety check that
+switches off whenever its input is uncertain is not a safety check.
 """
 
 from __future__ import annotations
@@ -32,21 +36,51 @@ class NewsInterpretation:
     should_block: bool  # True if this headline should block entries
 
 
+def _split_symbol(symbol: str) -> tuple[str, str]:
+    """Split a symbol like EURUSD into (base="EUR", quote="USD").
+
+    The base currency is bought/sold; the quote currency is the pricing currency.
+    Getting this backwards means the LLM reads the wrong currencies and makes
+    the wrong risk assessment.
+    """
+    symbol = symbol.upper().strip()
+    if len(symbol) == 6:
+        return symbol[:3], symbol[3:]
+    if len(symbol) == 3:
+        return symbol, "USD"  # Default quote for single-currency symbols
+    return "USD", "USD"  # Fail-safe defaults
+
+
 def interpret_news_headlines(
     reviewer: LocalLLMReviewer,
     symbol: str,
     headlines: Sequence[str],
-    *,
-    base_currency: str = "USD",
-    quote_currency: str = "GBP",
 ) -> tuple[NewsInterpretation, ...]:
     """Interpret a list of headlines using the local LLM.
 
     Returns interpretations sorted by impact (high first).
-    If the LLM is disabled or unavailable, falls back to permissive (no blocks).
+
+    FAILS CLOSED: if the LLM is disabled, unavailable, errors, or times out,
+    every headline is treated as a BLOCK with high impact and full confidence.
+    This prevents trading through uncertain news conditions.
     """
+    base_currency, quote_currency = _split_symbol(symbol)
+
     if not reviewer.enabled:
-        return ()
+        # LLM disabled: fail closed — block all headlines until manually reviewed.
+        return tuple(
+            NewsInterpretation(
+                headline=h[:200],
+                symbol=symbol,
+                direction="NEUTRAL",
+                impact="high",
+                confidence=100,
+                reasoning="Local LLM reviewer is disabled; news gate fails closed.",
+                should_block=True,
+            )
+            for h in headlines
+            if h.strip()
+        )
 
     interpretations: list[NewsInterpretation] = []
 
@@ -72,7 +106,11 @@ def _interpret_single(
     base_currency: str,
     quote_currency: str,
 ) -> NewsInterpretation | None:
-    """Interpret a single headline via the LLM."""
+    """Interpret a single headline via the LLM.
+
+    Returns None only if the LLM call itself fails; the caller treats None as
+    a BLOCK (fail closed).
+    """
     setup = {
         "symbol": symbol,
         "headline": headline,
@@ -87,10 +125,28 @@ def _interpret_single(
     try:
         advisory = reviewer.review(setup, purpose="news_interpretation")
     except Exception:
-        return None
+        # LLM call failed (timeout, connection refused, etc.): fail closed.
+        return NewsInterpretation(
+            headline=headline[:200],
+            symbol=symbol,
+            direction="NEUTRAL",
+            impact="high",
+            confidence=100,
+            reasoning=f"LLM call failed for headline: {headline[:100]}; news gate fails closed.",
+            should_block=True,
+        )
 
     if not advisory.available or not advisory.summary:
-        return None
+        # LLM not available: fail closed.
+        return NewsInterpretation(
+            headline=headline[:200],
+            symbol=symbol,
+            direction="NEUTRAL",
+            impact="high",
+            confidence=100,
+            reasoning="LLM reviewer unavailable; news gate fails closed.",
+            should_block=True,
+        )
 
     # Parse the LLM's JSON response if it's embedded, otherwise derive from summary
     try:
@@ -105,17 +161,19 @@ def _interpret_single(
             should_block = bool(data.get("should_block", False))
             reasoning = str(data.get("reasoning", advisory.summary))
         else:
+            # No parseable JSON: treat as neutral/low but still block to be safe
+            # until the LLM output format is fixed.
             direction = "NEUTRAL"
-            impact = "low"
+            impact = "medium"
             confidence = 50
-            should_block = False
-            reasoning = advisory.summary
+            should_block = True
+            reasoning = f"Unparseable LLM response: {advisory.summary[:100]}; failing closed."
     except (json.JSONDecodeError, ValueError, KeyError, TypeError):
         direction = "NEUTRAL"
-        impact = "low"
+        impact = "medium"
         confidence = 50
-        should_block = False
-        reasoning = advisory.summary
+        should_block = True
+        reasoning = f"LLM response parse error; news gate fails closed."
 
     return NewsInterpretation(
         headline=headline[:200],

@@ -110,7 +110,6 @@ class NativeDesk:
         self.local_llm_model_var = tk.StringVar(value=DEFAULT_LOCAL_LLM_MODEL)
         self.local_llm_status = tk.StringVar(value="Local LLM reviewer is disabled.")
         self.local_llm_trader_enabled_var = tk.BooleanVar(value=False)
-        self.local_llm_trader_auto_var = tk.BooleanVar(value=False)
         self.local_llm_trader_max_pos_var = tk.IntVar(value=3)
         self.local_llm_trader_risk_var = tk.DoubleVar(value=0.25)
         self.local_llm_trader_max_loss_var = tk.DoubleVar(value=5.0)
@@ -143,11 +142,10 @@ class NativeDesk:
                 if local_llm_enabled
                 else "Local LLM reviewer is disabled."
             )
-        trader_enabled, trader_auto, trader_max_pos, trader_risk, trader_max_loss = (
+        trader_enabled, trader_max_pos, trader_risk, trader_max_loss = (
             self._load_local_llm_trader_settings()
         )
         self.local_llm_trader_enabled_var.set(trader_enabled)
-        self.local_llm_trader_auto_var.set(trader_auto)
         self.local_llm_trader_max_pos_var.set(trader_max_pos)
         self.local_llm_trader_risk_var.set(trader_risk)
         self.local_llm_trader_max_loss_var.set(trader_max_loss)
@@ -166,7 +164,6 @@ class NativeDesk:
                 enabled=trader_enabled,
                 base_url=local_llm_url,
                 model=local_llm_model,
-                auto_execute=trader_auto,
                 max_positions=trader_max_pos,
                 risk_percent_per_trade=trader_risk,
                 max_daily_loss_percent=trader_max_loss,
@@ -2977,18 +2974,13 @@ class NativeDesk:
             text="Enable local Ollama trader (can suggest or auto-execute trades)",
             variable=self.local_llm_trader_enabled_var,
         ).pack(anchor="w", padx=12, pady=(5, 3))
-        ttk.Checkbutton(
-            trader_card,
-            text="Auto-execute: allow the model to open/close trades within risk limits",
-            variable=self.local_llm_trader_auto_var,
-        ).pack(anchor="w", padx=12, pady=(0, 6))
         tk.Label(
             trader_card,
             text=(
                 "The local model reads multi-timeframe candles, open positions, "
                 "account equity, spread, and recent news, then returns a decision: "
-                "BUY, SELL, WAIT, FLATTEN, or REDUCE. In Advisory mode it only "
-                "suggests; in Auto mode it can execute within your risk limits. "
+                "BUY, SELL, WAIT, FLATTEN, or REDUCE. Advisory-only: the model "
+                "suggests; deterministic rules own sizing and execution. "
                 "Deterministic spread, calendar, and news checks still gate every order."
             ),
             bg=COLORS["panel"],
@@ -3317,7 +3309,6 @@ class NativeDesk:
             )
             return False, False, 3, 0.25, 5.0
         enabled = settings.get("local_llm_trader_enabled") is True
-        auto = settings.get("local_llm_trader_auto") is True
         max_pos = settings.get("local_llm_trader_max_positions", 3)
         risk = settings.get("local_llm_trader_risk_percent", 0.25)
         max_loss = settings.get("local_llm_trader_max_daily_loss", 5.0)
@@ -3327,11 +3318,10 @@ class NativeDesk:
             risk = 0.25
         if not isinstance(max_loss, (int, float)) or not (1.0 <= float(max_loss) <= 50.0):
             max_loss = 5.0
-        return enabled, auto, max_pos, float(risk), float(max_loss)
+        return enabled, max_pos, float(risk), float(max_loss)
 
     def _save_local_llm_trader_settings(self) -> None:
         enabled = self.local_llm_trader_enabled_var.get()
-        auto = self.local_llm_trader_auto_var.get()
         max_pos = self.local_llm_trader_max_pos_var.get()
         risk = self.local_llm_trader_risk_var.get()
         max_loss = self.local_llm_trader_max_loss_var.get()
@@ -3361,7 +3351,6 @@ class NativeDesk:
             settings.update(
                 {
                     "local_llm_trader_enabled": enabled,
-                    "local_llm_trader_auto": auto,
                     "local_llm_trader_max_positions": max_pos,
                     "local_llm_trader_risk_percent": risk,
                     "local_llm_trader_max_daily_loss": max_loss,
