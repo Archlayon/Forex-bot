@@ -7,15 +7,15 @@ import MetaTrader5 as mt5
 import pandas as pd
 
 # 1. Initialize MT5 and fetch data
-if not mt5.initialize():
+if not mt5.initialize():  # type: ignore[attr-defined]
     print("initialize() failed")
     quit()
 
 symbol = "EURUSD"
-timeframe = mt5.TIMEFRAME_H1
+timeframe = mt5.TIMEFRAME_H1  # type: ignore[attr-defined]
 num_bars = 1000
-rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, num_bars)
-mt5.shutdown()
+rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, num_bars)  # type: ignore[attr-defined]
+mt5.shutdown()  # type: ignore[attr-defined]
 
 # Convert to Pandas DataFrame
 df = pd.DataFrame(rates)
@@ -29,9 +29,9 @@ class SmaCross(bt.Strategy):
     params = (('pfast', 10), ('pslow', 30),)
 
     def __init__(self):
-        sma1 = bt.indicators.SMA(period=self.params.pfast)
-        sma2 = bt.indicators.SMA(period=self.params.pslow)
-        self.crossover = bt.indicators.CrossOver(sma1, sma2)
+        sma1 = bt.indicators.SMA(period=self.params.pfast)  # type: ignore[attr-defined]
+        sma2 = bt.indicators.SMA(period=self.params.pslow)  # type: ignore[attr-defined]
+        self.crossover = bt.indicators.CrossOver(sma1, sma2)  # type: ignore[attr-defined]
 
     def next(self):
         if not self.position:
@@ -45,7 +45,7 @@ cerebro = bt.Cerebro()
 cerebro.addstrategy(SmaCross)
 
 # Load data into Backtrader feed format
-data = bt.feeds.PandasData(dataname=df)
+data = bt.feeds.PandasData(dataname=df)  # type: ignore[call-arg]
 cerebro.adddata(data)
 
 cerebro.broker.setcash(10000.0)

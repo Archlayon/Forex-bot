@@ -98,8 +98,8 @@ class DeskLiveQuote:
 @dataclass(frozen=True)
 class DeskPairQuote:
     symbol: str
-    bid: float
-    ask: float
+    bid: float | None
+    ask: float | None
     spread: float | None
     timestamp: int
     positions: tuple = ()
