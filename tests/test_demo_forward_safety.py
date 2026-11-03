@@ -673,6 +673,215 @@ class DefaultDenyTests(unittest.TestCase):
         )
         self._assert_denied(gateway, reports)
 
+    def test_real_account_live_permission_off_blocks(self):
+        """Real account, live permission off → no order."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            allow_live_orders=False,
+            expected_account_login=77,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_wrong_trade_mode_blocks(self):
+        """Account with wrong trade mode → no order."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 1, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            allow_live_orders=True,
+            expected_trade_mode=2,
+            expected_account_login=77,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_gateway_without_live_methods_blocks(self):
+        """Gateway without place_live_buy/place_live_sell → no order."""
+        server_now = int(time.time())
+        candles = self._make_candles(300, 60, server_now)
+
+        class DemoOnlyGateway:
+            """Gateway that only supports demo methods."""
+
+            def __init__(self, account, candles, server_now):
+                self.account = account
+                self.candles = candles
+                self.server_now = server_now
+                self.orders: list = []
+                self.closes: list = []
+
+            def read_snapshot(self, symbols):
+                _ = symbols
+                pair = PairSnapshot(
+                    "EURUSD", "EURUSD", self.candles,
+                    bid=1.1, ask=1.1001, spread=0.0001,
+                    tick_size=0.0001, tick_value=10.0,
+                    volume_min=0.01, volume_max=10.0,
+                    volume_step=0.01, digits=5,
+                    stop_level=0.0, positions=(),
+                    candles_by_timeframe={
+                        name: self._make_candles(period, 50, self.server_now)
+                        for name, period in {
+                            "D1": 86_400, "H4": 14_400, "H1": 3_600,
+                            "M30": 1_800, "M15": 900, "M5": 300,
+                        }.items()
+                    },
+                    server_time=self.server_now,
+                )
+                return BrokerSnapshot(self.account, (pair,))
+
+            def _make_candles(self, period, count, server_now):
+                return tuple(
+                    Candle(
+                        server_now - (count - i) * period,
+                        1.0 if i < count - 1 else 2.0,
+                        (1.0 if i < count - 1 else 2.0) + 0.01,
+                        (1.0 if i < count - 1 else 2.0) - 0.01,
+                        1.0 if i < count - 1 else 2.0,
+                    )
+                    for i in range(count)
+                )
+
+            def calculate_demo_volume(self, pair, equity, risk_percent, stop_distance):
+                return 0.01, "risk sized"
+
+        gateway = DemoOnlyGateway(
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77),
+            candles,
+            server_now,
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            allow_live_orders=True,
+            expected_account_login=77,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_server_time_none_blocks(self):
+        """No server time → WAIT, no order."""
+        candles = self._make_candles(300, 60, int(time.time()))
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            candles,
+        )
+        # server_time=None → completed-bar check returns WAIT
+        gateway.read_snapshot = mock.Mock(
+            return_value=BrokerSnapshot(
+                AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                (
+                    PairSnapshot(
+                        "EURUSD",
+                        "EURUSD",
+                        candles,
+                        bid=1.1,
+                        ask=1.1001,
+                        spread=0.0001,
+                        tick_size=0.0001,
+                        tick_value=10.0,
+                        volume_min=0.01,
+                        volume_max=10.0,
+                        volume_step=0.01,
+                        digits=5,
+                        stop_level=0.0,
+                        positions=(),
+                        candles_by_timeframe={},
+                        server_time=None,
+                    ),
+                ),
+            )
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_signal_wait_blocks(self):
+        """Signal is WAIT → no order."""
+        server_now = int(time.time())
+        # Flat candles: no crossover, so signal stays WAIT
+        flat_candles = tuple(
+            Candle(
+                server_now - (60 - i) * 300,
+                1.0,
+                1.01,
+                0.99,
+                1.0,
+            )
+            for i in range(60)
+        )
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            flat_candles,
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_news_interpreter_disabled_blocks(self):
+        """News interpreter off → entries blocked."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True, news_gate_mode="required"
+        )
+        # Disable the LLM reviewer via mock
+        coordinator.local_llm_reviewer = mock.MagicMock()
+        coordinator.local_llm_reviewer.enabled = False
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
 
 if __name__ == "__main__":
     unittest.main()

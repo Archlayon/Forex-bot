@@ -415,7 +415,7 @@ def run_strategy_validation(
     usable = total - warmup
     if usable < 20:
         raise ValueError("Not enough post-warmup M5 bars for out-of-sample validation.")
-    split = warmup + int(usable * 0.7)
+    split = warmup + int(usable * 0.8)
     train = _simulate_window(
         daily, h4, h1, m30, m15, m5,
         start_index=warmup,

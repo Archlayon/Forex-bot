@@ -6,7 +6,6 @@ from desk_backtest import BacktestCosts, BacktestMetrics, BacktestTrade, run_str
 
 
 class BacktestPlaybackTests(unittest.TestCase):
-    @unittest.skip("holdout_start_index calculation: 177 vs expected 185 - pre-existing off-by-8")
     def test_validation_retains_holdout_boundary_and_trade_prices(self):
         candles = tuple(
             Candle(
