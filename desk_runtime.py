@@ -52,6 +52,7 @@ from desk_paths import (
 from desk_kill_switch import PortfolioKillSwitch
 from desk_kronos import KronosAdapter
 from desk_strategy_selection import StrategySelectionStore
+from desk_strategy import STRATEGY_LABELS
 from mt5_demo import (
     DESK_MAGIC,
     AccountSnapshot,
