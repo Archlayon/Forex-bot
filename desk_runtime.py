@@ -488,6 +488,7 @@ class DeskAgentCoordinator:
         self.learned_setups = LearnedSetupsStore.load()
         self.blocked_trades = self.challenge_agent.blocked_trades_store
         self._orders_attempted_bars: set[tuple[str, int]] = set()
+        self._signal_log: dict[str, tuple[str, str]] = {}
 
     def run_backtest(
         self,
@@ -1157,6 +1158,21 @@ class DeskAgentCoordinator:
                     challenge=challenge.verdict,
                     action=action,
                     details=analysis.reason,
+                )
+            # Per-cycle signal log: one row per symbol per cycle,
+            # only when (signal, reason) changes for that symbol.
+            signal = analysis.signal
+            reason = "; ".join(challenge.reasons) if challenge.reasons else ""
+            log_key = (signal, reason)
+            previous = self._signal_log.get(pair.requested_symbol)
+            if previous != log_key:
+                self._signal_log[pair.requested_symbol] = log_key
+                self.journal.record_signal_log(
+                    symbol=pair.symbol,
+                    timestamp=int(time.time()),
+                    signal=signal,
+                    reason=reason,
+                    action=action,
                 )
 
             reports.append(
