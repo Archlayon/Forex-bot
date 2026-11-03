@@ -43,8 +43,9 @@ class EntryConsensusTests(unittest.TestCase):
         tf_candles["M5"] = m5
         analysis = PairResearchAgent().analyze(
             "EURUSD",
-            tf_candles["H1"],
+            tf_candles["M5"],
             daily_candles=tf_candles["D1"],
+            h1_candles=tf_candles["H1"],
             h4_candles=tf_candles["H4"],
             m30_candles=tf_candles["M30"],
             m15_candles=tf_candles["M15"],

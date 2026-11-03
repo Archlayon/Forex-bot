@@ -5,7 +5,7 @@ from typing import Protocol, Sequence
 FAST_PERIOD = 8
 SLOW_PERIOD = 25
 ATR_PERIOD = 14
-STOP_ATR_MULTIPLIER = 1.0
+STOP_ATR_MULTIPLIER = 1.5
 
 BASELINE_STRATEGY = "mtf_sma_baseline"
 STRATEGY_LIBRARY_VERSION = "v1"

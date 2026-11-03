@@ -170,6 +170,7 @@ class PairResearchAgent:
         m15_candles: Sequence[Candle] = (),
         m30_candles: Sequence[Candle] = (),
         m5_candles: Sequence[Candle] = (),
+        h1_candles: Sequence[Candle] = (),
         h4_candles: Sequence[Candle] = (),
         daily_candles: Sequence[Candle] = (),
         strategy_id: str = BASELINE_STRATEGY,
@@ -178,7 +179,7 @@ class PairResearchAgent:
         timeframes = (
             ("D1", daily_candles),
             ("H4", h4_candles),
-            ("H1", candles),
+            ("H1", h1_candles),
             ("M30", m30_candles),
             ("M15", m15_candles),
             ("M5", m5_candles),
@@ -257,6 +258,7 @@ class PairResearchAgent:
 
         daily_closes = [candle.close for candle in daily_candles]
         h4_closes = [candle.close for candle in h4_candles]
+        h1_closes = [candle.close for candle in h1_candles]
         h1_fast = _sma(closes, FAST_PERIOD)
         h1_slow = _sma(closes, SLOW_PERIOD)
         m30_closes = [candle.close for candle in m30_candles]
@@ -265,7 +267,7 @@ class PairResearchAgent:
 
         daily_bias = trend_direction(daily_closes, len(daily_closes) - 1)
         h4_bias = trend_direction(h4_closes, len(h4_closes) - 1)
-        h1_bias = trend_direction(closes, len(closes) - 1)
+        h1_bias = trend_direction(h1_closes, len(h1_closes) - 1)
         m30_bias = trend_direction(m30_closes, len(m30_closes) - 1)
         m15_bias = trend_direction(m15_closes, len(m15_closes) - 1)
         m5_cross = crossover_direction(m5_closes, len(m5_closes) - 1)

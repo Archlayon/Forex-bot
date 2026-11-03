@@ -1,95 +1,455 @@
-import threading
+"""Default-deny tests for the execution path.
+
+These tests are the audit's missing evidence: with every deny condition
+active, there must be zero ``order_send`` calls. A positive control runs
+first to prove the harness can actually place an order when everything is
+clean.
+"""
+
+import sqlite3
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest import mock
 
-from mt5_demo import AccountSnapshot
-from native_desk import NativeDesk
-
-
-class Value:
-    def __init__(self, value):
-        self.value = value
-
-    def get(self):
-        return self.value
-
-
-def desk_for(account):
-    desk = NativeDesk.__new__(NativeDesk)
-    stop_event = threading.Event()
-    stop_event.set()
-    auto_loop = Mock()
-    for name, value in {
-        "root": None,
-        "stop_event": stop_event,
-        "busy": False,
-        "demo_order_test_busy": False,
-        "demo_order_test_requires_close": False,
-        "last_cycle": SimpleNamespace(account=account),
-        "risk_percent": Value("0.25"),
-        "reward_risk": Value("2"),
-        "daily_loss_limit": Value("5"),
-        "overall_loss_limit": Value("10"),
-        "start_button": Mock(),
-        "stop_button": Mock(),
-        "header_status": Mock(),
-        "status_indicator": Mock(),
-        "bot_status": Mock(),
-        "forward_test_status": Mock(),
-        "forward_test_active": False,
-        "_auto_loop": auto_loop,
-    }.items():
-        setattr(desk, name, value)
-    return desk, auto_loop
+from desk_agents import (
+    CalendarEvent,
+    Candle,
+    NewsItem,
+    PairAnalysis,
+    relevant_high_impact_events,
+)
+from desk_journal import DemoTradeJournal
+from desk_kill_switch import PortfolioKillSwitch
+from desk_runtime import DailyLossGuard, DeskAgentCoordinator
+from mt5_demo import (
+    AccountSnapshot,
+    BrokerSnapshot,
+    DESK_MAGIC,
+    PairSnapshot,
+)
+from strategy_selection import (
+    StrategyCandidateScore,
+    StrategyRecommendation,
+    StrategySelectionStore,
+)
 
 
-class DemoForwardSafetyTests(unittest.TestCase):
-    def test_forward_test_refuses_real_account_before_confirmation(self):
-        account = AccountSnapshot(
-            balance=10_000,
-            equity=10_000,
-            trade_mode=2,
-            currency="USD",
-            login=123,
+BASELINE_STRATEGY = "mtf_sma_baseline"
+
+
+class FakeNews:
+    """Mock news agent returning fresh headlines."""
+
+    def __init__(self, available: bool = True):
+        self.available = available
+        now = int(__import__("time").time())
+        self.headlines = [
+            NewsItem(now, "Wire", "Forex markets update", "", "https://example.test")
+        ] if available else []
+
+    def fetch(self):
+        if self.available:
+            return self.headlines, "Finnhub: 1 Forex headline(s) retrieved."
+        return [], "Finnhub: news unavailable."
+
+
+class FakeCalendar:
+    """Mock calendar agent returning available calendar."""
+
+    def __init__(self, available: bool = True):
+        self.available = available
+
+    def fetch(self):
+        if self.available:
+            return (), "FinanceCalendar: 0 high-impact event(s)."
+        return [], "Calendar: calendar feed unavailable."
+
+
+class FakeGateway:
+    """Records every order placement so tests can assert zero calls."""
+
+    def __init__(self, account: AccountSnapshot, candles: tuple[Candle, ...], server_now: int = int(time.time())):
+        self.account = account
+        self.candles = candles
+        self.server_now = server_now
+        self.orders: list = []
+        self.closes: list = []
+
+    def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
+        _ = symbols
+        period_by_tf = {"D1": 86_400, "H4": 14_400, "H1": 3_600,
+                        "M30": 1_800, "M15": 900, "M5": 300}
+        candles_by_timeframe = {}
+        for name, period in period_by_tf.items():
+            candles_by_timeframe[name] = tuple(
+                Candle(
+                    self.server_now - (50 - i) * period,
+                    1.0 if i < 49 else 2.0,
+                    (1.0 if i < 49 else 2.0) + 0.01,
+                    (1.0 if i < 49 else 2.0) - 0.01,
+                    1.0 if i < 49 else 2.0,
+                )
+                for i in range(50)
+            )
+        pair = PairSnapshot(
+            "EURUSD",
+            "EURUSD",
+            self.candles,
+            bid=1.1,
+            ask=1.1001,
+            spread=0.0001,
+            tick_size=0.0001,
+            tick_value=10.0,
+            volume_min=0.01,
+            volume_max=10.0,
+            volume_step=0.01,
+            digits=5,
+            stop_level=0.0,
+            positions=(),
+            candles_by_timeframe=candles_by_timeframe,
+            server_time=self.server_now,
         )
-        desk, auto_loop = desk_for(account)
+        return BrokerSnapshot(self.account, (pair,))
 
-        showerror = Mock()
-        askyesno = Mock()
-        with (
-            patch("native_desk.messagebox.showerror", new=showerror),
-            patch("native_desk.messagebox.askyesno", new=askyesno),
-        ):
-            desk.start_auto(demo_forward_test=True)
+    def calculate_demo_volume(
+        self, pair: PairSnapshot, equity: float, risk_percent: float, stop_distance: float
+    ) -> tuple[float | None, str]:
+        _ = pair, equity, risk_percent, stop_distance
+        return 0.01, "risk sized"
 
-        showerror.assert_called_once()
-        askyesno.assert_not_called()
-        auto_loop.assert_not_called()
-        self.assertTrue(desk.stop_event.is_set())
-        self.assertFalse(desk.forward_test_active)
+    def place_demo_buy(self, pair, analysis, *, risk_percent, reward_risk):
+        self.orders.append(("demo", "BUY", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk)))
+        return "demo buy filled"
 
-    def test_forward_test_starts_only_after_demo_confirmation(self):
-        account = AccountSnapshot(
-            balance=10_000,
-            equity=10_000,
-            trade_mode=0,
-            currency="USD",
-            login=456,
+    def place_demo_sell(self, pair, analysis, *, risk_percent, reward_risk):
+        self.orders.append(("demo", "SELL", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk)))
+        return "demo sell filled"
+
+    def close_demo_position(self, ticket, symbol):
+        self.closes.append(("demo", ticket))
+        return "closed"
+
+    def place_live_buy(
+        self, pair, analysis, *, risk_percent, reward_risk, live_authorized, expected_account_login
+    ):
+        self.orders.append(
+            ("live", "BUY", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk, live_authorized=live_authorized, expected_account_login=expected_account_login))
         )
-        desk, auto_loop = desk_for(account)
+        return "live buy filled"
 
-        askyesno = Mock(return_value=True)
-        with patch("native_desk.messagebox.askyesno", new=askyesno):
-            desk.start_auto(demo_forward_test=True)
+    def place_live_sell(
+        self, pair, analysis, *, risk_percent, reward_risk, live_authorized, expected_account_login
+    ):
+        self.orders.append(
+            ("live", "SELL", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk, live_authorized=live_authorized, expected_account_login=expected_account_login))
+        )
+        return "live sell filled"
 
-        askyesno.assert_called_once()
-        self.assertIn("DEMO", askyesno.call_args.args[1])
-        self.assertTrue(desk.forward_test_active)
-        self.assertFalse(desk.stop_event.is_set())
-        self.assertEqual(desk.session_account_login, 456)
-        self.assertEqual(desk.session_trade_mode, 0)
-        auto_loop.assert_called_once()
+    def close_live_position(self, ticket, symbol, *, live_authorized, expected_account_login):
+        self.closes.append(("live", ticket))
+        return "closed"
+
+
+class DefaultDenyTests(unittest.TestCase):
+    """Fake-gateway harness: every entry route must be blocked when any gate
+    condition fails. A positive control runs first."""
+
+    def setUp(self):
+        self.temporary = tempfile.mkdtemp()
+        self.journal_path = Path(self.temporary) / "journal.sqlite3"
+        self.state_path = Path(self.temporary) / "risk.json"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.temporary, ignore_errors=True)
+
+    def _make_pair_analysis(self, symbol: str = "EURUSD") -> PairAnalysis:
+        return PairAnalysis(
+            symbol,
+            "BUY",
+            1.1,
+            1.11,
+            1.10,
+            55,
+            0.01,
+            0.015,
+            "London",
+            "cross",
+            ("H1: UP trend", "M15: UP confirmation", "M5: UP crossover"),
+        )
+
+    def _make_candles(self, period: int, count: int, server_now: int) -> tuple[Candle, ...]:
+        # First 49 bars flat at 1.0, last bar jumps to 2.0 to force a clear
+        # M5 crossover at the last bar.
+        base = 1.0
+        return tuple(
+            Candle(
+                server_now - (count - i) * period,
+                base if i < count - 1 else 2.0,
+                (base if i < count - 1 else 2.0) + 0.01,
+                (base if i < count - 1 else 2.0) - 0.01,
+                base if i < count - 1 else 2.0,
+            )
+            for i in range(count)
+        )
+
+    def _make_calendar_events(self, server_now: int, high_impact: bool = False):
+        if not high_impact:
+            return ()
+        return (
+            CalendarEvent(server_now + 300, "US", "high", "Fed decision", "", "", ""),
+        )
+
+    def _make_coordinator(self, gateway: FakeGateway, news_available: bool, calendar_available: bool, news_gate_mode: str = "off"):
+        return DeskAgentCoordinator(
+            gateway=gateway,
+            news_agent=FakeNews(available=news_available),
+            calendar_agent=FakeCalendar(available=calendar_available),
+            journal=DemoTradeJournal(self.journal_path),
+            state_path=self.state_path,
+            local_llm_reviewer=mock.MagicMock(),
+            local_llm_trader=None,
+            news_gate_mode=news_gate_mode,
+        )
+
+    def _run_cycle(self, coordinator: DeskAgentCoordinator, gateway: FakeGateway, account: AccountSnapshot, **overrides):
+        """Run one desk cycle with the given gateway and account."""
+        coordinator.gateway = gateway
+        return coordinator.run_cycle(
+            auto_demo_enabled=True,
+            allow_live_orders=False,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+            **overrides,
+        )
+
+    def _assert_denied(self, gateway: FakeGateway, reports):
+        report_list = reports.reports if hasattr(reports, "reports") else [reports]
+        self.assertEqual(gateway.orders, [], f"Expected zero orders, got {gateway.orders}")
+        self.assertEqual(gateway.closes, [], f"Expected zero closes, got {gateway.closes}")
+        # Prove it was denied by a guard, not vacuously because the signal was WAIT.
+        self.assertTrue(
+            any(r.action.startswith("BLOCKED") for r in report_list),
+            f"Expected a BLOCKED action, got: {[r.action for r in report_list]}",
+        )
+
+    def _assert_allowed(self, gateway: FakeGateway, reports):
+        report_list = reports.reports if hasattr(reports, "reports") else [reports]
+        self.assertEqual(len(gateway.orders), 1, f"Expected exactly one order, got {gateway.orders}")
+        self.assertEqual(len(gateway.closes), 0, f"Expected zero closes, got {gateway.closes}")
+
+    # --- Positive control -------------------------------------------------
+
+    def test_positive_control_demo_account_everything_clean(self):
+        """Everything clean: demo account, news and calendar available,
+        no kill switch, valid signal → exactly one order."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True, news_gate_mode="off"
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            allow_live_orders=False,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_allowed(gateway, reports)
+        self.assertEqual(gateway.orders[0][1], "BUY")
+
+    # --- Default-deny table ---------------------------------------------
+
+    def test_real_account_no_expected_login_blocks(self):
+        """Live permission but no expected login → no order."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            allow_live_orders=True,
+            expected_account_login=None,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_real_account_wrong_login_blocks(self):
+        """Expected login doesn't match → no order."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            allow_live_orders=True,
+            expected_account_login=99,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_auto_demo_disabled_blocks(self):
+        """auto_demo_enabled=False → no order and no close."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=False,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_kill_switch_tripped_blocks(self):
+        """Journal with 5 consecutive losses → no order, persists across restart."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+
+        # First coordinator: trip the switch.
+        coordinator1 = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        with mock.patch.object(coordinator1.journal, "consecutive_losses", return_value=5):
+            reports1 = coordinator1.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.5,
+                reward_risk=2,
+                max_daily_loss_percent=5,
+                max_overall_loss_percent=10,
+            )
+        self._assert_denied(gateway, reports1)
+        self.assertTrue(coordinator1.portfolio_kill_switch.status.loss_stopped)
+
+        # Second coordinator: simulates a restart — latch persisted → still blocked.
+        coordinator2 = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        reports2 = coordinator2.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports2)
+
+    def test_corrupt_state_file_blocks(self):
+        """An unreadable/corrupt kill-switch state file blocks entries."""
+        corrupt_path = Path(self.temporary) / "corrupt.json"
+        corrupt_path.write_text("{ not valid json", encoding="utf-8")
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            self._make_candles(300, 60, int(time.time())),
+        )
+        coordinator = DeskAgentCoordinator(
+            gateway=gateway,
+            news_agent=FakeNews(available=True),
+            calendar_agent=FakeCalendar(available=True),
+            journal=DemoTradeJournal(self.journal_path),
+            state_path=corrupt_path,
+            local_llm_reviewer=mock.MagicMock(),
+            local_llm_trader=None,
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_news_feed_unavailable_blocks(self):
+        """News feed down → entries blocked."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=False, calendar_available=True, news_gate_mode="required"
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_calendar_unavailable_blocks(self):
+        """Calendar feed down → entries blocked."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=False
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_high_impact_event_in_window_blocks(self):
+        """High-impact calendar event near entry → entries blocked."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        events = self._make_calendar_events(server_now, high_impact=True)
+        coordinator.calendar_agent.fetch = mock.Mock(return_value=(events, "FinanceCalendar: 1 high-impact event(s)."))
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
 
 
 if __name__ == "__main__":

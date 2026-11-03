@@ -132,8 +132,9 @@ class DeskAgentTests(unittest.TestCase):
         timeframes = aligned_timeframes(closes)
         report = PairResearchAgent().analyze(
             "EURUSD",
-            timeframes["H1"],
+            timeframes["M5"],
             daily_candles=timeframes["D1"],
+            h1_candles=timeframes["H1"],
             m15_candles=timeframes["M15"],
             m30_candles=timeframes["M30"],
             m5_candles=timeframes["M5"],
@@ -160,8 +161,9 @@ class DeskAgentTests(unittest.TestCase):
         timeframes = aligned_timeframes([100.0] * 45 + [99.0])
         report = PairResearchAgent().analyze(
             "EURUSD",
-            timeframes["H1"],
+            timeframes["M5"],
             daily_candles=timeframes["D1"],
+            h1_candles=timeframes["H1"],
             m15_candles=timeframes["M15"],
             m30_candles=timeframes["M30"],
             m5_candles=timeframes["M5"],
@@ -177,8 +179,9 @@ class DeskAgentTests(unittest.TestCase):
         m5 = make_candles([100.0] * 45 + [101.0])
         report = PairResearchAgent().analyze(
             "EURUSD",
-            h1,
+            m5,
             daily_candles=h1,
+            h1_candles=h1,
             m15_candles=m15,
             m30_candles=m15,
             m5_candles=m5,

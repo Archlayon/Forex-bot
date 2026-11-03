@@ -265,7 +265,14 @@ class DailyLossGuard:
         except FileNotFoundError:
             return {}
         except (OSError, json.JSONDecodeError) as error:
-            raise RuntimeError(f"Could not read daily risk state: {error}") from error
+            # Fail closed: a corrupt or unreadable state file blocks entries.
+            return {
+                "date": self._trading_date(),
+                "starting_equity": 0.0,
+                "overall_starting_equity": 0.0,
+                "daily_stopped": True,
+                "overall_stopped": True,
+            }
         if not isinstance(data, dict):
             raise RuntimeError("Daily risk state file has an invalid shape.")
         return data
@@ -357,7 +364,14 @@ class DailyLossGuard:
             or not isinstance(overall_start, (int, float))
             or overall_start <= 0
         ):
-            raise RuntimeError("Saved equity baseline is invalid; refusing new orders.")
+            return RiskStatus(
+                False,
+                "Saved equity baseline is invalid; refusing new orders.",
+                daily_stopped=True,
+                overall_stopped=True,
+                daily_floor=0.0,
+                overall_floor=0.0,
+            )
 
         daily_floor = float(daily_start) * (1 - max_daily_loss_percent / 100)
         overall_floor = float(overall_start) * (1 - max_overall_loss_percent / 100)
@@ -602,8 +616,12 @@ class DeskAgentCoordinator:
         broker: BrokerSnapshot = self.gateway.read_snapshot(SYMBOLS)
         if broker.account is None:
             raise RuntimeError("MT5 account state is unavailable.")
-        account_identity_matches = expected_account_login is None or (
-            broker.account.login == expected_account_login
+        account_identity_matches = (
+            broker.account.is_demo
+            and expected_account_login is None
+        ) or (
+            expected_account_login is not None
+            and broker.account.login == expected_account_login
             and (
                 expected_trade_mode is None
                 or broker.account.trade_mode == expected_trade_mode
@@ -628,15 +646,17 @@ class DeskAgentCoordinator:
             if position.magic == DESK_MAGIC
         )
         if auto_demo_enabled and not account_allowed:
-            bot_status = (
-                "BLOCKED: connected MT5 account changed; automation is stopped."
-                if not account_identity_matches
-                else "BLOCKED: live-account authorization is enabled, but account login could not be verified."
-                if broker.account.is_real and allow_live_orders
-                else "BLOCKED: live-account order execution has not been explicitly authorized."
-                if broker.account.is_real
-                else "BLOCKED: this MT5 account is not supported for automated trading."
-            )
+            if broker.account.is_real:
+                if expected_account_login is None:
+                    bot_status = "BLOCKED: live-account order execution has not been explicitly authorized."
+                elif not account_identity_matches:
+                    bot_status = "BLOCKED: connected MT5 account changed; automation is stopped."
+                elif allow_live_orders:
+                    bot_status = "BLOCKED: live-account authorization is enabled, but account login could not be verified."
+                else:
+                    bot_status = "BLOCKED: live-account order execution has not been explicitly authorized."
+            else:
+                bot_status = "BLOCKED: this MT5 account is not supported for automated trading."
         elif can_open:
             risk_status_account_id = broker.account.login
             risk_status_trade_mode = broker.account.trade_mode
@@ -676,7 +696,8 @@ class DeskAgentCoordinator:
                             broker.account,
                             allow_live_orders=allow_live_orders,
                         )
-                        self.portfolio_kill_switch.record_loss()
+                        if not action.startswith("BLOCKED"):
+                            self.portfolio_kill_switch.record_loss()
                         previous = risk_actions.get(pair.requested_symbol)
                         risk_actions[pair.requested_symbol] = " ".join(
                             part for part in (previous, action) if part
@@ -759,6 +780,12 @@ class DeskAgentCoordinator:
                     deals, history_status = (), "Live deal-history sync is unavailable."
             else:
                 deals, history_status = self.gateway.read_demo_deals()
+            if not history_status.startswith("Synced"):
+                can_open = False
+                bot_status = (
+                    f"BLOCKED: deal-history sync failed ({history_status}); "
+                    "new entries halted until sync succeeds."
+                )
             journaled_deals = self.journal.record_deals(deals)
             journal_status = f"{history_status} {journaled_deals} new deal(s) journaled."
         else:
@@ -804,6 +831,7 @@ class DeskAgentCoordinator:
                 pair.requested_symbol,
                 pair.candles,
                 daily_candles=pair.candles_by_timeframe.get("D1", ()),
+                h1_candles=pair.candles_by_timeframe.get("H1", ()),
                 m15_candles=pair.candles_by_timeframe.get("M15", ()),
                 m30_candles=pair.candles_by_timeframe.get("M30", ()),
                 m5_candles=pair.candles_by_timeframe.get("M5", ()),
@@ -904,6 +932,8 @@ class DeskAgentCoordinator:
                     agent_verdict = None
 
             action = risk_actions.get(pair.requested_symbol, "No action.")
+            if analysis.signal in {"BUY", "SELL"} and not auto_demo_enabled and action == "No action.":
+                action = "BLOCKED: auto trading is disabled"
             if analysis.signal in {"BUY", "SELL"}:
                 details = "; ".join(
                     (analysis.reason, *challenge.reasons)
@@ -1081,7 +1111,7 @@ class DeskAgentCoordinator:
                                             ),
                                             entry_price=ref_price,
                                             stop_distance=analysis.stop_distance,
-                                            reward_risk=trader_rr,
+                                            reward_risk=reward_risk,
                                             candles=m5_candles,
                                             entry_time=int(time.time()),
                                         )
