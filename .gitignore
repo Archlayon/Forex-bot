@@ -21,6 +21,7 @@ credentials/
 
 # Independent repository, not part of this app
 day-trader-skill/
+RD-Agent/
 
 # Local trading state and account data
 native_desk_state.json
