@@ -21,32 +21,32 @@ def walk_forward_splits(total_bars: int, train_size: int, test_size: int):
 
 
 def run_backtest(pfast: int, pslow: int):
-    if not mt5.initialize():
+    if not mt5.initialize():  # type: ignore[attr-defined]
         print("initialize() failed")
         return None
 
     symbol = "EURUSD"
-    timeframe = mt5.TIMEFRAME_H1
+    timeframe = mt5.TIMEFRAME_H1  # type: ignore[attr-defined]
     num_bars = 1000
-    rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, num_bars)
-    mt5.shutdown()
+    rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, num_bars)  # type: ignore[attr-defined]
+    mt5.shutdown()  # type: ignore[attr-defined]
 
     if rates is None or len(rates) == 0:
         return None
 
-df = pd.DataFrame(rates)
-df['time'] = pd.to_datetime(df['time'], unit='s')
-df = df.set_index('time')
-df = df[['open', 'high', 'low', 'close', 'tick_volume']]
-df = df.rename(columns={'tick_volume': 'volume'})
+    df = pd.DataFrame(rates)
+    df['time'] = pd.to_datetime(df['time'], unit='s')
+    df = df.set_index('time')
+    df = df[['open', 'high', 'low', 'close', 'tick_volume']]
+    df = df.rename(columns={'tick_volume': 'volume'})
 
     class SmaCross(bt.Strategy):
         params = (('pfast', pfast), ('pslow', pslow),)
 
         def __init__(self):
-            sma1 = bt.indicators.SMA(period=self.params.pfast)
-            sma2 = bt.indicators.SMA(period=self.params.pslow)
-            self.crossover = bt.indicators.CrossOver(sma1, sma2)
+            sma1 = bt.indicators.SMA(period=self.params.pfast)  # type: ignore[attr-defined]
+            sma2 = bt.indicators.SMA(period=self.params.pslow)  # type: ignore[attr-defined]
+            self.crossover = bt.indicators.CrossOver(sma1, sma2)  # type: ignore[call-overload]
 
         def next(self):
             if not self.position:
@@ -58,7 +58,7 @@ df = df.rename(columns={'tick_volume': 'volume'})
     cerebro = bt.Cerebro()
     cerebro.addstrategy(SmaCross)
 
-    data = bt.feeds.PandasData(dataname=df)
+    data = bt.feeds.PandasData(dataname=df)  # type: ignore[call-arg]
     cerebro.adddata(data)
 
     cerebro.broker.setcash(10000.0)
