@@ -8,6 +8,7 @@ import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+
 from desk_agents import (
     Candle,
     ChallengeAgent,
@@ -1753,7 +1754,6 @@ class DeskAgentTests(unittest.TestCase):
             )
             # Mock challenge: blocked on cycle 1, approved on cycle 2
             call_count = [0]
-            original_review = coordinator.challenge_agent.review
 
             def mock_review(*args, **kwargs):
                 call_count[0] += 1
@@ -1769,7 +1769,7 @@ class DeskAgentTests(unittest.TestCase):
             coordinator.challenge_agent.review = mock_review
 
             # First cycle: blocked → no order → bar NOT marked
-            result1 = coordinator.run_cycle(
+            coordinator.run_cycle(
                 auto_demo_enabled=True,
                 risk_percent=0.25,
                 reward_risk=2,
