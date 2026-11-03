@@ -1587,6 +1587,100 @@ class DeskAgentTests(unittest.TestCase):
         self.assertEqual(gateway.orders, ["sell"])
         self.assertTrue(result.reports[0].action.startswith("demo sell sent"))
 
+    def test_one_bar_guard_blocks_reentry_on_same_bar(self):
+        """Second cycle on same closed M5 bar is blocked; bar advances allow re-entry."""
+        timeframes = aligned_timeframes([100.0] * 45 + [101.0])
+        candles = timeframes["H1"]
+        pair = PairSnapshot(
+            "EURUSD", "EURUSD", candles, 100.9999, 101.0, 0.0001,
+            0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0, (),
+            candles_by_timeframe=timeframes,
+            server_time=1_700_000_000,
+        )
+
+        class SameBarFakeGateway:
+            def __init__(self):
+                self.orders = []
+
+            def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
+                _ = symbols
+                return BrokerSnapshot(
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    (pair,),
+                )
+
+            def calculate_demo_volume(
+                self,
+                pair: PairSnapshot,
+                equity: float,
+                risk_percent: float,
+                stop_distance: float,
+            ) -> tuple[float, str]:
+                _ = pair, equity, risk_percent, stop_distance
+                return 0.01, "risk sized"
+
+            def place_demo_buy(
+                self,
+                pair: PairSnapshot,
+                analysis: PairAnalysis,
+                *,
+                risk_percent: float,
+                reward_risk: float,
+            ) -> str:
+                _ = pair, analysis, risk_percent, reward_risk
+                self.orders.append("buy")
+                return "demo buy sent"
+
+            def place_demo_sell(
+                self,
+                pair: PairSnapshot,
+                analysis: PairAnalysis,
+                *,
+                risk_percent: float,
+                reward_risk: float,
+            ) -> str:
+                _ = pair, analysis, risk_percent, reward_risk
+                self.orders.append("sell")
+                return "demo sell sent"
+
+            def close_demo_position(self, ticket: int, symbol: str) -> str:
+                return f"closed {ticket} on {symbol}"
+
+        with tempfile.TemporaryDirectory() as temporary:
+            gateway = SameBarFakeGateway()
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=AvailableNews(),
+                calendar_agent=AvailableCalendar(),
+                journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
+                state_path=Path(temporary) / "risk.json",
+                news_gate_mode="off",
+            )
+            # First cycle: BUY signal, order placed, bar marked as used
+            result1 = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+            self.assertEqual(result1.reports[0].analysis.signal, "BUY")
+            self.assertEqual(len(gateway.orders), 1)
+
+            # Second cycle: same bar → guard blocks re-entry → WAIT, no new order
+            result2 = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+            self.assertEqual(result2.reports[0].analysis.signal, "WAIT")
+            self.assertIn(
+                "Already attempted an order on this closed M5 bar",
+                result2.reports[0].analysis.reason,
+            )
+            self.assertEqual(len(gateway.orders), 1)
+
+
     def test_coordinator_blocks_entries_at_three_desk_positions(self):
         timeframes = aligned_timeframes([100.0] * 45 + [101.0])
         symbols = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
