@@ -5,7 +5,6 @@ import os
 import sqlite3
 from pathlib import Path
 
-
 APP_DATA_DIRECTORY = (
     Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     / "ForexTradingDesk"

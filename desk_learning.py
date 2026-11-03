@@ -4,7 +4,6 @@ import math
 from dataclasses import dataclass
 from typing import Sequence
 
-
 MAX_TICK_GAP_SECONDS = 5 * 60
 R_THRESHOLD_TOLERANCE = 1e-12
 

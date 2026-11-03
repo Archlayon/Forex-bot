@@ -9,7 +9,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-
 MAX_TELEGRAM_MESSAGE_LENGTH = 4096
 BOT_TOKEN_PATTERN = re.compile(r"^[0-9]{5,20}:[A-Za-z0-9_-]{20,128}$")
 CHAT_ID_PATTERN = re.compile(r"^(?:-?[0-9]{1,24}|@[A-Za-z0-9_]{5,32})$")

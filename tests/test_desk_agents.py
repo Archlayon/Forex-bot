@@ -3,8 +3,8 @@ import json
 import os
 import tempfile
 import time
-import urllib.error
 import unittest
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -20,32 +20,32 @@ from desk_agents import (
     session_for_timestamp,
 )
 from desk_backtest import BacktestCosts
+from desk_journal import DemoTradeJournal, TradeMemoryReview
 from desk_kill_switch import PortfolioKillSwitch
+from desk_learning import TradeTick
 from desk_runtime import (
     DailyLossGuard,
     DeskAgentCoordinator,
 )
-from desk_journal import DemoTradeJournal, TradeMemoryReview
-from desk_learning import TradeTick
-from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
 from desk_strategy import (
     BASELINE_STRATEGY,
     MEAN_REVERSION_STRATEGY,
     STRATEGY_CANDIDATES,
 )
+from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
+from mt5_demo import (
+    DESK_MAGIC,
+    AccountSnapshot,
+    BrokerSnapshot,
+    DemoDeal,
+    MT5DemoGateway,
+    PairSnapshot,
+    PositionSnapshot,
+)
 from strategy_selection import (
     StrategyCandidateScore,
     StrategyRecommendation,
     StrategySelectionStore,
-)
-from mt5_demo import (
-    AccountSnapshot,
-    BrokerSnapshot,
-    DemoDeal,
-    DESK_MAGIC,
-    MT5DemoGateway,
-    PairSnapshot,
-    PositionSnapshot,
 )
 
 
@@ -1284,7 +1284,7 @@ class DeskAgentTests(unittest.TestCase):
     def test_coordinator_sends_only_a_challenged_demo_proposal(self):
         timeframes = aligned_timeframes([100.0] * 45 + [101.0])
         candles = timeframes["H1"]
-        pair = PairSnapshot(
+        PairSnapshot(
             "EURUSD", "EURUSD", candles, 100.9999, 101.0, 0.0001,
             0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0, (),
             candles_by_timeframe=timeframes,
@@ -1801,7 +1801,7 @@ class DeskAgentTests(unittest.TestCase):
     def test_coordinator_blocks_entries_at_three_desk_positions(self):
         timeframes = aligned_timeframes([100.0] * 45 + [101.0])
         symbols = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
-        pairs = tuple(
+        tuple(
             PairSnapshot(
                 symbol,
                 symbol,

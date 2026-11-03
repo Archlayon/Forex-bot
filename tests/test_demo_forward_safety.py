@@ -7,7 +7,6 @@ clean.
 """
 
 import dataclasses
-import sqlite3
 import tempfile
 import time
 import unittest
@@ -20,23 +19,15 @@ from desk_agents import (
     Candle,
     NewsItem,
     PairAnalysis,
-    relevant_high_impact_events,
 )
 from desk_journal import DemoTradeJournal
-from desk_kill_switch import PortfolioKillSwitch
-from desk_runtime import DailyLossGuard, DeskAgentCoordinator
+from desk_runtime import DeskAgentCoordinator
 from mt5_demo import (
+    DESK_MAGIC,
     AccountSnapshot,
     BrokerSnapshot,
-    DESK_MAGIC,
     PairSnapshot,
 )
-from strategy_selection import (
-    StrategyCandidateScore,
-    StrategyRecommendation,
-    StrategySelectionStore,
-)
-
 
 BASELINE_STRATEGY = "mtf_sma_baseline"
 
@@ -247,7 +238,7 @@ class DefaultDenyTests(unittest.TestCase):
         )
 
     def _assert_allowed(self, gateway: FakeGateway, reports):
-        report_list = reports.reports if hasattr(reports, "reports") else [reports]
+        reports.reports if hasattr(reports, "reports") else [reports]
         self.assertEqual(len(gateway.orders), 1, f"Expected exactly one order, got {gateway.orders}")
         self.assertEqual(len(gateway.closes), 0, f"Expected zero closes, got {gateway.closes}")
 

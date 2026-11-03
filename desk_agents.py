@@ -280,7 +280,6 @@ class PairResearchAgent:
             f"M15: {m15_bias} confirmation",
             f"M5: {m5_cross} crossover",
         )
-        higher_timeframes = (daily_bias, h4_bias, h1_bias, m30_bias, m15_bias)
         score = abs(weighted_confluence_score(
             daily_bias, h4_bias, h1_bias, m30_bias, m15_bias, m5_cross
         ))

@@ -5,7 +5,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-
 APP_DIRECTORY = Path(__file__).resolve().parent
 APP_SCRIPT = APP_DIRECTORY / "native_desk.py"
 LOG_DIRECTORY = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ForexTradingDesk" / "logs"

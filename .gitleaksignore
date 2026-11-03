@@ -1,0 +1,17 @@
+# Gitleaks ignore rules for known false positives in test files
+# TradingAgents tests use fake/test API keys that are not real secrets
+
+# Test files with placeholder API keys (sk-test, sk-openai, etc.)
+TradingAgents/tests/test_api_key_env.py
+TradingAgents/tests/test_chatgpt_auth.py
+TradingAgents/tests/test_chatgpt_provider.py
+TradingAgents/tests/test_deepseek_reasoning.py
+TradingAgents/tests/test_openai_compatible_provider.py
+TradingAgents/tests/test_openai_responses_base_url.py
+TradingAgents/tests/test_provider_registry.py
+TradingAgents/tests/test_temperature_config.py
+TradingAgents/tests/test_anthropic_effort.py
+TradingAgents/tests/test_minimax.py
+
+# Test files with monkeypatched environment variables (not real secrets)
+TradingAgents/tests/

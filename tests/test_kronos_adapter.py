@@ -7,8 +7,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
-import native_desk
 
+import native_desk
 from desk_agents import Candle, PairAnalysis
 from desk_journal import DemoTradeJournal
 from desk_runtime import DeskAgentCoordinator

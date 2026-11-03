@@ -9,12 +9,12 @@ from desk_agents import Candle, PairAnalysis
 from desk_backtest import BacktestCosts, BacktestMetrics, BacktestReport, BacktestTrade
 from desk_journal import DemoTradeJournal
 from desk_runtime import DeskAgentCoordinator, latest_completed_bar_timestamp
-from local_llm_advisor import LocalLLMAdvisory
 from desk_strategy import (
     BASELINE_STRATEGY,
     STRATEGY_CANDIDATES,
     STRATEGY_LIBRARY_VERSION,
 )
+from local_llm_advisor import LocalLLMAdvisory
 from mt5_demo import BrokerSnapshot, PairSnapshot
 from native_desk import NativeDesk
 

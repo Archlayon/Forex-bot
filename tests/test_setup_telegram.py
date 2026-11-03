@@ -4,7 +4,6 @@ from unittest import mock
 
 import setup_telegram
 
-
 TEST_TOKEN = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
 
 

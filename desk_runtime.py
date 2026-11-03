@@ -4,13 +4,13 @@ import json
 import math
 import re
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import time
-from typing import Callable, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 
-from agent_debate import DebateVerdict, debate_signal, compute_dynamic_confluence
+from agent_debate import DebateVerdict, compute_dynamic_confluence, debate_signal
 from desk_agents import (
     PAIR_CURRENCIES,
     CalendarEvent,
@@ -34,24 +34,21 @@ from desk_backtest import (
     run_portfolio_validation,
     run_strategy_validation,
 )
-from desk_journal import DemoTradeJournal, TradeMemoryReview
-from desk_learning import TradePathMetrics, TradeTick, analyze_trade_path
-from desk_projection import TradeProjection, project_trade
-from desk_trade_review import TradeReview, review_completed_trade
-from desk_learned_setups import LearnedSetupsStore
 from desk_blocked_trades import BlockedTradeStore
-from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
-from local_llm_trader import LLMTradeDecision, LocalLLMTrader
+from desk_journal import DemoTradeJournal, TradeMemoryReview
+from desk_kill_switch import PortfolioKillSwitch
+from desk_kronos import KronosAdapter
+from desk_learned_setups import LearnedSetupsStore
+from desk_learning import TradePathMetrics, TradeTick, analyze_trade_path
 from desk_paths import (
     STATE_PATH,
-    KILL_SWITCH_PATH,
-    STRATEGY_SELECTION_PATH,
     ensure_user_data_directory,
     migrate_legacy_state,
 )
-from desk_kill_switch import PortfolioKillSwitch
-from desk_kronos import KronosAdapter
-from desk_strategy_selection import StrategySelectionStore
+from desk_projection import TradeProjection, project_trade
+from desk_strategy import FAST_PERIOD, SLOW_PERIOD, STOP_ATR_MULTIPLIER, STRATEGY_LABELS
+from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
+from local_llm_trader import LLMTradeDecision, LocalLLMTrader, TraderContext
 from mt5_demo import (
     DESK_MAGIC,
     AccountSnapshot,
@@ -60,8 +57,6 @@ from mt5_demo import (
     MT5DemoGateway,
     PairSnapshot,
 )
-
-
 
 
 @dataclass(frozen=True)
@@ -264,7 +259,7 @@ class DailyLossGuard:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
-        except (OSError, json.JSONDecodeError) as error:
+        except (OSError, json.JSONDecodeError):
             # Fail closed: a corrupt or unreadable state file blocks entries.
             return {
                 "date": self._trading_date(),
