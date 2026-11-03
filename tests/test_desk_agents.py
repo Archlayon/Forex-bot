@@ -1409,12 +1409,23 @@ class DeskAgentTests(unittest.TestCase):
                 BASELINE_STRATEGY,
             )
             coordinator.local_llm_reviewer.enabled = True
-            result = coordinator.run_cycle(
-                auto_demo_enabled=True,
-                risk_percent=0.25,
-                reward_risk=2,
-                max_daily_loss_percent=2,
-            )
+            with mock.patch.object(
+                coordinator.local_llm_reviewer,
+                "review",
+                return_value=LocalLLMAdvisory(
+                    True,
+                    True,
+                    "Model sees a continuation pattern.",
+                    ("There are two conflicting timeframes.",),
+                    "Local LLM advisory only; it has no approval or execution authority.",
+                ),
+            ):
+                result = coordinator.run_cycle(
+                    auto_demo_enabled=True,
+                    risk_percent=0.25,
+                    reward_risk=2,
+                    max_daily_loss_percent=2,
+                )
             self.assertIn("filled; ticket 345", result.reports[0].action)
             self.assertTrue(result.reports[0].agent_verdict.approved)
             self.assertIn(

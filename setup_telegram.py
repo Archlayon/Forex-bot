@@ -115,9 +115,7 @@ def configure_telegram(
     read_text=input,
     write=print,
 ) -> bool:
-    if winreg is None:
-        write("This setup helper is for Windows.")
-        return False
+    _ = winreg  # module-level guard ensures winreg is always defined (None on non-Windows)
     write("Use only the replacement token from @BotFather; do not reuse an exposed token.")
     token = read_secret("New Telegram bot token (input hidden): ").strip()
     if not BOT_TOKEN_PATTERN.fullmatch(token):

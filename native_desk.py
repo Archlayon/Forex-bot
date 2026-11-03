@@ -7,10 +7,15 @@ import math
 import os
 import queue
 import sqlite3
+import sys
 import threading
 import tkinter as tk
 import webbrowser
-import winreg
+
+if sys.platform == "win32":
+    import winreg
+else:
+    winreg = None
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from tkinter import messagebox, ttk
