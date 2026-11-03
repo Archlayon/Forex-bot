@@ -487,6 +487,7 @@ class DeskAgentCoordinator:
         self.local_llm_trader = local_llm_trader
         self.learned_setups = LearnedSetupsStore.load()
         self.blocked_trades = self.challenge_agent.blocked_trades_store
+        self._orders_attempted_bars: set[tuple[str, int]] = set()
 
     def run_backtest(
         self,
@@ -838,6 +839,32 @@ class DeskAgentCoordinator:
                 h4_candles=pair.candles_by_timeframe.get("H4", ()),
                 server_now=pair.server_time,
             )
+            # One-bar guard: entries are one-bar events. Once an order is
+            # attempted on a closed M5 bar for a symbol, skip re-entry on
+            # that bar until the next bar closes. A transient block (news
+            # feed recovering, spread widening) does not consume the bar —
+            # only an actual order attempt does. The gate only affects new
+            # entries; daily-loss guard, emergency closes, and journal sync
+            # always run.
+            m5_close = None
+            m5_candles = pair.candles_by_timeframe.get("M5", ())
+            if m5_candles:
+                m5_close = m5_candles[-1].timestamp + 300
+                if (pair.requested_symbol, m5_close) in self._orders_attempted_bars:
+                    analysis = PairAnalysis(
+                        pair.requested_symbol,
+                        "WAIT",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        analysis.session,
+                        "Already attempted an order on this closed M5 bar; "
+                        "waiting for next close.",
+                        strategy_id=analysis.strategy_id,
+                    )
             matched_news = self._matching_news(pair.requested_symbol, headlines)
             challenge = self.challenge_agent.review(
                 analysis,
@@ -1036,6 +1063,10 @@ class DeskAgentCoordinator:
                             reward_risk=reward_risk,
                             allow_live_orders=allow_live_orders,
                         )
+                        if m5_close is not None:
+                            self._orders_attempted_bars.add(
+                                (pair.requested_symbol, m5_close)
+                            )
                         if advisory_note:
                             action += advisory_note
                         if "filled;" in action:

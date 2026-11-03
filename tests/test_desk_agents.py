@@ -1293,10 +1293,23 @@ class DeskAgentTests(unittest.TestCase):
         )
 
         class FakeGateway:
-            orders = []
+            def __init__(self):
+                self.orders = []
+                self.call_count = 0
 
             def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
-                _ = symbols
+                self.call_count += 1
+                server_time = 1_700_000_000 + (self.call_count - 1) * 300
+                num_closes = 45 + (self.call_count - 1)
+                closes = [100.0] * num_closes + [101.0]
+                timeframes = aligned_timeframes(closes)
+                candles = timeframes["H1"]
+                pair = PairSnapshot(
+                    "EURUSD", "EURUSD", candles, 100.9999, 101.0, 0.0001,
+                    0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0, (),
+                    candles_by_timeframe=timeframes,
+                    server_time=server_time,
+                )
                 return BrokerSnapshot(
                     AccountSnapshot(10_000, 10_000, 0, "USD", 77),
                     (pair,),
@@ -1611,13 +1624,33 @@ class DeskAgentTests(unittest.TestCase):
         )
 
         class FakeGateway:
-            orders = []
+            def __init__(self):
+                self.orders = []
 
             def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
                 _ = symbols
+                timeframes = aligned_timeframes([100.0] * 45 + [101.0])
+                candles = timeframes["H1"]
+                pairs = []
+                for index, symbol in enumerate(("EURUSD", "GBPUSD", "USDJPY", "XAUUSD"), start=1):
+                    has_positions = symbol != "EURUSD"
+                    pair_positions = (
+                        (PositionSnapshot(index, symbol, "BUY", 0.01, 0, 0, 0, DESK_MAGIC),)
+                        if has_positions
+                        else ()
+                    )
+                    pair_candles = timeframes if symbol == "EURUSD" else {}
+                    pair = PairSnapshot(
+                        symbol, symbol, candles, 100.0, 100.0001, 0.0001,
+                        0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0,
+                        pair_positions,
+                        candles_by_timeframe=pair_candles,
+                        server_time=1_700_000_000,
+                    )
+                    pairs.append(pair)
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 7),
-                    pairs,
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    tuple(pairs),
                 )
 
             def calculate_demo_volume(
@@ -1663,6 +1696,7 @@ class DeskAgentTests(unittest.TestCase):
                 calendar_agent=AvailableCalendar(),
                 journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
                 state_path=Path(temporary) / "risk.json",
+                news_gate_mode="off",
             )
             result = coordinator.run_cycle(
                 auto_demo_enabled=True,
