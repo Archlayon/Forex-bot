@@ -203,7 +203,7 @@ class StrategySelectionStoreTests(unittest.TestCase):
 
         self.assertIsNone(self.store.live_strategy("EURUSD", 77))
         self.assertEqual(self.store.demo_strategy("EURUSD", 77), BASELINE_STRATEGY)
-        self.assertEqual(STRATEGY_LIBRARY_VERSION, "v1")
+        self.assertEqual(STRATEGY_LIBRARY_VERSION, "v2")
 
     def test_old_candidate_evaluation_cannot_approve_current_live_strategy(self):
         self.store.record_evaluation(
