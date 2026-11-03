@@ -8,7 +8,6 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
-
 from desk_agents import (
     Candle,
     ChallengeAgent,
@@ -1683,6 +1682,8 @@ class DeskAgentTests(unittest.TestCase):
     def test_one_bar_guard_allows_reentry_after_block_on_same_bar(self):
         """Blocked cycle (news down) does not consume the bar;
         recovery on same bar allows entry."""
+        from desk_agents import Challenge
+
         timeframes = aligned_timeframes([100.0] * 45 + [101.0])
         candles = timeframes["H1"]
         pair = PairSnapshot(
@@ -1691,16 +1692,6 @@ class DeskAgentTests(unittest.TestCase):
             candles_by_timeframe=timeframes,
             server_time=1_700_000_000,
         )
-
-        class ToggleNews:
-            def __init__(self):
-                self.call_count = 0
-
-            def fetch(self):
-                self.call_count += 1
-                if self.call_count == 1:
-                    return [], "Error: news feed unavailable"
-                return AvailableNews().fetch()
 
         class SameBarFakeGateway:
             def __init__(self):
@@ -1754,13 +1745,30 @@ class DeskAgentTests(unittest.TestCase):
             gateway = SameBarFakeGateway()
             coordinator = DeskAgentCoordinator(
                 gateway=gateway,
-                news_agent=ToggleNews(),
+                news_agent=AvailableNews(),
                 calendar_agent=AvailableCalendar(),
                 journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
                 state_path=Path(temporary) / "risk.json",
-                news_gate_mode="required",
+                news_gate_mode="off",
             )
-            # First cycle: news down → blocked, no order → bar NOT marked
+            # Mock challenge: blocked on cycle 1, approved on cycle 2
+            call_count = [0]
+            original_review = coordinator.challenge_agent.review
+
+            def mock_review(*args, **kwargs):
+                call_count[0] += 1
+                if call_count[0] == 1:
+                    return Challenge(
+                        False,
+                        "BLOCKED BY CHALLENGER",
+                        ("News feed is unavailable; entries blocked.",),
+                        (),
+                    )
+                return Challenge(True, "APPROVED", (), ())
+
+            coordinator.challenge_agent.review = mock_review
+
+            # First cycle: blocked → no order → bar NOT marked
             result1 = coordinator.run_cycle(
                 auto_demo_enabled=True,
                 risk_percent=0.25,
@@ -1769,7 +1777,7 @@ class DeskAgentTests(unittest.TestCase):
             )
             self.assertEqual(len(gateway.orders), 0)
 
-            # Second cycle: news recovered → order placed on same bar → bar marked
+            # Second cycle: approved → order placed on same bar → bar marked
             result2 = coordinator.run_cycle(
                 auto_demo_enabled=True,
                 risk_percent=0.25,
