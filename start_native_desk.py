@@ -35,16 +35,21 @@ def main() -> int:
     try:
         LOG_DIRECTORY.mkdir(parents=True, exist_ok=True)
         with LOG_PATH.open("w", encoding="utf-8", buffering=1) as log_file:
+            if sys.platform == "win32":
+                creationflags = (
+                    subprocess.DETACHED_PROCESS
+                    | subprocess.CREATE_NEW_PROCESS_GROUP
+                )
+            else:
+                creationflags = 0
+
             process = subprocess.Popen(
                 [sys.executable, str(APP_SCRIPT)],
                 cwd=APP_DIRECTORY,
                 stdin=subprocess.DEVNULL,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
-                creationflags=(
-                    subprocess.DETACHED_PROCESS
-                    | subprocess.CREATE_NEW_PROCESS_GROUP
-                ),
+                creationflags=creationflags,
             )
     except (OSError, ValueError) as error:
         report(f"Could not launch the native desk: {error}", error=True)

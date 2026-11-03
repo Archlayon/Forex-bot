@@ -9,20 +9,28 @@ import queue
 import sqlite3
 import sys
 import threading
-import tkinter as tk
 import webbrowser
 
+try:
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    import pystray
+    from PIL import Image, ImageDraw
+except ImportError:
+    tk = None
+    messagebox = None
+    ttk = None
+    pystray = None
+    Image = None
+    ImageDraw = None
 if sys.platform == "win32":
     import winreg
 else:
     winreg = None
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
-from tkinter import messagebox, ttk
 from typing import Any, Callable
-
-import pystray
-from PIL import Image, ImageDraw
 
 from desk_agents import (
     FinanceCalendarAgent,
