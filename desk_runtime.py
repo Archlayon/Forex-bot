@@ -697,8 +697,6 @@ class DeskAgentCoordinator:
                             broker.account,
                             allow_live_orders=allow_live_orders,
                         )
-                        if not action.startswith("BLOCKED"):
-                            self.portfolio_kill_switch.record_loss()
                         previous = risk_actions.get(pair.requested_symbol)
                         risk_actions[pair.requested_symbol] = " ".join(
                             part for part in (previous, action) if part
