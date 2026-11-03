@@ -50,8 +50,8 @@ def run_backtest(symbol, pfast, pslow, mode, stop_param, rsi_period, rsi_upper):
         )
 
         def __init__(self):
-            sma1 = bt.indicators.SMA(period=self.params.pfast)
-            sma2 = bt.indicators.SMA(period=self.params.pslow)
+            sma1 = bt.indicators.SMA(period=self.params.pfast)  # type: ignore[attr-defined]
+            sma2 = bt.indicators.SMA(period=self.params.pslow)  # type: ignore[attr-defined]
             self.crossover = bt.indicators.CrossOver(sma1, sma2)
             self.rsi = bt.indicators.RSI(period=self.params.rsi_period)
             self.atr = bt.indicators.ATR(period=14)
