@@ -135,7 +135,7 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
         analysis = args[1]
         self.assertIsInstance(analysis, PairAnalysis)
         self.assertEqual(analysis.signal, "BUY")
-        self.assertAlmostEqual(analysis.stop_distance, analysis.atr * 1.5)
+        self.assertAlmostEqual(analysis.stop_distance, analysis.atr * 1.0)
         self.assertEqual(kwargs["risk_percent"], 0.1)
         self.assertEqual(kwargs["reward_risk"], 1)
         self.assertEqual(kwargs["expected_account_login"], 123)

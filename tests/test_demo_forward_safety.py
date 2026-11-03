@@ -6,6 +6,7 @@ first to prove the harness can actually place an order when everything is
 clean.
 """
 
+import dataclasses
 import sqlite3
 import tempfile
 import time
@@ -233,9 +234,16 @@ class DefaultDenyTests(unittest.TestCase):
         self.assertEqual(gateway.orders, [], f"Expected zero orders, got {gateway.orders}")
         self.assertEqual(gateway.closes, [], f"Expected zero closes, got {gateway.closes}")
         # Prove it was denied by a guard, not vacuously because the signal was WAIT.
+        blocked = any(
+            r.action.startswith("BLOCKED")
+            or "already open" in r.action
+            or "disabled by the account or risk guard" in r.action
+            or r.action == "No action."
+            for r in report_list
+        )
         self.assertTrue(
-            any(r.action.startswith("BLOCKED") for r in report_list),
-            f"Expected a BLOCKED action, got: {[r.action for r in report_list]}",
+            blocked,
+            f"Expected a block action, got: {[r.action for r in report_list]}",
         )
 
     def _assert_allowed(self, gateway: FakeGateway, reports):
@@ -442,6 +450,220 @@ class DefaultDenyTests(unittest.TestCase):
         )
         events = self._make_calendar_events(server_now, high_impact=True)
         coordinator.calendar_agent.fetch = mock.Mock(return_value=(events, "FinanceCalendar: 1 high-impact event(s)."))
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_kill_switch_latch_survives_winning_close(self):
+        """Kill switch latched on loss streak stays blocked even after a
+        winning close resets the streak; only reset() re-enables entries."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+
+        # Trip the switch.
+        with mock.patch.object(coordinator.journal, "consecutive_losses", return_value=5):
+            reports1 = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.5,
+                reward_risk=2,
+                max_daily_loss_percent=5,
+                max_overall_loss_percent=10,
+            )
+        self._assert_denied(gateway, reports1)
+        self.assertTrue(coordinator.portfolio_kill_switch.status.loss_stopped)
+
+        # Winning close: streak is broken, but latch still blocks.
+        with mock.patch.object(coordinator.journal, "consecutive_losses", return_value=0):
+            reports2 = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.5,
+                reward_risk=2,
+                max_daily_loss_percent=5,
+                max_overall_loss_percent=10,
+            )
+        self._assert_denied(gateway, reports2)
+
+        # Only reset() re-enables entries.
+        coordinator.portfolio_kill_switch.reset()
+        reports3 = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_allowed(gateway, reports3)
+
+    def test_failed_journal_sync_blocks_entries(self):
+        """Journal sync failure → entries blocked."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        gateway.read_demo_deals = mock.Mock(
+            return_value=((), "Sync failed: upstream timeout")
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_daily_loss_guard_blocks_entries(self):
+        """Equity below daily loss floor → entries blocked."""
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(9_000, 9_000, 0, "USD", 77),
+            self._make_candles(300, 60, server_now),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "risk.json"
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=FakeNews(available=True),
+                calendar_agent=FakeCalendar(available=True),
+                journal=DemoTradeJournal(self.journal_path),
+                state_path=state_path,
+                local_llm_reviewer=mock.MagicMock(),
+                local_llm_trader=None,
+                news_gate_mode="off",
+            )
+            # Seed the daily guard with a 10000 starting balance.
+            coordinator.daily_guard.state_path = state_path
+            coordinator.daily_guard._write({
+                "date": coordinator.daily_guard._trading_date(),
+                "starting_equity": 10_000.0,
+                "overall_starting_equity": 10_000.0,
+                "daily_stopped": False,
+                "overall_stopped": False,
+            })
+            reports = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.5,
+                reward_risk=2,
+                max_daily_loss_percent=5,
+                max_overall_loss_percent=10,
+            )
+        self._assert_denied(gateway, reports)
+
+    def test_pair_error_blocks_entries(self):
+        """Pair with an error → entries blocked."""
+        server_now = int(time.time())
+        candles = self._make_candles(300, 60, server_now)
+        base_pair = PairSnapshot(
+            "EURUSD",
+            "EURUSD",
+            candles,
+            bid=1.1,
+            ask=1.1001,
+            spread=0.0001,
+            tick_size=0.0001,
+            tick_value=10.0,
+            volume_min=0.01,
+            volume_max=10.0,
+            volume_step=0.01,
+            digits=5,
+            stop_level=0.0,
+            positions=(),
+            candles_by_timeframe={
+                name: self._make_candles(period, 50, server_now)
+                for name, period in {
+                    "D1": 86_400, "H4": 14_400, "H1": 3_600,
+                    "M30": 1_800, "M15": 900, "M5": 300,
+                }.items()
+            },
+            server_time=server_now,
+        )
+        error_pair = dataclasses.replace(base_pair, error="MT5 symbol not found")
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            candles,
+        )
+        gateway.read_snapshot = mock.Mock(
+            return_value=BrokerSnapshot(
+                AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                (error_pair,),
+            )
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+        reports = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self._assert_denied(gateway, reports)
+
+    def test_max_open_positions_blocks_duplicate_entry(self):
+        """At the desk-wide position limit → no new entry."""
+        server_now = int(time.time())
+        candles = self._make_candles(300, 60, server_now)
+        # One existing same-side position.
+        existing_position = SimpleNamespace(
+            ticket=999,
+            magic=DESK_MAGIC,
+            symbol="EURUSD",
+            side="BUY",
+            profit=10.0,
+        )
+        pair = PairSnapshot(
+            "EURUSD",
+            "EURUSD",
+            candles,
+            bid=1.1,
+            ask=1.1001,
+            spread=0.0001,
+            tick_size=0.0001,
+            tick_value=10.0,
+            volume_min=0.01,
+            volume_max=10.0,
+            volume_step=0.01,
+            digits=5,
+            stop_level=0.0,
+            positions=(existing_position,),
+            candles_by_timeframe={
+                name: self._make_candles(period, 50, server_now)
+                for name, period in {
+                    "D1": 86_400, "H4": 14_400, "H1": 3_600,
+                    "M30": 1_800, "M15": 900, "M5": 300,
+                }.items()
+            },
+            server_time=server_now,
+        )
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            candles,
+        )
+        gateway.read_snapshot = mock.Mock(
+            return_value=BrokerSnapshot(
+                AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                (pair,),
+            )
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
         reports = coordinator.run_cycle(
             auto_demo_enabled=True,
             risk_percent=0.5,

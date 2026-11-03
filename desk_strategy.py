@@ -5,10 +5,10 @@ from typing import Protocol, Sequence
 FAST_PERIOD = 8
 SLOW_PERIOD = 25
 ATR_PERIOD = 14
-STOP_ATR_MULTIPLIER = 1.5
+STOP_ATR_MULTIPLIER = 1.0
 
 BASELINE_STRATEGY = "mtf_sma_baseline"
-STRATEGY_LIBRARY_VERSION = "v1"
+STRATEGY_LIBRARY_VERSION = "v2"
 TREND_PULLBACK_STRATEGY = "trend_pullback"
 BREAKOUT_STRATEGY = "trend_breakout"
 MEAN_REVERSION_STRATEGY = "range_mean_reversion"

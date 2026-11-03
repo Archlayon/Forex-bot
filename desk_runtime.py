@@ -1051,7 +1051,7 @@ class DeskAgentCoordinator:
                                 )
                             else:
                                 context = {
-                                    "strategy_version": "mtf-h4-h1-m30-m15-m5-v1",
+                                    "strategy_version": "mtf-h4-h1-m30-m15-m5-v2",
                                     "signal": analysis.signal,
                                     "rationale": analysis.reason,
                                     "timeframes": analysis.timeframe_status,
