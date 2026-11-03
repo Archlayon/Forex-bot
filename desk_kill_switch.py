@@ -89,7 +89,11 @@ class PortfolioKillSwitch:
             return True
         if journal is not None and account_login is not None:
             try:
-                if journal.consecutive_losses(account_login) >= self.status.loss_threshold:
+                journal_losses = journal.consecutive_losses(
+                    account_login, limit=self.status.loss_threshold
+                )
+                if journal_losses >= self.status.loss_threshold:
+                    self.status.consecutive_losses = journal_losses
                     self.status.loss_stopped = True
                     self.save()
                     return True

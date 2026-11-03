@@ -214,7 +214,9 @@ class PairResearchAgent:
                 strategy_id=strategy_id,
             )
         for name, timeframe_candles in timeframes:
-            problem = completed_bar_problem(name, timeframe_candles, server_now)
+            problem = completed_bar_problem(
+                name, timeframe_candles, server_now, max_age_bars=float("inf")
+            )
             if problem is not None:
                 return PairAnalysis(
                     symbol,
@@ -277,9 +279,9 @@ class PairResearchAgent:
             f"M5: {m5_cross} crossover",
         )
         higher_timeframes = (daily_bias, h4_bias, h1_bias, m30_bias, m15_bias)
-        score = weighted_confluence_score(
+        score = abs(weighted_confluence_score(
             daily_bias, h4_bias, h1_bias, m30_bias, m15_bias, m5_cross
-        )
+        ))
         aligned_signal = strategy_signal(
             strategy_id,
             daily_bias,
@@ -787,12 +789,6 @@ class ChallengeAgent:
 
 def impact_label(impact: str) -> str:
     return {"high": "HIGH", "medium": "MED", "low": "LOW"}.get(impact, impact.upper())
-
-
-def news_mentions_currency(text: str, currency: str) -> bool:
-    """Deprecated: kept for backward compatibility. Use LLM interpretation instead."""
-    _ = text, currency
-    return False
 
 
 class ScenarioAgent:

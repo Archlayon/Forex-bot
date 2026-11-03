@@ -452,6 +452,7 @@ class DeskAgentCoordinator:
         strategy_selection_path: Path | None = None,
         local_llm_reviewer: LocalLLMReviewer | None = None,
         local_llm_trader: LocalLLMTrader | None = None,
+        news_gate_mode: str = "required",
     ):
         self.gateway = gateway or MT5DemoGateway()
         self.news_agent = news_agent or NewsResearchAgent()
@@ -461,6 +462,7 @@ class DeskAgentCoordinator:
         self.challenge_agent = ChallengeAgent(
             local_llm_reviewer=local_llm_reviewer,
             blocked_trades_store=BlockedTradeStore.load(),
+            news_gate_mode=news_gate_mode,
         )
         self.scenario_agent = ScenarioAgent()
         self.daily_guard = DailyLossGuard(state_path)
@@ -468,7 +470,7 @@ class DeskAgentCoordinator:
             kill_switch_path = state_path.with_name("portfolio_kill_switch.json")
         self.portfolio_kill_switch = PortfolioKillSwitch(kill_switch_path)
         self.local_llm_reviewer = local_llm_reviewer or LocalLLMReviewer()
-        self.local_llm_trader = local_llm_trader or LocalLLMTrader()
+        self.local_llm_trader = local_llm_trader
         self.learned_setups = LearnedSetupsStore.load()
         self.blocked_trades = self.challenge_agent.blocked_trades_store
 
@@ -497,6 +499,7 @@ class DeskAgentCoordinator:
                 instruments.append(
                     PortfolioInstrument(
                         symbol=pair.requested_symbol,
+                        daily=pair.candles_by_timeframe.get("D1", ()),
                         h4=pair.candles_by_timeframe.get("H4", ()),
                         h1=pair.candles_by_timeframe.get("H1", ()),
                         m30=pair.candles_by_timeframe.get("M30", ()),
@@ -800,6 +803,7 @@ class DeskAgentCoordinator:
             analysis = pair_agent.analyze(
                 pair.requested_symbol,
                 pair.candles,
+                daily_candles=pair.candles_by_timeframe.get("D1", ()),
                 m15_candles=pair.candles_by_timeframe.get("M15", ()),
                 m30_candles=pair.candles_by_timeframe.get("M30", ()),
                 m5_candles=pair.candles_by_timeframe.get("M5", ()),
@@ -821,7 +825,7 @@ class DeskAgentCoordinator:
             # Local LLM trader decision + advisory
             trader_decision = None
             llm_advisory = None
-            if self.local_llm_trader.enabled and analysis.signal in {"BUY", "SELL"}:
+            if self.local_llm_trader is not None and self.local_llm_trader.enabled and analysis.signal in {"BUY", "SELL"}:
                 try:
                     trader_context = TraderContext(
                         symbol=pair.requested_symbol,
@@ -1233,7 +1237,7 @@ class DeskAgentCoordinator:
         if account.is_real:
             if not allow_live_orders or account.login is None:
                 return "BLOCKED: live order submission requires authorization and a verified account login."
-            if not isinstance(self.gateway, LiveOrderGateway):
+            if not hasattr(self.gateway, 'place_live_buy'):
                 return "BLOCKED: configured MT5 gateway does not support live order submission."
             place_order = (
                 self.gateway.place_live_buy

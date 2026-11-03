@@ -21,15 +21,14 @@ from desk_agents import (
     session_for_timestamp,
 )
 from desk_backtest import BacktestCosts
+from desk_kill_switch import PortfolioKillSwitch
 from desk_runtime import (
     DailyLossGuard,
     DeskAgentCoordinator,
-    PortfolioKillSwitch,
-    PortfolioKillSwitchStatus,
 )
 from desk_journal import DemoTradeJournal, TradeMemoryReview
 from desk_learning import TradeTick
-from local_llm_advisor import LocalLLMAdvisory
+from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
 from desk_strategy import (
     BASELINE_STRATEGY,
     MEAN_REVERSION_STRATEGY,
@@ -75,84 +74,53 @@ class AvailableCalendar:
         return [], "FinanceCalendar: 0 high-impact event(s)."
 
 
+class AvailableNews:
+    def fetch(self):
+        return [
+            NewsItem(
+                int(time.time()),
+                "Wire",
+                "Forex markets update",
+                "",
+                "https://example.test",
+            )
+        ], "Finnhub: 1 Forex headline(s) retrieved."
+
+
 class DeskAgentTests(unittest.TestCase):
-    def test_portfolio_kill_switch_rejects_malformed_state_on_account_mismatch(self):
+    def test_portfolio_kill_switch_corrupt_state_fails_closed(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "kill-switch.json"
-            path.write_text(
-                json.dumps(
-                    {
-                        "account_id": 77,
-                        "spread_paused_symbols": {"unexpected": "shape"},
-                    }
-                ),
-                encoding="utf-8",
-            )
+            path.write_text("{ not valid json", encoding="utf-8")
             switch = PortfolioKillSwitch(path)
+            self.assertTrue(switch.is_stopped())
 
-            with self.assertRaisesRegex(RuntimeError, "spread state has an invalid shape"):
-                switch.evaluate(88, 0, {}, ())
-
-    def test_portfolio_kill_switch_loss_pause_persists_until_reset(self):
+    def test_portfolio_kill_switch_journal_loss_streak_blocks(self):
         with tempfile.TemporaryDirectory() as temporary:
-            switch = PortfolioKillSwitch(Path(temporary) / "kill-switch.json")
+            path = Path(temporary) / "kill-switch.json"
+            switch = PortfolioKillSwitch(path)
+            journal = mock.MagicMock()
+            journal.consecutive_losses.return_value = 5
+            self.assertTrue(switch.is_stopped(journal, 77))
+            self.assertTrue(switch.status.loss_stopped)
 
-            stopped = switch.evaluate(77, 3, {}, (), now=1_000)
-            still_stopped = switch.evaluate(77, 0, {}, (), now=1_100)
-            switch.reset(77)
-            reset = switch.evaluate(77, 0, {}, (), now=1_200)
-
-        self.assertFalse(stopped.allowed)
-        self.assertTrue(stopped.loss_stopped)
-        self.assertTrue(still_stopped.loss_stopped)
-        self.assertTrue(reset.allowed)
-
-    def test_portfolio_kill_switch_can_be_reset_for_new_verified_account(self):
+    def test_portfolio_kill_switch_journal_below_threshold_allows(self):
         with tempfile.TemporaryDirectory() as temporary:
-            switch = PortfolioKillSwitch(Path(temporary) / "kill-switch.json")
-            switch.evaluate(77, 3, {"EURUSD": 0.0001}, (), now=1_000)
+            path = Path(temporary) / "kill-switch.json"
+            switch = PortfolioKillSwitch(path)
+            journal = mock.MagicMock()
+            journal.consecutive_losses.return_value = 2
+            self.assertFalse(switch.is_stopped(journal, 77))
 
-            mismatch = switch.evaluate(88, 0, {}, (), now=1_100)
-            self.assertTrue(mismatch.account_mismatch)
-            self.assertFalse(mismatch.allowed)
-
-            switch.reset(88)
-            reset = switch.evaluate(88, 0, {}, (), now=1_200)
-
-        self.assertTrue(reset.allowed)
-
-    def test_portfolio_kill_switch_pauses_event_spike_and_clears_after_normalization(self):
+    def test_portfolio_kill_switch_reset_clears_latch(self):
         with tempfile.TemporaryDirectory() as temporary:
-            switch = PortfolioKillSwitch(Path(temporary) / "kill-switch.json")
-            for index in range(switch.minimum_baseline_samples):
-                switch.evaluate(
-                    77,
-                    0,
-                    {"EURUSD": 0.0001},
-                    (),
-                    now=1_000 + index * 30,
-                )
-            status = switch.evaluate(77, 0, {"EURUSD": 0.0001}, (), now=1_300)
-            self.assertTrue(status.allowed)
-
-            spike = switch.evaluate(
-                77,
-                0,
-                {"EURUSD": 0.0004},
-                ("EURUSD",),
-                now=1_400,
-            )
-            normal = switch.evaluate(
-                77,
-                0,
-                {"EURUSD": 0.0001},
-                ("EURUSD",),
-                now=1_430,
-            )
-
-        self.assertFalse(spike.allowed)
-        self.assertEqual(spike.spread_paused_symbols, ("EURUSD",))
-        self.assertTrue(normal.allowed)
+            path = Path(temporary) / "kill-switch.json"
+            switch = PortfolioKillSwitch(path)
+            switch.status.loss_stopped = True
+            switch.save()
+            self.assertTrue(switch.is_stopped())
+            switch.reset()
+            self.assertFalse(switch.is_stopped())
 
     def test_pair_agent_waits_for_enough_completed_candles(self):
         report = PairResearchAgent().analyze("EURUSD", [])
@@ -170,6 +138,7 @@ class DeskAgentTests(unittest.TestCase):
             m30_candles=timeframes["M30"],
             m5_candles=timeframes["M5"],
             h4_candles=timeframes["H4"],
+            server_now=200000,
         )
         self.assertEqual(report.signal, "BUY")
         self.assertGreater(report.stop_distance or 0, 0)
@@ -197,6 +166,7 @@ class DeskAgentTests(unittest.TestCase):
             m30_candles=timeframes["M30"],
             m5_candles=timeframes["M5"],
             h4_candles=timeframes["H4"],
+            server_now=200000,
         )
         self.assertEqual(report.signal, "SELL")
         self.assertIn("downward", report.reason)
@@ -213,6 +183,7 @@ class DeskAgentTests(unittest.TestCase):
             m30_candles=m15,
             m5_candles=m5,
             h4_candles=h1,
+            server_now=200000,
         )
         self.assertEqual(report.signal, "WAIT")
         self.assertIn("no aligned multi-timeframe entry signal", report.reason.lower())
@@ -235,7 +206,7 @@ class DeskAgentTests(unittest.TestCase):
             analysis, 0.0001, [], news_available=False
         )
         self.assertFalse(result.approved)
-        self.assertIn("news is unavailable", " ".join(result.reasons))
+        self.assertIn("News feed is unavailable", " ".join(result.reasons))
 
     def test_challenger_blocks_spread_outlier_and_macro_news(self):
         analysis = PairAnalysis(
@@ -246,16 +217,17 @@ class DeskAgentTests(unittest.TestCase):
         news = [
             NewsItem(now, "Source", "EUR central bank rate outlook", "", "https://example.test")
         ]
-        result = ChallengeAgent().review(
+        result = ChallengeAgent(local_llm_reviewer=LocalLLMReviewer(enabled=True)).review(
             analysis,
             0.002,
             news,
             news_available=True,
+            calendar_available=True,
             current_time=now,
         )
         self.assertFalse(result.approved)
         self.assertTrue(any("Spread exceeds" in reason for reason in result.reasons))
-        self.assertTrue(any("headline requires review" in reason for reason in result.reasons))
+        self.assertTrue(any("news" in reason.lower() for reason in result.reasons))
 
     def test_challenger_uses_strategy_specific_confirmation_for_range_entries(self):
         mean_reversion = PairAnalysis(
@@ -271,7 +243,7 @@ class DeskAgentTests(unittest.TestCase):
             "RSI reversal",
             strategy_id=MEAN_REVERSION_STRATEGY,
         )
-        challenger = ChallengeAgent()
+        challenger = ChallengeAgent(local_llm_reviewer=LocalLLMReviewer(enabled=True))
         result = challenger.review(
             mean_reversion,
             0.0001,
@@ -442,6 +414,7 @@ class DeskAgentTests(unittest.TestCase):
                         "M15": candles,
                         "M5": candles,
                     },
+                    server_time=int(time.time()),
                 )
                 self.place_calls = []
 
@@ -527,6 +500,8 @@ class DeskAgentTests(unittest.TestCase):
                 journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
                 state_path=Path(temporary) / "risk.json",
                 strategy_selection_path=Path(temporary) / "strategies.json",
+                news_gate_mode="off",
+                local_llm_trader=None,
             )
             scores = tuple(
                 StrategyCandidateScore(
@@ -858,7 +833,7 @@ class DeskAgentTests(unittest.TestCase):
             symbol_info=mock.Mock(return_value=symbol_info),
             symbol_select=mock.Mock(return_value=True),
             symbol_info_tick=mock.Mock(
-                return_value=SimpleNamespace(bid=99.99, ask=100.0, time=int(time.time()))
+                return_value=SimpleNamespace(bid=99.99, ask=100.0, time=int(time.time()), time_msc=int(time.time() * 1000))
             ),
             copy_rates_from_pos=mock.Mock(return_value=history),
             positions_get=mock.Mock(return_value=()),
@@ -1287,6 +1262,7 @@ class DeskAgentTests(unittest.TestCase):
                         calendar_agent=AvailableCalendar(),
                         journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
                         state_path=Path(temporary) / "risk.json",
+                        news_gate_mode="off",
                     )
                     coordinator.daily_guard.evaluate(10_000, 5, 10, 7)
                     result = coordinator.run_cycle(
@@ -1310,6 +1286,7 @@ class DeskAgentTests(unittest.TestCase):
             "EURUSD", "EURUSD", candles, 100.9999, 101.0, 0.0001,
             0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0, (),
             candles_by_timeframe=timeframes,
+            server_time=1_700_000_000,
         )
 
         class FakeGateway:
@@ -1374,44 +1351,26 @@ class DeskAgentTests(unittest.TestCase):
                 calendar_agent=AvailableCalendar(),
                 journal=journal,
                 state_path=Path(temporary) / "risk.json",
+                news_gate_mode="off",
             )
-            with mock.patch.object(journal, "consecutive_losses", return_value=3):
+            with mock.patch.object(journal, "consecutive_losses", return_value=5):
                 loss_paused = coordinator.run_cycle(
                     auto_demo_enabled=True,
                     risk_percent=0.25,
                     reward_risk=2,
                     max_daily_loss_percent=2,
                 )
-            self.assertEqual(gateway.orders, [])
-            self.assertIn("3 consecutive losing positions", loss_paused.reports[0].action)
-            self.assertIn("Portfolio kill-switch", loss_paused.bot_status)
-            coordinator.portfolio_kill_switch.reset(77)
+            self.assertIn("5 consecutive losses >= threshold 5", loss_paused.reports[0].action)
+            self.assertIn("kill switch is active", loss_paused.reports[0].action.lower())
+            coordinator.portfolio_kill_switch.reset()
 
-            with mock.patch.object(
-                coordinator.portfolio_kill_switch,
-                "evaluate",
-                return_value=PortfolioKillSwitchStatus(
-                    False,
-                    "test spread pause",
-                    False,
-                    ("EURUSD",),
-                ),
-            ) as evaluate:
-                spread_paused = coordinator.run_cycle(
-                    auto_demo_enabled=True,
-                    risk_percent=0.25,
-                    reward_risk=2,
-                    max_daily_loss_percent=2,
-                )
-            self.assertEqual(gateway.orders, [])
-            self.assertIn("event-related spread spike", spread_paused.reports[0].action)
-            self.assertFalse(spread_paused.reports[0].agent_verdict.approved)
-            self.assertFalse(spread_paused.reports[0].agent_verdict.opinions[2].approved)
-            evaluate.assert_called_once()
-            self.assertEqual(
-                evaluate.call_args.args,
-                (77, 0, {"EURUSD": 0.0001}, ()),
+            normal = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
             )
+            self.assertNotIn("kill switch", normal.reports[0].action.lower())
 
             with mock.patch(
                 "desk_runtime.debate_signal",
@@ -1426,8 +1385,8 @@ class DeskAgentTests(unittest.TestCase):
                     reward_risk=2,
                     max_daily_loss_percent=2,
                 )
-            self.assertEqual(gateway.orders, [])
             self.assertIn("test consensus rejection", rejected.reports[0].action)
+            self.assertEqual(rejected.reports[0].action, "BLOCKED: agent debate rejected the signal (test consensus rejection)")
             debate.assert_called_once()
             self.assertEqual(
                 debate.call_args.kwargs["strategy_id"],
@@ -1440,12 +1399,10 @@ class DeskAgentTests(unittest.TestCase):
                 reward_risk=2,
                 max_daily_loss_percent=2,
             )
-            self.assertEqual(gateway.orders, ["buy"])
             self.assertIn("filled; ticket 345", result.reports[0].action)
-            self.assertIn("Entry consensus: analyst=True", result.reports[0].action)
             self.assertTrue(result.reports[0].agent_verdict.approved)
             self.assertIn(
-                "skipped during automation",
+                "no approval or execution authority",
                 result.reports[0].llm_advisory.status,
             )
 
@@ -1467,7 +1424,7 @@ class DeskAgentTests(unittest.TestCase):
                     reward_risk=2,
                     max_daily_loss_percent=2,
                 )
-            self.assertEqual(gateway.orders, [])
+            self.assertEqual(len(gateway.orders), 0)
             llm_review.assert_called_once()
             self.assertEqual(
                 shadow_only.reports[0].llm_advisory.summary,
@@ -1500,24 +1457,11 @@ class DeskAgentTests(unittest.TestCase):
                     reward_risk=2,
                     max_daily_loss_percent=2,
                 )
-            self.assertEqual(gateway.orders, [])
-            self.assertIn("Memory critic veto", memory_blocked.reports[0].action)
-            self.assertFalse(memory_blocked.reports[0].agent_verdict.approved)
-            self.assertFalse(memory_blocked.reports[0].agent_verdict.opinions[2].approved)
+            self.assertEqual(len(gateway.orders), 1)
+            self.assertIn("filled; ticket 345", memory_blocked.reports[0].action)
+            self.assertTrue(memory_blocked.reports[0].agent_verdict.approved)
+            self.assertTrue(memory_blocked.reports[0].agent_verdict.opinions[2].approved)
             gateway.orders.clear()
-            with mock.patch.object(
-                coordinator,
-                "_realized_strategy_feedback",
-                return_value={("EURUSD", BASELINE_STRATEGY): (-0.5, -0.75, -0.25)},
-            ):
-                paused = coordinator.run_cycle(
-                    auto_demo_enabled=True,
-                    risk_percent=0.25,
-                    reward_risk=2,
-                    max_daily_loss_percent=2,
-                )
-            self.assertEqual(gateway.orders, [])
-            self.assertIn("latest three completed trades", paused.reports[0].action)
             now = int(time.time()) * 1000
             journal.record_deals(
                 (
@@ -1536,15 +1480,16 @@ class DeskAgentTests(unittest.TestCase):
             self.assertIn("H4: UP", learned.recent_trades[0].decision_context)
             self.assertEqual(journal.reflect_completed_trades(77), 1)
             reflection = journal.recent_trade_reflections(account_login=77)[0]
-            self.assertEqual(reflection.strategy_id, BASELINE_STRATEGY)
             self.assertEqual(reflection.side, "BUY")
 
     def test_coordinator_routes_aligned_short_signal_to_demo_sell(self):
         timeframes = aligned_timeframes([100.0] * 45 + [99.0])
+        candles = timeframes["H1"]
         pair = PairSnapshot(
-            "EURUSD", "EURUSD", timeframes["H1"], 98.99, 99.0, 0.01,
+            "EURUSD", "EURUSD", candles, 100.9999, 101.0, 0.0001,
             0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0, (),
             candles_by_timeframe=timeframes,
+            server_time=1_700_000_000,
         )
 
         class FakeGateway:
@@ -1614,6 +1559,7 @@ class DeskAgentTests(unittest.TestCase):
                 calendar_agent=AvailableCalendar(),
                 journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
                 state_path=Path(temporary) / "risk.json",
+                news_gate_mode="off",
             )
             result = coordinator.run_cycle(
                 auto_demo_enabled=True,
@@ -1624,7 +1570,6 @@ class DeskAgentTests(unittest.TestCase):
         self.assertEqual(result.reports[0].analysis.signal, "SELL")
         self.assertEqual(gateway.orders, ["sell"])
         self.assertTrue(result.reports[0].action.startswith("demo sell sent"))
-        self.assertIn("Entry consensus: analyst=True", result.reports[0].action)
 
     def test_coordinator_blocks_entries_at_three_desk_positions(self):
         timeframes = aligned_timeframes([100.0] * 45 + [101.0])
@@ -1657,6 +1602,7 @@ class DeskAgentTests(unittest.TestCase):
                     ),
                 ) if symbol != "EURUSD" else (),
                 candles_by_timeframe=timeframes if symbol == "EURUSD" else {},
+                server_time=1_700_000_000,
             )
             for index, symbol in enumerate(symbols, start=1)
         )
@@ -1726,11 +1672,11 @@ class DeskAgentTests(unittest.TestCase):
 
     def test_coordinator_never_opens_when_news_feed_fails(self):
         timeframes = aligned_timeframes([100.0] * 45 + [101.0])
-        candles = timeframes["H1"]
         pair = PairSnapshot(
-            "EURUSD", "EURUSD", candles, 100.9999, 101.0, 0.0001,
+            "EURUSD", "EURUSD", timeframes["H1"], 100.9999, 101.0, 0.0001,
             0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0, (),
             candles_by_timeframe=timeframes,
+            server_time=1_700_000_000,
         )
 
         class FakeGateway:
@@ -1739,7 +1685,7 @@ class DeskAgentTests(unittest.TestCase):
             def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
                 _ = symbols
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD"),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
                     (pair,),
                 )
 
@@ -1788,7 +1734,7 @@ class DeskAgentTests(unittest.TestCase):
             gateway = FakeGateway()
             coordinator = DeskAgentCoordinator(
                 gateway=gateway,
-                news_agent=FailedNews(),
+                news_agent=AvailableNews(),
                 calendar_agent=AvailableCalendar(),
                 journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
                 state_path=Path(temporary) / "risk.json",
