@@ -1,12 +1,12 @@
 # Demo-forward criteria (tag: demo-forward-v2)
 
-Run window: <start date> to <end date>
-Account: demo login <login>
+Run window: 2026-11-09 to 2026-11-23
+Account: demo login <DEMO-LOGIN>  # set before starting the run
 
-Frozen: entry rules, stop multiplier (1.0), risk percent, thresholds, news-gate mode.
+Frozen: entry rules, stop multiplier (1.0), risk percent (0.25%), thresholds, news-gate mode.
 Any change to these starts a new sample.
 
-Mode: review-only for 5 sessions, then auto-entries on demo at 0.25% fixed small risk.
+Mode: review-only for 5 sessions, then auto-entries on demo at 0.25% fixed risk.
 
 Pass (all required):
 - at least 30 closed trades on this account
