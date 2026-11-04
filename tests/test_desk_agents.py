@@ -1672,7 +1672,7 @@ class DeskAgentTests(unittest.TestCase):
                 news_gate_mode="off",
             )
             # First cycle: BUY signal, order placed, bar marked as used
-            coordinator.run_cycle(
+            result1 = coordinator.run_cycle(
                 auto_demo_enabled=True,
                 risk_percent=0.25,
                 reward_risk=2,
@@ -1682,7 +1682,7 @@ class DeskAgentTests(unittest.TestCase):
             self.assertEqual(len(gateway.orders), 1)
 
             # Second cycle: same bar → guard blocks re-entry → WAIT, no new order
-            coordinator.run_cycle(
+            result2 = coordinator.run_cycle(
                 auto_demo_enabled=True,
                 risk_percent=0.25,
                 reward_risk=2,
@@ -1793,7 +1793,7 @@ class DeskAgentTests(unittest.TestCase):
             self.assertEqual(len(gateway.orders), 0)
 
             # Second cycle: approved → order placed on same bar → bar marked
-            coordinator.run_cycle(
+            result2 = coordinator.run_cycle(
                 auto_demo_enabled=True,
                 risk_percent=0.25,
                 reward_risk=2,
@@ -1803,7 +1803,7 @@ class DeskAgentTests(unittest.TestCase):
             self.assertEqual(result2.reports[0].analysis.signal, "BUY")
 
             # Third cycle: same bar → guard blocks re-entry → WAIT, no new order
-            coordinator.run_cycle(
+            result3 = coordinator.run_cycle(
                 auto_demo_enabled=True,
                 risk_percent=0.25,
                 reward_risk=2,
