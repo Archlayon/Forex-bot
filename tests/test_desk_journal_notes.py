@@ -99,5 +99,55 @@ class DailyJournalTests(unittest.TestCase):
             self.assertEqual(recent[0].pnl, 12)
 
 
+class SignalLogTests(unittest.TestCase):
+    def test_signal_log_writes_structured_fields_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "journal.sqlite3"
+            journal = DemoTradeJournal(path)
+            journal.record_signal_log(
+                symbol="EURUSD",
+                timestamp=1_700_000_000,
+                signal="BUY",
+                reason="M5 UP crossover",
+                action="entry evaluation",
+            )
+            with journal._connect() as connection:
+                rows = connection.execute(
+                    "SELECT kind, symbol, side, signal, challenge, action, details FROM journal_events WHERE kind = 'signal_log'"
+                ).fetchall()
+            self.assertEqual(len(rows), 1)
+            kind, symbol, side, signal, challenge, action, details = rows[0]
+            self.assertEqual(kind, "signal_log")
+            self.assertEqual(symbol, "EURUSD")
+            self.assertEqual(side, "")
+            self.assertEqual(signal, "BUY")
+            self.assertEqual(challenge, "M5 UP crossover")
+            self.assertEqual(action, "entry evaluation")
+            self.assertEqual(details, "")
+
+    def test_signal_log_never_stores_raw_llm_text(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "journal.sqlite3"
+            journal = DemoTradeJournal(path)
+            journal.record_signal_log(
+                symbol="EURUSD",
+                timestamp=1_700_000_000,
+                signal="WAIT",
+                reason="No aligned multi-timeframe entry signal",
+                action="No action.",
+            )
+            with journal._connect() as connection:
+                rows = connection.execute(
+                    "SELECT signal, challenge, action, details FROM journal_events WHERE kind = 'signal_log'"
+                ).fetchall()
+            self.assertEqual(len(rows), 1)
+            signal, challenge, action, details = rows[0]
+            self.assertNotIn("headline", signal.lower())
+            self.assertNotIn("headline", challenge.lower())
+            self.assertNotIn("headline", action.lower())
+            self.assertNotIn("LLM", challenge)
+            self.assertNotIn("LLM", action)
+
+
 if __name__ == "__main__":
     unittest.main()

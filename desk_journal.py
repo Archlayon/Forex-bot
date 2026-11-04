@@ -396,6 +396,27 @@ class DemoTradeJournal:
                 (int(time.time()), symbol, side, signal, challenge, action, details),
             )
 
+    def record_signal_log(
+        self,
+        *,
+        symbol: str,
+        timestamp: int,
+        signal: str,
+        reason: str,
+        action: str,
+    ) -> None:
+        """Write a per-cycle signal log row only when (signal, reason) changes."""
+        self._require_write_mode()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO journal_events
+                    (timestamp, kind, symbol, side, signal, challenge, action, details)
+                VALUES (?, 'signal_log', ?, '', ?, ?, ?, ?)
+                """,
+                (timestamp, symbol, signal, reason, action, ""),
+            )
+
     def record_deals(self, deals: Sequence[DemoDeal]) -> int:
         self._require_write_mode()
         inserted = 0
