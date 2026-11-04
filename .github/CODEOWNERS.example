@@ -1,0 +1,27 @@
+# TEMPLATE ONLY. Do not rename to CODEOWNERS until an independent reviewer exists.
+# Replace @REPLACE_WITH_INDEPENDENT_REVIEWER with a valid GitHub user or team.
+# Do not assign these paths solely to the change author.
+
+# Trading/execution boundary and runtime coordination
+/mt5_demo.py @REPLACE_WITH_INDEPENDENT_REVIEWER
+/live_trader.py @REPLACE_WITH_INDEPENDENT_REVIEWER
+/desk_runtime.py @REPLACE_WITH_INDEPENDENT_REVIEWER
+/desk_agents.py @REPLACE_WITH_INDEPENDENT_REVIEWER
+/desk_paths.py @REPLACE_WITH_INDEPENDENT_REVIEWER
+
+# Safety, risk, journal, state, and kill-switch controls
+/desk_kill_switch.py @REPLACE_WITH_INDEPENDENT_REVIEWER
+/desk_journal.py @REPLACE_WITH_INDEPENDENT_REVIEWER
+/desk_blocked_trades.py @REPLACE_WITH_INDEPENDENT_REVIEWER
+/desk_blocked_feedback.py @REPLACE_WITH_INDEPENDENT_REVIEWER
+/desk_strategy.py @REPLACE_WITH_INDEPENDENT_REVIEWER
+/desk_strategy_selection.py @REPLACE_WITH_INDEPENDENT_REVIEWER
+/tests/test_demo_forward_safety.py @REPLACE_WITH_INDEPENDENT_REVIEWER
+
+# CI, dependencies, setup, and governance evidence
+/.github/workflows/ @REPLACE_WITH_INDEPENDENT_REVIEWER
+/requirements*.txt @REPLACE_WITH_INDEPENDENT_REVIEWER
+/pyproject.toml @REPLACE_WITH_INDEPENDENT_REVIEWER
+/DEMO_FORWARD_CRITERIA.md @REPLACE_WITH_INDEPENDENT_REVIEWER
+/DEMO_FORWARD_EVIDENCE_PLAN.md @REPLACE_WITH_INDEPENDENT_REVIEWER
+/GOVERNANCE_ENFORCEMENT.md @REPLACE_WITH_INDEPENDENT_REVIEWER
