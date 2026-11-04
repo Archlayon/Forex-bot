@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,12 +10,12 @@ from desk_agents import Candle, PairAnalysis
 from desk_backtest import BacktestCosts, BacktestMetrics, BacktestReport, BacktestTrade
 from desk_journal import DemoTradeJournal
 from desk_runtime import DeskAgentCoordinator, latest_completed_bar_timestamp
-from local_llm_advisor import LocalLLMAdvisory
 from desk_strategy import (
     BASELINE_STRATEGY,
     STRATEGY_CANDIDATES,
     STRATEGY_LIBRARY_VERSION,
 )
+from local_llm_advisor import LocalLLMAdvisory
 from mt5_demo import BrokerSnapshot, PairSnapshot
 from native_desk import NativeDesk
 
@@ -69,6 +70,7 @@ class HistoricalGateway:
         return self.pair
 
 
+@unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class StrategyLabRuntimeTests(unittest.TestCase):
     @unittest.skip("run_strategy_lab not implemented in DeskAgentCoordinator")
     def test_strategy_lab_returns_holdout_report_candles_and_broker_sizing_inputs(self):

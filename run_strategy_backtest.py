@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 from desk_backtest import BacktestCosts, run_strategy_validation
-from desk_agents import Candle
 from desk_strategy import STRATEGY_CANDIDATES, STRATEGY_LABELS
-from strategy_selection import rank_strategy_candidates
 from mt5_demo import MT5DemoGateway
+from strategy_selection import rank_strategy_candidates
 
 SYMBOL = "GBPUSD"
 BARS = 50_000

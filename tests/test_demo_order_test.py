@@ -1,4 +1,5 @@
 import queue
+import sys
 import threading
 import time
 import unittest
@@ -282,6 +283,7 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
         self.assertEqual(mt5.order_send.call_count, 2)
 
 
+@unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class DemoOrderTestUiTests(unittest.TestCase):
     def setUp(self):
         self.account = AccountSnapshot(

@@ -52,9 +52,9 @@ def run_backtest(symbol, pfast, pslow, mode, stop_param, rsi_period, rsi_upper):
         def __init__(self):
             sma1 = bt.indicators.SMA(period=self.params.pfast)  # type: ignore[attr-defined]
             sma2 = bt.indicators.SMA(period=self.params.pslow)  # type: ignore[attr-defined]
-            self.crossover = bt.indicators.CrossOver(sma1, sma2)
-            self.rsi = bt.indicators.RSI(period=self.params.rsi_period)
-            self.atr = bt.indicators.ATR(period=14)
+            self.crossover = bt.indicators.CrossOver(sma1, sma2)  # type: ignore[call-overload]
+            self.rsi = bt.indicators.RSI(period=self.params.rsi_period)  # type: ignore[attr-defined]
+            self.atr = bt.indicators.AverageTrueRange(period=14)  # type: ignore[attr-defined]
             self.highest_price = None
 
         def next(self):
@@ -63,14 +63,14 @@ def run_backtest(symbol, pfast, pslow, mode, stop_param, rsi_period, rsi_upper):
                 if self.highest_price is None or current_price > self.highest_price:
                     self.highest_price = current_price
 
-                if self.params.mode == 'pct':
+                if self.params.mode == 'pct':  # type: ignore[attr-defined]
                     drop = (self.highest_price - current_price) / self.highest_price
-                    if drop >= self.params.stop_param:
+                    if drop >= self.params.stop_param:  # type: ignore[attr-defined]
                         self.close()
                         self.highest_price = None
                         return
                 else:
-                    atr_threshold = self.atr[0] * self.params.stop_param
+                    atr_threshold = self.atr[0] * self.params.stop_param  # type: ignore[attr-defined]
                     if (self.highest_price - current_price) >= atr_threshold:
                         self.close()
                         self.highest_price = None
@@ -81,13 +81,14 @@ def run_backtest(symbol, pfast, pslow, mode, stop_param, rsi_period, rsi_upper):
                     self.highest_price = None
 
             elif not self.position:
-                if self.crossover > 0 and self.rsi[0] < self.params.rsi_upper:
+                if self.crossover > 0 and self.rsi[0] < self.params.rsi_upper:  # type: ignore[attr-defined]
                     self.buy()
                     self.highest_price = self.data.close[0]
 
     cerebro = bt.Cerebro()
     cerebro.addstrategy(EvolvingStrategy)
-    cerebro.adddata(bt.feeds.PandasData(dataname=df))
+    data = bt.feeds.PandasData(dataname=df)  # type: ignore[call-arg]
+    cerebro.adddata(data)
     cerebro.broker.setcash(10000.0)
     
     cerebro.run()

@@ -4,7 +4,6 @@ from pathlib import Path
 import live_trader
 from native_desk_views import pnl_tag
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 

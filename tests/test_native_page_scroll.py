@@ -1,3 +1,4 @@
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -31,6 +32,7 @@ class PageButton:
         self.configure_calls.append(kwargs)
 
 
+@unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class NativePageScrollTests(unittest.TestCase):
     def make_desk(self, pointer_widget, page_container, page_canvas):
         desk = NativeDesk.__new__(NativeDesk)
