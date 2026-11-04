@@ -11,13 +11,13 @@ import sys
 import threading
 import webbrowser
 
-try:
+if sys.platform == "win32":
     import tkinter as tk
     from tkinter import messagebox, ttk
 
     import pystray
     from PIL import Image, ImageDraw
-except ImportError:
+else:
     tk = None
     messagebox = None
     ttk = None
