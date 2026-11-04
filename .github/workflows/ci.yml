@@ -32,8 +32,11 @@ jobs:
           pip install -r requirements-dev.txt
 
       - name: Install Windows-only dependencies
-        if: runner.os == Windows
-        run: pip install -r requirements-windows.txt
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_OS -eq "Windows") {
+            pip install -r requirements-windows.txt
+          }
 
       - name: Run ruff
         run: python -m ruff check .
