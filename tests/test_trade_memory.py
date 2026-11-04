@@ -7,7 +7,6 @@ from desk_learning import TradePathMetrics
 from desk_strategy import BASELINE_STRATEGY, STRATEGY_LIBRARY_VERSION
 from mt5_demo import DemoDeal
 
-
 REGIME = "D1:UP|H4:UP|H1:UP|M30:UP|M15:UP"
 
 

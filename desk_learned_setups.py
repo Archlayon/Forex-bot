@@ -13,13 +13,11 @@ show "what worked before" in the Simulation tab.
 from __future__ import annotations
 
 import json
-import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
 
-from desk_paths import ensure_user_data_directory, STATE_PATH
+from desk_paths import STATE_PATH
 
 
 @dataclass(frozen=True)

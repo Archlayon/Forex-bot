@@ -11,13 +11,11 @@ The review is stored and can be surfaced in the Simulation tab's "Lessons Learne
 
 from __future__ import annotations
 
-import json
-import math
-import os
 from dataclasses import dataclass
 from typing import Sequence
 
-from desk_agents import Challenge, ChallengeAgent, PairAnalysis
+from desk_agents import ChallengeAgent, PairAnalysis
+from desk_projection import TradeProjection
 from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
 
 
@@ -180,7 +178,7 @@ def review_completed_trade(
         )
     if actual_outcome == "WIN" and projected_outcome == "LOSS":
         improvement_parts.append(
-            f"Trade was projected to lose but closed at profit; consider wider stop."
+            "Trade was projected to lose but closed at profit; consider wider stop."
         )
     if mfe_r is not None and actual_net_r < mfe_r * 0.5:
         improvement_parts.append(

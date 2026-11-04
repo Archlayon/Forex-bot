@@ -3,8 +3,8 @@ import json
 import os
 import tempfile
 import time
-import urllib.error
 import unittest
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -21,32 +21,32 @@ from desk_agents import (
     session_for_timestamp,
 )
 from desk_backtest import BacktestCosts
+from desk_journal import DemoTradeJournal, TradeMemoryReview
 from desk_kill_switch import PortfolioKillSwitch
+from desk_learning import TradeTick
 from desk_runtime import (
     DailyLossGuard,
     DeskAgentCoordinator,
 )
-from desk_journal import DemoTradeJournal, TradeMemoryReview
-from desk_learning import TradeTick
-from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
 from desk_strategy import (
     BASELINE_STRATEGY,
     MEAN_REVERSION_STRATEGY,
     STRATEGY_CANDIDATES,
 )
+from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
+from mt5_demo import (
+    DESK_MAGIC,
+    AccountSnapshot,
+    BrokerSnapshot,
+    DemoDeal,
+    MT5DemoGateway,
+    PairSnapshot,
+    PositionSnapshot,
+)
 from strategy_selection import (
     StrategyCandidateScore,
     StrategyRecommendation,
     StrategySelectionStore,
-)
-from mt5_demo import (
-    AccountSnapshot,
-    BrokerSnapshot,
-    DemoDeal,
-    DESK_MAGIC,
-    MT5DemoGateway,
-    PairSnapshot,
-    PositionSnapshot,
 )
 
 
@@ -979,6 +979,10 @@ class DeskAgentTests(unittest.TestCase):
                     "OK",
                 )
 
+            def read_demo_deals(self):
+                _ = None
+                return (entry, exit_deal), "Synced"
+
         class EmptyNews:
             def fetch(self):
                 return [], "News unavailable in this test."
@@ -1285,7 +1289,7 @@ class DeskAgentTests(unittest.TestCase):
     def test_coordinator_sends_only_a_challenged_demo_proposal(self):
         timeframes = aligned_timeframes([100.0] * 45 + [101.0])
         candles = timeframes["H1"]
-        pair = PairSnapshot(
+        PairSnapshot(
             "EURUSD", "EURUSD", candles, 100.9999, 101.0, 0.0001,
             0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0, (),
             candles_by_timeframe=timeframes,
@@ -1409,12 +1413,23 @@ class DeskAgentTests(unittest.TestCase):
                 BASELINE_STRATEGY,
             )
             coordinator.local_llm_reviewer.enabled = True
-            result = coordinator.run_cycle(
-                auto_demo_enabled=True,
-                risk_percent=0.25,
-                reward_risk=2,
-                max_daily_loss_percent=2,
-            )
+            with mock.patch.object(
+                coordinator.local_llm_reviewer,
+                "review",
+                return_value=LocalLLMAdvisory(
+                    True,
+                    True,
+                    "Model sees a continuation pattern.",
+                    ("There are two conflicting timeframes.",),
+                    "Local LLM advisory only; it has no approval or execution authority.",
+                ),
+            ):
+                result = coordinator.run_cycle(
+                    auto_demo_enabled=True,
+                    risk_percent=0.25,
+                    reward_risk=2,
+                    max_daily_loss_percent=2,
+                )
             self.assertIn("filled; ticket 345", result.reports[0].action)
             self.assertTrue(result.reports[0].agent_verdict.approved)
             self.assertIn(
@@ -1587,10 +1602,221 @@ class DeskAgentTests(unittest.TestCase):
         self.assertEqual(gateway.orders, ["sell"])
         self.assertTrue(result.reports[0].action.startswith("demo sell sent"))
 
+    def test_one_bar_guard_blocks_reentry_on_same_bar(self):
+        """Second cycle on same closed M5 bar is blocked; bar advances allow re-entry."""
+        timeframes = aligned_timeframes([100.0] * 45 + [101.0])
+        candles = timeframes["H1"]
+        pair = PairSnapshot(
+            "EURUSD", "EURUSD", candles, 100.9999, 101.0, 0.0001,
+            0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0, (),
+            candles_by_timeframe=timeframes,
+            server_time=1_700_000_000,
+        )
+
+        class SameBarFakeGateway:
+            def __init__(self):
+                self.orders = []
+
+            def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
+                _ = symbols
+                return BrokerSnapshot(
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    (pair,),
+                )
+
+            def calculate_demo_volume(
+                self,
+                pair: PairSnapshot,
+                equity: float,
+                risk_percent: float,
+                stop_distance: float,
+            ) -> tuple[float, str]:
+                _ = pair, equity, risk_percent, stop_distance
+                return 0.01, "risk sized"
+
+            def place_demo_buy(
+                self,
+                pair: PairSnapshot,
+                analysis: PairAnalysis,
+                *,
+                risk_percent: float,
+                reward_risk: float,
+            ) -> str:
+                _ = pair, analysis, risk_percent, reward_risk
+                self.orders.append("buy")
+                return "demo buy sent"
+
+            def place_demo_sell(
+                self,
+                pair: PairSnapshot,
+                analysis: PairAnalysis,
+                *,
+                risk_percent: float,
+                reward_risk: float,
+            ) -> str:
+                _ = pair, analysis, risk_percent, reward_risk
+                self.orders.append("sell")
+                return "demo sell sent"
+
+            def close_demo_position(self, ticket: int, symbol: str) -> str:
+                return f"closed {ticket} on {symbol}"
+
+        with tempfile.TemporaryDirectory() as temporary:
+            gateway = SameBarFakeGateway()
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=AvailableNews(),
+                calendar_agent=AvailableCalendar(),
+                journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
+                state_path=Path(temporary) / "risk.json",
+                news_gate_mode="off",
+            )
+            # First cycle: BUY signal, order placed, bar marked as used
+            result1 = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+            self.assertEqual(result1.reports[0].analysis.signal, "BUY")
+            self.assertEqual(len(gateway.orders), 1)
+
+            # Second cycle: same bar → guard blocks re-entry → WAIT, no new order
+            result2 = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+            self.assertEqual(result2.reports[0].analysis.signal, "WAIT")
+            self.assertIn(
+                "Already attempted an order on this closed M5 bar",
+                result2.reports[0].analysis.reason,
+            )
+            self.assertEqual(len(gateway.orders), 1)
+
+    def test_one_bar_guard_allows_reentry_after_block_on_same_bar(self):
+        """Blocked cycle (news down) does not consume the bar;
+        recovery on same bar allows entry."""
+        from desk_agents import Challenge
+
+        timeframes = aligned_timeframes([100.0] * 45 + [101.0])
+        candles = timeframes["H1"]
+        pair = PairSnapshot(
+            "EURUSD", "EURUSD", candles, 100.9999, 101.0, 0.0001,
+            0.0001, 10.0, 0.01, 10.0, 0.01, 5, 0.0, (),
+            candles_by_timeframe=timeframes,
+            server_time=1_700_000_000,
+        )
+
+        class SameBarFakeGateway:
+            def __init__(self):
+                self.orders = []
+
+            def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
+                _ = symbols
+                return BrokerSnapshot(
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    (pair,),
+                )
+
+            def calculate_demo_volume(
+                self,
+                pair: PairSnapshot,
+                equity: float,
+                risk_percent: float,
+                stop_distance: float,
+            ) -> tuple[float, str]:
+                _ = pair, equity, risk_percent, stop_distance
+                return 0.01, "risk sized"
+
+            def place_demo_buy(
+                self,
+                pair: PairSnapshot,
+                analysis: PairAnalysis,
+                *,
+                risk_percent: float,
+                reward_risk: float,
+            ) -> str:
+                _ = pair, analysis, risk_percent, reward_risk
+                self.orders.append("buy")
+                return "demo buy sent"
+
+            def place_demo_sell(
+                self,
+                pair: PairSnapshot,
+                analysis: PairAnalysis,
+                *,
+                risk_percent: float,
+                reward_risk: float,
+            ) -> str:
+                _ = pair, analysis, risk_percent, reward_risk
+                self.orders.append("sell")
+                return "demo sell sent"
+
+            def close_demo_position(self, ticket: int, symbol: str) -> str:
+                return f"closed {ticket} on {symbol}"
+
+        with tempfile.TemporaryDirectory() as temporary:
+            gateway = SameBarFakeGateway()
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=AvailableNews(),
+                calendar_agent=AvailableCalendar(),
+                journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
+                state_path=Path(temporary) / "risk.json",
+                news_gate_mode="off",
+            )
+            # Mock challenge: blocked on cycle 1, approved on cycle 2
+            call_count = [0]
+
+            def mock_review(*args, **kwargs):
+                call_count[0] += 1
+                if call_count[0] == 1:
+                    return Challenge(
+                        False,
+                        "BLOCKED BY CHALLENGER",
+                        ("News feed is unavailable; entries blocked.",),
+                        (),
+                    )
+                return Challenge(True, "APPROVED", (), ())
+
+            coordinator.challenge_agent.review = mock_review
+
+            # First cycle: blocked → no order → bar NOT marked
+            coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+            self.assertEqual(len(gateway.orders), 0)
+
+            # Second cycle: approved → order placed on same bar → bar marked
+            result2 = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+            self.assertEqual(len(gateway.orders), 1)
+            self.assertEqual(result2.reports[0].analysis.signal, "BUY")
+
+            # Third cycle: same bar → guard blocks re-entry → WAIT, no new order
+            result3 = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+            self.assertEqual(result3.reports[0].analysis.signal, "WAIT")
+            self.assertEqual(len(gateway.orders), 1)
+
+
     def test_coordinator_blocks_entries_at_three_desk_positions(self):
         timeframes = aligned_timeframes([100.0] * 45 + [101.0])
         symbols = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
-        pairs = tuple(
+        tuple(
             PairSnapshot(
                 symbol,
                 symbol,

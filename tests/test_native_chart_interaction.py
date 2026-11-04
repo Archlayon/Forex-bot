@@ -1,3 +1,4 @@
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -30,6 +31,7 @@ class ChartCanvas:
         self.operations.append(("text", args, kwargs))
 
 
+@unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class NativeChartInteractionTests(unittest.TestCase):
     def make_desk(self, *, count=65, offset=0, total=300):
         desk = NativeDesk.__new__(NativeDesk)

@@ -7,7 +7,6 @@ clean.
 """
 
 import dataclasses
-import sqlite3
 import tempfile
 import time
 import unittest
@@ -20,23 +19,15 @@ from desk_agents import (
     Candle,
     NewsItem,
     PairAnalysis,
-    relevant_high_impact_events,
 )
 from desk_journal import DemoTradeJournal
-from desk_kill_switch import PortfolioKillSwitch
-from desk_runtime import DailyLossGuard, DeskAgentCoordinator
+from desk_runtime import DeskAgentCoordinator
 from mt5_demo import (
+    DESK_MAGIC,
     AccountSnapshot,
     BrokerSnapshot,
-    DESK_MAGIC,
     PairSnapshot,
 )
-from strategy_selection import (
-    StrategyCandidateScore,
-    StrategyRecommendation,
-    StrategySelectionStore,
-)
-
 
 BASELINE_STRATEGY = "mtf_sma_baseline"
 
@@ -78,6 +69,7 @@ class FakeGateway:
         self.server_now = server_now
         self.orders: list = []
         self.closes: list = []
+        self._ticket_counter = 0
 
     def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
         _ = symbols
@@ -123,11 +115,13 @@ class FakeGateway:
 
     def place_demo_buy(self, pair, analysis, *, risk_percent, reward_risk):
         self.orders.append(("demo", "BUY", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk)))
-        return "demo buy filled"
+        self._ticket_counter += 1
+        return f"filled; ticket {self._ticket_counter}"
 
     def place_demo_sell(self, pair, analysis, *, risk_percent, reward_risk):
         self.orders.append(("demo", "SELL", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk)))
-        return "demo sell filled"
+        self._ticket_counter += 1
+        return f"filled; ticket {self._ticket_counter}"
 
     def close_demo_position(self, ticket, symbol):
         self.closes.append(("demo", ticket))
@@ -247,7 +241,7 @@ class DefaultDenyTests(unittest.TestCase):
         )
 
     def _assert_allowed(self, gateway: FakeGateway, reports):
-        report_list = reports.reports if hasattr(reports, "reports") else [reports]
+        reports.reports if hasattr(reports, "reports") else [reports]
         self.assertEqual(len(gateway.orders), 1, f"Expected exactly one order, got {gateway.orders}")
         self.assertEqual(len(gateway.closes), 0, f"Expected zero closes, got {gateway.closes}")
 
@@ -274,6 +268,7 @@ class DefaultDenyTests(unittest.TestCase):
         )
         self._assert_allowed(gateway, reports)
         self.assertEqual(gateway.orders[0][1], "BUY")
+        self.assertIsNotNone(reports.reports[0].trade_projection)
 
     # --- Default-deny table ---------------------------------------------
 

@@ -7,17 +7,30 @@ import math
 import os
 import queue
 import sqlite3
+import sys
 import threading
-import tkinter as tk
 import webbrowser
-import winreg
+
+if sys.platform == "win32":
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    import pystray
+    from PIL import Image, ImageDraw
+else:
+    tk = None
+    messagebox = None
+    ttk = None
+    pystray = None
+    Image = None
+    ImageDraw = None
+if sys.platform == "win32":
+    import winreg
+else:
+    winreg = None
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
-from tkinter import messagebox, ttk
 from typing import Any, Callable
-
-import pystray
-from PIL import Image, ImageDraw
 
 from desk_agents import (
     FinanceCalendarAgent,
@@ -43,12 +56,12 @@ from local_llm_advisor import (
     DEFAULT_LOCAL_LLM_URL,
     LocalLLMReviewer,
 )
-from local_llm_trader import LLMTradeDecision, LocalLLMTrader
+from local_llm_trader import LLMTradeDecision, LocalLLMTrader, TraderContext
 from market_tracker_integration import (
     MarketTrackerSnapshot,
     fetch_currency_positioning,
 )
-from mt5_demo import DESK_MAGIC, AccountSnapshot
+from mt5_demo import DESK_MAGIC, AccountSnapshot, PositionSnapshot
 from native_desk_theme import COLORS
 from native_desk_views import (
     build_daily_journal_page,
@@ -1308,7 +1321,7 @@ class NativeDesk:
                 analysis = report.analysis
                 snapshot = report.snapshot
                 tp = report.trade_projection
-                td = getattr(report, 'trader_decision', None)
+                getattr(report, 'trader_decision', None)
                 challenge = report.challenge
                 agent_verdict = getattr(report, 'agent_verdict', None)
                 memory_review = getattr(report, 'memory_review', None)
@@ -1368,7 +1381,7 @@ class NativeDesk:
                 history = report.simulation
                 projection_line = ""
                 if tp:
-                    outcome_color = (
+                    (
                         COLORS["green"]
                         if tp.outcome == "WIN"
                         else COLORS["red"]
@@ -3373,14 +3386,14 @@ class NativeDesk:
             enabled=enabled,
             base_url=self.local_llm_url_var.get().strip(),
             model=self.local_llm_model_var.get().strip(),
-            auto_execute=auto,
+            auto_execute=enabled,
             max_positions=max_pos,
             risk_percent_per_trade=risk,
             max_daily_loss_percent=max_loss,
         )
         self.local_llm_trader_status.set(
             f"{'Enabled' if enabled else 'Disabled'}; "
-            f"{'Auto-execute' if auto else 'Advisory-only'} mode. "
+            f"{'Auto-execute' if enabled else 'Advisory-only'} mode. "
             "The local model can suggest or execute trades within your risk limits. "
             "Deterministic spread, calendar, and news checks still gate every order."
         )

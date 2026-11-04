@@ -1,4 +1,5 @@
 import queue
+import sys
 import threading
 import time
 import unittest
@@ -9,6 +10,7 @@ from mt5_demo import MT5DemoGateway
 from native_desk import NativeDesk
 
 
+@unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class NativeParallelTaskTests(unittest.TestCase):
     def test_market_cycle_can_start_while_read_only_tasks_are_running(self):
         desk = NativeDesk.__new__(NativeDesk)
