@@ -1,6 +1,5 @@
 import sys
 import unittest
-from unittest import mock
 
 if sys.platform == "win32":
     import MetaTrader5 as mt5
