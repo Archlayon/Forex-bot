@@ -39,7 +39,10 @@ from desk_journal import DemoTradeJournal, TradeMemoryReview
 from desk_kill_switch import PortfolioKillSwitch
 from desk_kronos import KronosAdapter
 from desk_learned_setups import LearnedSetupsStore
+from desk_risk import RiskGuard
 from desk_learning import TradePathMetrics, TradeTick, analyze_trade_path
+from desk_order_result import TradeProjectionRequestResult
+from desk_order_state import DemoOrderStateStore
 from desk_paths import (
     STATE_PATH,
     ensure_user_data_directory,
@@ -482,6 +485,14 @@ class DeskAgentCoordinator:
         self.local_llm_trader = local_llm_trader
         self.learned_setups = LearnedSetupsStore.load()
         self.blocked_trades = self.challenge_agent.blocked_trades_store
+        self._risk_guard = RiskGuard(
+            max_risk_percent=1.0,
+            max_daily_loss_percent=2.0,
+            max_overall_loss_percent=10.0,
+            max_open_positions=MAX_OPEN_DESK_POSITIONS,
+            min_free_margin_percent=20.0,
+            max_correlated_exposure_percent=5.0,
+        )
         self._orders_attempted_bars: set[tuple[str, int]] = set()
 
     def run_backtest(
