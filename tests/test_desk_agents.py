@@ -979,6 +979,10 @@ class DeskAgentTests(unittest.TestCase):
                     "OK",
                 )
 
+            def read_demo_deals(self):
+                _ = None
+                return (entry, exit_deal), "Synced"
+
         class EmptyNews:
             def fetch(self):
                 return [], "News unavailable in this test."
