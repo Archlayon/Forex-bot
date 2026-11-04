@@ -2022,6 +2022,117 @@ class DeskAgentTests(unittest.TestCase):
         self.assertTrue(news_mentions_currency("Gold prices advance", "XAU"))
         self.assertFalse(news_mentions_currency("FedEx expands routes", "USD"))
 
+    def test_signal_log_deduplicates_repeated_signal_reason(self):
+        """Same (signal, reason) across cycles logs once; a change logs again."""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "journal.sqlite3"
+            gateway = FakeGatewayForSignalLog()
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=AvailableNews(),
+                calendar_agent=AvailableCalendar(),
+                journal=DemoTradeJournal(path),
+                state_path=Path(temporary) / "risk.json",
+                news_gate_mode="off",
+            )
+            # First cycle: UP trend → BUY
+            gateway.candles = aligned_timeframes([100.0] * 44 + [101.0] * 1)
+            coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+            # Second cycle: same data → same signal/reason → no new row
+            gateway.candles = aligned_timeframes([100.0] * 44 + [101.0] * 1)
+            coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+            # Third cycle: flat → WAIT → new row
+            gateway.candles = aligned_timeframes([100.0] * 45)
+            coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.25,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+            )
+
+            with coordinator.journal._connect() as connection:
+                rows = connection.execute(
+                    "SELECT symbol, signal FROM journal_events WHERE kind = 'signal_log' ORDER BY timestamp"
+                ).fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0], ("EURUSD", "BUY"))
+            self.assertEqual(rows[1], ("EURUSD", "WAIT"))
+
+
+class FakeGatewayForSignalLog:
+    def __init__(self):
+        self.candles = aligned_timeframes([100.0] * 44 + [101.0] * 1)
+
+    def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
+        _ = symbols
+        pair = PairSnapshot(
+            "EURUSD",
+            "EURUSD",
+            self.candles["H1"],
+            100.9999,
+            101.0,
+            0.0001,
+            0.0001,
+            10.0,
+            0.01,
+            10.0,
+            0.01,
+            5,
+            0.0,
+            (),
+            candles_by_timeframe=self.candles,
+            server_time=1_700_000_000,
+        )
+        return BrokerSnapshot(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            (pair,),
+        )
+
+    def calculate_demo_volume(
+        self,
+        pair: PairSnapshot,
+        equity: float,
+        risk_percent: float,
+        stop_distance: float,
+    ) -> tuple[float, str]:
+        _ = pair, equity, risk_percent, stop_distance
+        return 0.01, "risk sized"
+
+    def place_demo_buy(
+        self,
+        pair: PairSnapshot,
+        analysis: PairAnalysis,
+        *,
+        risk_percent: float,
+        reward_risk: float,
+    ) -> str:
+        _ = pair, analysis, risk_percent, reward_risk
+        return "demo buy sent"
+
+    def place_demo_sell(
+        self,
+        pair: PairSnapshot,
+        analysis: PairAnalysis,
+        *,
+        risk_percent: float,
+        reward_risk: float,
+    ) -> str:
+        _ = pair, analysis, risk_percent, reward_risk
+        return "demo sell sent"
+
+    def close_demo_position(self, ticket: int, symbol: str) -> str:
+        return f"closed {ticket} on {symbol}"
+
 
 if __name__ == "__main__":
     unittest.main()

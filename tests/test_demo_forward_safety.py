@@ -69,6 +69,7 @@ class FakeGateway:
         self.server_now = server_now
         self.orders: list = []
         self.closes: list = []
+        self._ticket_counter = 0
 
     def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
         _ = symbols
@@ -114,11 +115,13 @@ class FakeGateway:
 
     def place_demo_buy(self, pair, analysis, *, risk_percent, reward_risk):
         self.orders.append(("demo", "BUY", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk)))
-        return "demo buy filled"
+        self._ticket_counter += 1
+        return f"filled; ticket {self._ticket_counter}"
 
     def place_demo_sell(self, pair, analysis, *, risk_percent, reward_risk):
         self.orders.append(("demo", "SELL", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk)))
-        return "demo sell filled"
+        self._ticket_counter += 1
+        return f"filled; ticket {self._ticket_counter}"
 
     def close_demo_position(self, ticket, symbol):
         self.closes.append(("demo", ticket))
@@ -265,6 +268,7 @@ class DefaultDenyTests(unittest.TestCase):
         )
         self._assert_allowed(gateway, reports)
         self.assertEqual(gateway.orders[0][1], "BUY")
+        self.assertIsNotNone(reports.reports[0].trade_projection)
 
     # --- Default-deny table ---------------------------------------------
 
