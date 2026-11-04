@@ -1014,7 +1014,7 @@ class MT5DemoGateway:
         )
 
     @_serialize_mt5_call
-    def read_live_quotes(self, symbols: tuple[str, ...]) -> DeskLiveQuote:
+    def read_live_quotes(self, symbols: tuple[str, ...]) -> "DeskLiveQuote":  # noqa: F821  # type: ignore[name-defined]
         from desk_runtime import DeskLiveQuote, DeskPairQuote  # deferred to avoid circular import
 
         mt5 = self._module()

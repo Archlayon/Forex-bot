@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tkinter as tk
 from calendar import month_name, monthrange
 from datetime import date, datetime, timezone
 from tkinter import ttk
-import tkinter as tk
 from typing import Protocol
 
 from desk_journal import TradeLearningReport, TradeReflection

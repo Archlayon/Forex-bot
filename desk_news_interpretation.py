@@ -171,7 +171,7 @@ def _interpret_single(
         impact = "medium"
         confidence = 100
         should_block = True
-        reasoning = f"LLM response parse error; news gate fails closed."
+        reasoning = "LLM response parse error; news gate fails closed."
 
     return NewsInterpretation(
         headline=headline[:200],

@@ -12,13 +12,10 @@ Usage:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Sequence
+from dataclasses import dataclass
 
 from desk_blocked_trades import BlockedTrade, BlockedTradeStore
 from desk_projection import project_trade
-from desk_paths import STATE_PATH
 
 
 @dataclass(frozen=True)
@@ -50,7 +47,6 @@ def evaluate_blockers(
 
     Returns per-blocker stats and recommendations for tuning.
     """
-    import time
 
     cutoff = now() - lookback_days * 86400
     recent = [b for b in store.recent(500) if b.timestamp >= cutoff]

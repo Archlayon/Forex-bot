@@ -1,13 +1,14 @@
-import MetaTrader5 as mt5
+import sys
+import unittest
 
-# Initialize connection to MetaTrader 5
-if not mt5.initialize():
-    print("initialize() failed, error code =", mt5.last_error())
-    quit()
+if sys.platform == "win32":
+    import MetaTrader5 as mt5
 
-# Print MetaTrader 5 version and connection status
-print("Connected to MT5 successfully!")
-print("MT5 package version:", mt5.__version__)
 
-# Shutdown connection
-mt5.shutdown()
+class MetaTraderDemoGatewayTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform != "win32", "MetaTrader5 is Windows-only")
+    def test_mt5_initialize_and_shutdown(self):
+        self.assertTrue(mt5.initialize())
+        print("Connected to MT5 successfully!")
+        print("MT5 package version:", mt5.__version__)
+        mt5.shutdown()

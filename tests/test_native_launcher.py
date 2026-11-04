@@ -1,6 +1,7 @@
 import contextlib
 import io
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ import start_native_desk
 
 
 class NativeLauncherTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform != "win32", "launcher flags are Windows-only")
     def test_launcher_spawns_detached_process_with_startup_log(self):
         class RunningProcess:
             pid = 12345
