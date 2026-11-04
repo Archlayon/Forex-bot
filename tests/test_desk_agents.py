@@ -1803,7 +1803,7 @@ class DeskAgentTests(unittest.TestCase):
             self.assertEqual(result2.reports[0].analysis.signal, "BUY")
 
             # Third cycle: same bar → guard blocks re-entry → WAIT, no new order
-            result3 = coordinator.run_cycle(
+            coordinator.run_cycle(
                 auto_demo_enabled=True,
                 risk_percent=0.25,
                 reward_risk=2,
@@ -2053,7 +2053,7 @@ class DeskAgentTests(unittest.TestCase):
             )
             # Third cycle: flat → WAIT → new row
             gateway.candles = aligned_timeframes([100.0] * 45)
-            result3 = coordinator.run_cycle(
+            coordinator.run_cycle(
                 auto_demo_enabled=True,
                 risk_percent=0.25,
                 reward_risk=2,
