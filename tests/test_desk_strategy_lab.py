@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -69,6 +70,7 @@ class HistoricalGateway:
         return self.pair
 
 
+@unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class StrategyLabRuntimeTests(unittest.TestCase):
     @unittest.skip("run_strategy_lab not implemented in DeskAgentCoordinator")
     def test_strategy_lab_returns_holdout_report_candles_and_broker_sizing_inputs(self):

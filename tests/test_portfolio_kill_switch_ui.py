@@ -1,3 +1,4 @@
+import sys
 import threading
 import unittest
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ class ImmediateThread:
         self.target()
 
 
+@unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class PortfolioKillSwitchUITests(unittest.TestCase):
     def test_reset_requires_confirmation_and_uses_verified_account(self):
         desk: Any = native_desk.NativeDesk.__new__(native_desk.NativeDesk)

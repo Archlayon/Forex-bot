@@ -1,4 +1,5 @@
 import queue
+import sys
 import threading
 import unittest
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from unittest.mock import Mock, patch
 from native_desk import POLL_SECONDS, NativeDesk
 
 
+@unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class NativeAutoRecoveryTests(unittest.TestCase):
     def test_worker_error_keeps_session_authorized_for_next_poll(self):
         desk = NativeDesk.__new__(NativeDesk)

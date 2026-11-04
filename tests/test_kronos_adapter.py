@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,6 +25,7 @@ class FakePredictor:
         return pd.DataFrame({"close": [1.2345]})
 
 
+@unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class KronosAdapterTests(unittest.TestCase):
     @unittest.skip("kronos_enabled not implemented in DeskAgentCoordinator")
     def test_runtime_keeps_kronos_disabled_by_default(self):

@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -24,6 +25,7 @@ class Value:
 TELEGRAM_TEST_TOKEN = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
 
 
+@unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class LocalLLMSettingsUITests(unittest.TestCase):
     def test_saves_local_only_settings_and_preserves_existing_preferences(self):
         with tempfile.TemporaryDirectory() as temporary:
