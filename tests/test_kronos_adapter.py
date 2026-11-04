@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,8 +8,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
-import native_desk
 
+import native_desk
 from desk_agents import Candle, PairAnalysis
 from desk_journal import DemoTradeJournal
 from desk_runtime import DeskAgentCoordinator
@@ -24,6 +25,7 @@ class FakePredictor:
         return pd.DataFrame({"close": [1.2345]})
 
 
+@unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class KronosAdapterTests(unittest.TestCase):
     @unittest.skip("kronos_enabled not implemented in DeskAgentCoordinator")
     def test_runtime_keeps_kronos_disabled_by_default(self):

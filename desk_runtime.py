@@ -4,13 +4,13 @@ import json
 import math
 import re
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import time
-from typing import Callable, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 
-from agent_debate import DebateVerdict, debate_signal, compute_dynamic_confluence
+from agent_debate import DebateVerdict, compute_dynamic_confluence, debate_signal
 from desk_agents import (
     PAIR_CURRENCIES,
     CalendarEvent,
@@ -34,24 +34,21 @@ from desk_backtest import (
     run_portfolio_validation,
     run_strategy_validation,
 )
-from desk_journal import DemoTradeJournal, TradeMemoryReview
-from desk_learning import TradePathMetrics, TradeTick, analyze_trade_path
-from desk_projection import TradeProjection, project_trade
-from desk_trade_review import TradeReview, review_completed_trade
-from desk_learned_setups import LearnedSetupsStore
 from desk_blocked_trades import BlockedTradeStore
-from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
-from local_llm_trader import LLMTradeDecision, LocalLLMTrader
+from desk_journal import DemoTradeJournal, TradeMemoryReview
+from desk_kill_switch import PortfolioKillSwitch
+from desk_kronos import KronosAdapter
+from desk_learned_setups import LearnedSetupsStore
+from desk_learning import TradePathMetrics, TradeTick, analyze_trade_path
 from desk_paths import (
     STATE_PATH,
-    KILL_SWITCH_PATH,
-    STRATEGY_SELECTION_PATH,
     ensure_user_data_directory,
     migrate_legacy_state,
 )
-from desk_kill_switch import PortfolioKillSwitch
-from desk_kronos import KronosAdapter
-from desk_strategy_selection import StrategySelectionStore
+from desk_projection import TradeProjection, project_trade
+from desk_strategy import FAST_PERIOD, SLOW_PERIOD, STOP_ATR_MULTIPLIER, STRATEGY_LABELS
+from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
+from local_llm_trader import LLMTradeDecision, LocalLLMTrader, TraderContext
 from mt5_demo import (
     DESK_MAGIC,
     AccountSnapshot,
@@ -60,8 +57,6 @@ from mt5_demo import (
     MT5DemoGateway,
     PairSnapshot,
 )
-
-
 
 
 @dataclass(frozen=True)
@@ -98,8 +93,8 @@ class DeskLiveQuote:
 @dataclass(frozen=True)
 class DeskPairQuote:
     symbol: str
-    bid: float
-    ask: float
+    bid: float | None
+    ask: float | None
     spread: float | None
     timestamp: int
     positions: tuple = ()
@@ -264,7 +259,7 @@ class DailyLossGuard:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
-        except (OSError, json.JSONDecodeError) as error:
+        except (OSError, json.JSONDecodeError):
             # Fail closed: a corrupt or unreadable state file blocks entries.
             return {
                 "date": self._trading_date(),
@@ -488,6 +483,7 @@ class DeskAgentCoordinator:
         self.learned_setups = LearnedSetupsStore.load()
         self.blocked_trades = self.challenge_agent.blocked_trades_store
         self._orders_attempted_bars: set[tuple[str, int]] = set()
+        self._signal_log: dict[str, tuple[str, str]] = {}
 
     def run_backtest(
         self,
@@ -697,8 +693,6 @@ class DeskAgentCoordinator:
                             broker.account,
                             allow_live_orders=allow_live_orders,
                         )
-                        if not action.startswith("BLOCKED"):
-                            self.portfolio_kill_switch.record_loss()
                         previous = risk_actions.get(pair.requested_symbol)
                         risk_actions[pair.requested_symbol] = " ".join(
                             part for part in (previous, action) if part
@@ -1157,6 +1151,21 @@ class DeskAgentCoordinator:
                     challenge=challenge.verdict,
                     action=action,
                     details=analysis.reason,
+                )
+            # Per-cycle signal log: one row per symbol per cycle,
+            # only when (signal, reason) changes for that symbol.
+            signal = analysis.signal
+            reason = "; ".join(challenge.reasons) if challenge.reasons else ""
+            log_key = (signal, reason)
+            previous = self._signal_log.get(pair.requested_symbol)
+            if previous != log_key:
+                self._signal_log[pair.requested_symbol] = log_key
+                self.journal.record_signal_log(
+                    symbol=pair.symbol,
+                    timestamp=int(time.time()),
+                    signal=signal,
+                    reason=reason,
+                    action=action,
                 )
 
             reports.append(

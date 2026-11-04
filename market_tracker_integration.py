@@ -12,7 +12,6 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 
-
 TRACKER_DATA_ROOT = (
     "https://raw.githubusercontent.com/LuxAlgo/market-trackers-data/main"
 )

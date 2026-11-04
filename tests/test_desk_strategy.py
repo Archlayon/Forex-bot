@@ -2,7 +2,6 @@ import unittest
 
 from desk_agents import Candle, PairResearchAgent
 from desk_strategy import (
-    BAR_SECONDS,
     atr,
     atr_at,
     completed_bar_problem,

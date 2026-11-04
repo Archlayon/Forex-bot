@@ -6,29 +6,36 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-
-      - name: Install dependencies
+      - name: Install base dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
-
+      - name: Install Windows-only dependencies
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_OS -eq "Windows") {
+            pip install -r requirements-windows.txt
+          }
       - name: Run ruff
         run: python -m ruff check .
-
       - name: Run tests
         run: python -m unittest discover -s tests
 
@@ -36,15 +43,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          fetch-depth: 0
       - name: Run gitleaks secret scan
         uses: gitleaks/gitleaks-action@v2
-        with:
-          args: --verbose --report-format json --report-path gitleaks-report.json
-
-      - name: Upload gitleaks report
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Upload Gitleaks report
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: gitleaks-report
-          path: gitleaks-report.json
+          path: results.sarif
