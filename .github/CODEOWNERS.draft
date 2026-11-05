@@ -1,26 +1,25 @@
 # DRAFT ONLY - this file is intentionally inactive.
-# @Archlayon is a provisional placeholder, not an independent reviewer.
-# Before activation, replace @Archlayon with a trusted, independent GitHub
-# collaborator who has write access to Archlayon/Forex-bot, then rename this
-# file to CODEOWNERS. Do not enable Code Owner review until that is complete.
+# @layonsunday must accept the repository invitation before activation.
+# This is an owner-controlled second account, not an independent reviewer.
+# Rename this file to CODEOWNERS only after the full governance rule is enforced.
 
 # Default review owner
-* @Archlayon
+* @layonsunday
 
 # Execution, runtime, and risk controls
-/desk_risk.py @Archlayon
-/desk_kill_switch.py @Archlayon
-/desk_order_state.py @Archlayon
-/desk_order_result.py @Archlayon
-/desk_runtime.py @Archlayon
-/desk_strategy.py @Archlayon
-/desk_strategy_selection.py @Archlayon
-/agent_loop.py @Archlayon
-/dashboard.py @Archlayon
+/desk_risk.py @layonsunday
+/desk_kill_switch.py @layonsunday
+/desk_order_state.py @layonsunday
+/desk_order_result.py @layonsunday
+/desk_runtime.py @layonsunday
+/desk_strategy.py @layonsunday
+/desk_strategy_selection.py @layonsunday
+/agent_loop.py @layonsunday
+/dashboard.py @layonsunday
 
 # Test, CI, and governance controls
-/tests/ @Archlayon
-/.github/workflows/ @Archlayon
-/GOVERNANCE_ENFORCEMENT.md @Archlayon
-/DEMO_FORWARD_CRITERIA.md @Archlayon
-/DEMO_FORWARD_EVIDENCE_PLAN.md @Archlayon
+/tests/ @layonsunday
+/.github/workflows/ @layonsunday
+/GOVERNANCE_ENFORCEMENT.md @layonsunday
+/DEMO_FORWARD_CRITERIA.md @layonsunday
+/DEMO_FORWARD_EVIDENCE_PLAN.md @layonsunday
