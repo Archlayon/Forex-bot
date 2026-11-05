@@ -1,1 +1,25 @@
-# DRAFT ONLY - this file is intentionally inactive.\n# Before activation, replace @SECOND_REVIEWER with a real GitHub collaborator\n# who has write access to Archlayon/Forex-bot, then rename this file to CODEOWNERS.\n# Do not enable Code Owner review until that replacement is complete.\n\n# Default independent review\n* @SECOND_REVIEWER\n\n# Execution, runtime, and risk controls\n/desk_risk.py @SECOND_REVIEWER\n/desk_kill_switch.py @SECOND_REVIEWER\n/desk_order_state.py @SECOND_REVIEWER\n/desk_order_result.py @SECOND_REVIEWER\n/desk_runtime.py @SECOND_REVIEWER\n/desk_strategy.py @SECOND_REVIEWER\n/desk_strategy_selection.py @SECOND_REVIEWER\n/agent_loop.py @SECOND_REVIEWER\n/dashboard.py @SECOND_REVIEWER\n\n# Test, CI, and governance controls\n/tests/ @SECOND_REVIEWER\n/.github/workflows/ @SECOND_REVIEWER\n/GOVERNANCE_ENFORCEMENT.md @SECOND_REVIEWER\n/DEMO_FORWARD_CRITERIA.md @SECOND_REVIEWER\n/DEMO_FORWARD_EVIDENCE_PLAN.md @SECOND_REVIEWER\n
+# DRAFT ONLY - this file is intentionally inactive.
+# Before activation, replace @SECOND_REVIEWER with a real GitHub collaborator
+# who has write access to Archlayon/Forex-bot, then rename this file to CODEOWNERS.
+# Do not enable Code Owner review until that replacement is complete.
+
+# Default independent review
+* @SECOND_REVIEWER
+
+# Execution, runtime, and risk controls
+/desk_risk.py @SECOND_REVIEWER
+/desk_kill_switch.py @SECOND_REVIEWER
+/desk_order_state.py @SECOND_REVIEWER
+/desk_order_result.py @SECOND_REVIEWER
+/desk_runtime.py @SECOND_REVIEWER
+/desk_strategy.py @SECOND_REVIEWER
+/desk_strategy_selection.py @SECOND_REVIEWER
+/agent_loop.py @SECOND_REVIEWER
+/dashboard.py @SECOND_REVIEWER
+
+# Test, CI, and governance controls
+/tests/ @SECOND_REVIEWER
+/.github/workflows/ @SECOND_REVIEWER
+/GOVERNANCE_ENFORCEMENT.md @SECOND_REVIEWER
+/DEMO_FORWARD_CRITERIA.md @SECOND_REVIEWER
+/DEMO_FORWARD_EVIDENCE_PLAN.md @SECOND_REVIEWER
