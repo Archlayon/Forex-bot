@@ -1,25 +1,26 @@
 # DRAFT ONLY - this file is intentionally inactive.
-# Before activation, replace @SECOND_REVIEWER with a real GitHub collaborator
-# who has write access to Archlayon/Forex-bot, then rename this file to CODEOWNERS.
-# Do not enable Code Owner review until that replacement is complete.
+# @Archlayon is a provisional placeholder, not an independent reviewer.
+# Before activation, replace @Archlayon with a trusted, independent GitHub
+# collaborator who has write access to Archlayon/Forex-bot, then rename this
+# file to CODEOWNERS. Do not enable Code Owner review until that is complete.
 
-# Default independent review
-* @SECOND_REVIEWER
+# Default review owner
+* @Archlayon
 
 # Execution, runtime, and risk controls
-/desk_risk.py @SECOND_REVIEWER
-/desk_kill_switch.py @SECOND_REVIEWER
-/desk_order_state.py @SECOND_REVIEWER
-/desk_order_result.py @SECOND_REVIEWER
-/desk_runtime.py @SECOND_REVIEWER
-/desk_strategy.py @SECOND_REVIEWER
-/desk_strategy_selection.py @SECOND_REVIEWER
-/agent_loop.py @SECOND_REVIEWER
-/dashboard.py @SECOND_REVIEWER
+/desk_risk.py @Archlayon
+/desk_kill_switch.py @Archlayon
+/desk_order_state.py @Archlayon
+/desk_order_result.py @Archlayon
+/desk_runtime.py @Archlayon
+/desk_strategy.py @Archlayon
+/desk_strategy_selection.py @Archlayon
+/agent_loop.py @Archlayon
+/dashboard.py @Archlayon
 
 # Test, CI, and governance controls
-/tests/ @SECOND_REVIEWER
-/.github/workflows/ @SECOND_REVIEWER
-/GOVERNANCE_ENFORCEMENT.md @SECOND_REVIEWER
-/DEMO_FORWARD_CRITERIA.md @SECOND_REVIEWER
-/DEMO_FORWARD_EVIDENCE_PLAN.md @SECOND_REVIEWER
+/tests/ @Archlayon
+/.github/workflows/ @Archlayon
+/GOVERNANCE_ENFORCEMENT.md @Archlayon
+/DEMO_FORWARD_CRITERIA.md @Archlayon
+/DEMO_FORWARD_EVIDENCE_PLAN.md @Archlayon
