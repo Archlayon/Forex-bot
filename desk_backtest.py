@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import bisect
 import math
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Sequence
@@ -69,6 +70,23 @@ class BacktestMetrics:
 
 
 @dataclass(frozen=True)
+class BacktestDiagnostics:
+    """Stage counters: evaluated bars partition into first-stage outcomes;
+    usable signals partition into ATR, spread, or opened-position outcomes.
+    """
+
+    evaluated_bars: int = 0
+    incomplete_timeframes: int = 0
+    no_strategy_signal: int = 0
+    open_position: int = 0
+    position_exit: int = 0
+    usable_signals: int = 0
+    invalid_atr: int = 0
+    rejected_spread: int = 0
+    opened_positions: int = 0
+
+
+@dataclass(frozen=True)
 class BacktestReport:
     symbol: str
     bars: int
@@ -80,6 +98,9 @@ class BacktestReport:
     holdout_trades: tuple[BacktestTrade, ...] = ()
     holdout_start_index: int = 0
     strategy_id: str = BASELINE_STRATEGY
+    diagnostics: BacktestDiagnostics = BacktestDiagnostics()
+    train_diagnostics: BacktestDiagnostics = BacktestDiagnostics()
+    holdout_diagnostics: BacktestDiagnostics = BacktestDiagnostics()
 
 
 @dataclass(frozen=True)
@@ -175,6 +196,7 @@ def _simulate_window_trades(
     reward_risk: float,
     costs: BacktestCosts,
     strategy_id: str = BASELINE_STRATEGY,
+    diagnostics: Counter[str] | None = None,
 ) -> tuple[tuple[BacktestTrade, ...], int]:
     daily_closes = [bar.close for bar in daily]
     h4_closes = [bar.close for bar in h4]
@@ -196,6 +218,8 @@ def _simulate_window_trades(
     slippage = costs.slippage_points_per_side * point
 
     for index in range(first, last):
+        if diagnostics is not None:
+            diagnostics["evaluated_bars"] += 1
         candle = m5[index]
         completed_at = m5_close_times[index]
         daily_index = bisect.bisect_right(daily_close_times, completed_at) - 1
@@ -204,6 +228,8 @@ def _simulate_window_trades(
         m30_index = bisect.bisect_right(m30_close_times, completed_at) - 1
         m15_index = bisect.bisect_right(m15_close_times, completed_at) - 1
         if min(daily_index, h4_index, h1_index, m30_index, m15_index) < SLOW_PERIOD - 1:
+            if diagnostics is not None:
+                diagnostics["incomplete_timeframes"] += 1
             continue
         daily_bias = trend_direction(daily_closes, daily_index)
         h4_bias = trend_direction(h4_closes, h4_index)
@@ -288,17 +314,31 @@ def _simulate_window_trades(
                     )
                 )
                 position = None
+                if diagnostics is not None:
+                    diagnostics["position_exit"] += 1
                 continue
 
-        if position is not None or signal is None:
+        if position is not None:
+            if diagnostics is not None:
+                diagnostics["open_position"] += 1
             continue
+        if signal is None:
+            if diagnostics is not None:
+                diagnostics["no_strategy_signal"] += 1
+            continue
+        if diagnostics is not None:
+            diagnostics["usable_signals"] += 1
         atr = _atr(h1, h1_index)
         if atr is None or not math.isfinite(atr) or atr <= 0:
+            if diagnostics is not None:
+                diagnostics["invalid_atr"] += 1
             continue
         if (
             candle.spread_points <= 0
             or candle.spread_points * point > atr * 0.15
         ):
+            if diagnostics is not None:
+                diagnostics["rejected_spread"] += 1
             continue
         stop_distance = atr * STOP_ATR_MULTIPLIER
         entry = (
@@ -320,6 +360,8 @@ def _simulate_window_trades(
             stop_distance,
             next_bar.timestamp,
         )
+        if diagnostics is not None:
+            diagnostics["opened_positions"] += 1
 
     if position is not None:
         unresolved = 1
@@ -416,7 +458,8 @@ def run_strategy_validation(
     if usable < 20:
         raise ValueError("Not enough post-warmup M5 bars for out-of-sample validation.")
     split = warmup + int(usable * 0.8)
-    train = _simulate_window(
+    train_diagnostics: Counter[str] = Counter()
+    train_trades, train_unresolved = _simulate_window_trades(
         daily, h4, h1, m30, m15, m5,
         start_index=warmup,
         end_index=split,
@@ -426,7 +469,10 @@ def run_strategy_validation(
         reward_risk=reward_risk,
         costs=costs,
         strategy_id=strategy_id,
+        diagnostics=train_diagnostics,
     )
+    train = _metrics(train_trades, train_unresolved)
+    holdout_diagnostics: Counter[str] = Counter()
     holdout_trades, holdout_unresolved = _simulate_window_trades(
         daily, h4, h1, m30, m15, m5,
         start_index=split,
@@ -437,6 +483,7 @@ def run_strategy_validation(
         reward_risk=reward_risk,
         costs=costs,
         strategy_id=strategy_id,
+        diagnostics=holdout_diagnostics,
     )
     holdout = _metrics(holdout_trades, holdout_unresolved)
     walk_start = warmup + usable // 2
@@ -509,6 +556,9 @@ def run_strategy_validation(
         holdout_trades=holdout_trades,
         holdout_start_index=split,
         strategy_id=strategy_id,
+        diagnostics=BacktestDiagnostics(**(train_diagnostics + holdout_diagnostics)),
+        train_diagnostics=BacktestDiagnostics(**train_diagnostics),
+        holdout_diagnostics=BacktestDiagnostics(**holdout_diagnostics),
     )
 
 

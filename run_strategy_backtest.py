@@ -29,6 +29,21 @@ def fmt(metrics) -> str:
     )
 
 
+def fmt_diagnostics(period: str, diagnostics) -> str:
+    return (
+        f"  {period} diagnostics: "
+        f"evaluated={diagnostics.evaluated_bars:,}; "
+        f"missing-TF-history={diagnostics.incomplete_timeframes:,}; "
+        f"open-position={diagnostics.open_position:,}; "
+        f"position-exits={diagnostics.position_exit:,}; "
+        f"no-signal={diagnostics.no_strategy_signal:,}; "
+        f"signals={diagnostics.usable_signals:,}; "
+        f"bad-ATR={diagnostics.invalid_atr:,}; "
+        f"spread-rejected={diagnostics.rejected_spread:,}; "
+        f"entries={diagnostics.opened_positions:,}"
+    )
+
+
 def main() -> None:
     gateway = MT5DemoGateway()
     pair = gateway.read_backtest_pair(SYMBOL, count=BARS)
@@ -61,6 +76,8 @@ def main() -> None:
         print(f"--- {label} ({strategy_id}) ---")
         print(fmt(report.train))
         print(fmt(report.holdout))
+        print(fmt_diagnostics("train", report.train_diagnostics))
+        print(fmt_diagnostics("holdout", report.holdout_diagnostics))
         folds = "; ".join(
             f"WF{i+1}: {f.trades}tr / {f.net_r:+.2f}R" for i, f in enumerate(report.walk_forward_folds)
         )

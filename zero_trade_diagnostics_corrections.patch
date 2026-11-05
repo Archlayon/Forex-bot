@@ -1,0 +1,497 @@
+--- a/desk_backtest.py
++++ b/desk_backtest.py
+@@ -2,6 +2,7 @@
+ 
+ import bisect
+ import math
++from collections import Counter
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta, timezone
+ from typing import Sequence
+@@ -69,6 +70,23 @@
+ 
+ 
+ @dataclass(frozen=True)
++class BacktestDiagnostics:
++    """Stage counters: evaluated bars partition into first-stage outcomes;
++    usable signals partition into ATR, spread, or opened-position outcomes.
++    """
++
++    evaluated_bars: int = 0
++    incomplete_timeframes: int = 0
++    no_strategy_signal: int = 0
++    open_position: int = 0
++    position_exit: int = 0
++    usable_signals: int = 0
++    invalid_atr: int = 0
++    rejected_spread: int = 0
++    opened_positions: int = 0
++
++
++@dataclass(frozen=True)
+ class BacktestReport:
+     symbol: str
+     bars: int
+@@ -80,6 +98,9 @@
+     holdout_trades: tuple[BacktestTrade, ...] = ()
+     holdout_start_index: int = 0
+     strategy_id: str = BASELINE_STRATEGY
++    diagnostics: BacktestDiagnostics = BacktestDiagnostics()
++    train_diagnostics: BacktestDiagnostics = BacktestDiagnostics()
++    holdout_diagnostics: BacktestDiagnostics = BacktestDiagnostics()
+ 
+ 
+ @dataclass(frozen=True)
+@@ -175,6 +196,7 @@
+     reward_risk: float,
+     costs: BacktestCosts,
+     strategy_id: str = BASELINE_STRATEGY,
++    diagnostics: Counter[str] | None = None,
+ ) -> tuple[tuple[BacktestTrade, ...], int]:
+     daily_closes = [bar.close for bar in daily]
+     h4_closes = [bar.close for bar in h4]
+@@ -196,6 +218,8 @@
+     slippage = costs.slippage_points_per_side * point
+ 
+     for index in range(first, last):
++        if diagnostics is not None:
++            diagnostics["evaluated_bars"] += 1
+         candle = m5[index]
+         completed_at = m5_close_times[index]
+         daily_index = bisect.bisect_right(daily_close_times, completed_at) - 1
+@@ -204,6 +228,8 @@
+         m30_index = bisect.bisect_right(m30_close_times, completed_at) - 1
+         m15_index = bisect.bisect_right(m15_close_times, completed_at) - 1
+         if min(daily_index, h4_index, h1_index, m30_index, m15_index) < SLOW_PERIOD - 1:
++            if diagnostics is not None:
++                diagnostics["incomplete_timeframes"] += 1
+             continue
+         daily_bias = trend_direction(daily_closes, daily_index)
+         h4_bias = trend_direction(h4_closes, h4_index)
+@@ -288,17 +314,31 @@
+                     )
+                 )
+                 position = None
++                if diagnostics is not None:
++                    diagnostics["position_exit"] += 1
+                 continue
+ 
+-        if position is not None or signal is None:
++        if position is not None:
++            if diagnostics is not None:
++                diagnostics["open_position"] += 1
+             continue
++        if signal is None:
++            if diagnostics is not None:
++                diagnostics["no_strategy_signal"] += 1
++            continue
++        if diagnostics is not None:
++            diagnostics["usable_signals"] += 1
+         atr = _atr(h1, h1_index)
+         if atr is None or not math.isfinite(atr) or atr <= 0:
++            if diagnostics is not None:
++                diagnostics["invalid_atr"] += 1
+             continue
+         if (
+             candle.spread_points <= 0
+             or candle.spread_points * point > atr * 0.15
+         ):
++            if diagnostics is not None:
++                diagnostics["rejected_spread"] += 1
+             continue
+         stop_distance = atr * STOP_ATR_MULTIPLIER
+         entry = (
+@@ -320,6 +360,8 @@
+             stop_distance,
+             next_bar.timestamp,
+         )
++        if diagnostics is not None:
++            diagnostics["opened_positions"] += 1
+ 
+     if position is not None:
+         unresolved = 1
+@@ -416,7 +458,8 @@
+     if usable < 20:
+         raise ValueError("Not enough post-warmup M5 bars for out-of-sample validation.")
+     split = warmup + int(usable * 0.8)
+-    train = _simulate_window(
++    train_diagnostics: Counter[str] = Counter()
++    train_trades, train_unresolved = _simulate_window_trades(
+         daily, h4, h1, m30, m15, m5,
+         start_index=warmup,
+         end_index=split,
+@@ -426,7 +469,10 @@
+         reward_risk=reward_risk,
+         costs=costs,
+         strategy_id=strategy_id,
+-    )
++        diagnostics=train_diagnostics,
++    )
++    train = _metrics(train_trades, train_unresolved)
++    holdout_diagnostics: Counter[str] = Counter()
+     holdout_trades, holdout_unresolved = _simulate_window_trades(
+         daily, h4, h1, m30, m15, m5,
+         start_index=split,
+@@ -437,6 +483,7 @@
+         reward_risk=reward_risk,
+         costs=costs,
+         strategy_id=strategy_id,
++        diagnostics=holdout_diagnostics,
+     )
+     holdout = _metrics(holdout_trades, holdout_unresolved)
+     walk_start = warmup + usable // 2
+@@ -509,6 +556,9 @@
+         holdout_trades=holdout_trades,
+         holdout_start_index=split,
+         strategy_id=strategy_id,
++        diagnostics=BacktestDiagnostics(**(train_diagnostics + holdout_diagnostics)),
++        train_diagnostics=BacktestDiagnostics(**train_diagnostics),
++        holdout_diagnostics=BacktestDiagnostics(**holdout_diagnostics),
+     )
+ 
+ 
+--- a/run_strategy_backtest.py
++++ b/run_strategy_backtest.py
+@@ -26,6 +26,21 @@
+         f"win_rate={metrics.win_rate_percent:.1f}%  net_R={metrics.net_r:+.2f}  "
+         f"expectancy={metrics.expectancy_r:+.3f}R  PF={pf}  "
+         f"maxDD={metrics.max_drawdown_r:.2f}R  unresolved={metrics.unresolved_at_end}"
++    )
++
++
++def fmt_diagnostics(period: str, diagnostics) -> str:
++    return (
++        f"  {period} diagnostics: "
++        f"evaluated={diagnostics.evaluated_bars:,}; "
++        f"missing-TF-history={diagnostics.incomplete_timeframes:,}; "
++        f"open-position={diagnostics.open_position:,}; "
++        f"position-exits={diagnostics.position_exit:,}; "
++        f"no-signal={diagnostics.no_strategy_signal:,}; "
++        f"signals={diagnostics.usable_signals:,}; "
++        f"bad-ATR={diagnostics.invalid_atr:,}; "
++        f"spread-rejected={diagnostics.rejected_spread:,}; "
++        f"entries={diagnostics.opened_positions:,}"
+     )
+ 
+ 
+@@ -61,6 +76,8 @@
+         print(f"--- {label} ({strategy_id}) ---")
+         print(fmt(report.train))
+         print(fmt(report.holdout))
++        print(fmt_diagnostics("train", report.train_diagnostics))
++        print(fmt_diagnostics("holdout", report.holdout_diagnostics))
+         folds = "; ".join(
+             f"WF{i+1}: {f.trades}tr / {f.net_r:+.2f}R" for i, f in enumerate(report.walk_forward_folds)
+         )
+--- a/tests/test_desk_backtest_playback.py
++++ b/tests/test_desk_backtest_playback.py
+@@ -1,11 +1,126 @@
+ import unittest
++from collections import Counter
++from dataclasses import fields
+ from unittest.mock import patch
+ 
+ from desk_agents import Candle
+-from desk_backtest import BacktestCosts, BacktestMetrics, BacktestTrade, run_strategy_validation
++from desk_backtest import (
++    BacktestCosts,
++    BacktestDiagnostics,
++    BacktestMetrics,
++    BacktestTrade,
++    _simulate_window_trades,
++    run_strategy_validation,
++)
++from run_strategy_backtest import fmt_diagnostics
+ 
+ 
+ class BacktestPlaybackTests(unittest.TestCase):
++    @staticmethod
++    def _small_candles() -> tuple[Candle, ...]:
++        return tuple(
++            Candle(
++                timestamp=index * 300,
++                open=1.0,
++                high=1.0001,
++                low=0.9999,
++                close=1.0,
++                spread_points=10,
++            )
++            for index in range(6)
++        )
++
++    @staticmethod
++    def _validation_timeframes() -> tuple[tuple[Candle, ...], ...]:
++        count = 30
++
++        def series(period: int, start: int = 0) -> tuple[Candle, ...]:
++            return tuple(
++                Candle(
++                    timestamp=start + index * period,
++                    open=1.0,
++                    high=1.0001,
++                    low=0.9999,
++                    close=1.0,
++                    spread_points=10,
++                )
++                for index in range(count)
++            )
++
++        daily = series(86_400)
++        m5 = series(300, start=count * 86_400)
++        return daily, series(14_400), series(3_600), series(1_800), series(900), m5
++
++    @staticmethod
++    def _completed_higher_timeframes() -> tuple[tuple[Candle, ...], ...]:
++        return tuple(
++            (
++                Candle(
++                    timestamp=-period,
++                    open=1.0,
++                    high=1.0001,
++                    low=0.9999,
++                    close=1.0,
++                    spread_points=10,
++                ),
++            )
++            for period in (86_400, 14_400, 3_600, 1_800, 900)
++        )
++
++    def test_diagnostics_separate_open_position_from_missing_signal(self):
++        candles = self._small_candles()
++        higher_timeframes = self._completed_higher_timeframes()
++        diagnostics: Counter[str] = Counter()
++        with (
++            patch("desk_backtest.SLOW_PERIOD", 1),
++            patch("desk_backtest._atr", return_value=0.001),
++            patch("desk_backtest.strategy_signal", side_effect=("BUY", None)),
++        ):
++            trades, unresolved = _simulate_window_trades(
++                *higher_timeframes,
++                candles,
++                start_index=2,
++                end_index=5,
++                point=0.00001,
++                tick_size=0.00001,
++                tick_value=1,
++                reward_risk=1,
++                costs=BacktestCosts(),
++                diagnostics=diagnostics,
++            )
++
++        self.assertEqual(trades, ())
++        self.assertEqual(unresolved, 1)
++        self.assertEqual(diagnostics["open_position"], 1)
++        self.assertEqual(diagnostics["no_strategy_signal"], 0)
++
++    def test_diagnostics_record_position_exit_separately(self):
++        candles = self._small_candles()
++        higher_timeframes = self._completed_higher_timeframes()
++        diagnostics: Counter[str] = Counter()
++        with (
++            patch("desk_backtest.SLOW_PERIOD", 1),
++            patch("desk_backtest._atr", return_value=0.001),
++            patch("desk_backtest.strategy_signal", side_effect=("BUY", "SELL")),
++        ):
++            trades, unresolved = _simulate_window_trades(
++                *higher_timeframes,
++                candles,
++                start_index=2,
++                end_index=5,
++                point=0.00001,
++                tick_size=0.00001,
++                tick_value=1,
++                reward_risk=1,
++                costs=BacktestCosts(),
++                diagnostics=diagnostics,
++            )
++
++        self.assertEqual(len(trades), 1)
++        self.assertEqual(unresolved, 0)
++        self.assertEqual(diagnostics["position_exit"], 1)
++        self.assertEqual(diagnostics["open_position"], 0)
++
+     def test_validation_retains_holdout_boundary_and_trade_prices(self):
+         candles = tuple(
+             Candle(
+@@ -32,12 +147,24 @@
+             0, 0, 0, 0, 0, 0, 0, 0, 0, None, None
+         )
+ 
++        simulation_calls = 0
++
++        def simulated_window(*_args, **kwargs):
++            nonlocal simulation_calls
++            diagnostics = kwargs["diagnostics"]
++            if simulation_calls == 0:
++                diagnostics.update(no_strategy_signal=2, open_position=1)
++            else:
++                diagnostics.update(invalid_atr=3, position_exit=1)
++            simulation_calls += 1
++            return (trade,), 0
++
+         with (
+             patch("desk_backtest._validate_candles"),
+             patch("desk_backtest._simulate_window", return_value=empty_metrics),
+             patch(
+                 "desk_backtest._simulate_window_trades",
+-                return_value=((trade,), 0),
++                side_effect=simulated_window,
+             ),
+         ):
+             report = run_strategy_validation(
+@@ -59,6 +186,155 @@
+         self.assertEqual(report.holdout_trades, (trade,))
+         self.assertEqual(report.holdout_trades[0].entry_price, 1.1)
+         self.assertEqual(report.holdout_trades[0].exit_price, 1.102)
++        self.assertEqual(report.train_diagnostics.no_strategy_signal, 2)
++        self.assertEqual(report.train_diagnostics.open_position, 1)
++        self.assertEqual(report.holdout_diagnostics.invalid_atr, 3)
++        self.assertEqual(report.holdout_diagnostics.position_exit, 1)
++        self.assertEqual(report.diagnostics.no_strategy_signal, 2)
++        self.assertEqual(report.diagnostics.invalid_atr, 3)
++
++    def test_validation_uses_real_simulation_and_aggregates_every_diagnostic(self):
++        timeframes = self._validation_timeframes()
++
++        def controlled_signal(
++            _strategy_id,
++            _daily_bias,
++            _h4_bias,
++            _h1_bias,
++            _m30_bias,
++            _m15_bias,
++            _m5,
++            index,
++            **_kwargs,
++        ):
++            if index in (5, 25):
++                return "BUY"
++            if index == 26:
++                return "SELL"
++            return None
++
++        with (
++            patch("desk_backtest.SLOW_PERIOD", 1),
++            patch("desk_backtest._atr", return_value=0.001),
++            patch("desk_backtest.strategy_signal", side_effect=controlled_signal),
++        ):
++            report = run_strategy_validation(
++                "EURUSD",
++                *timeframes,
++                point=0.00001,
++                tick_size=0.00001,
++                tick_value=1,
++                reward_risk=2,
++                costs=BacktestCosts(),
++            )
++
++        # The train window evaluates 19 bars: the first opens a position and
++        # the remaining 18 are held-position bars. Derive the latter instead
++        # of keeping an unexplained fixture-specific count.
++        self.assertEqual(report.train_diagnostics.evaluated_bars, 19)
++        self.assertEqual(
++            report.train_diagnostics.open_position,
++            report.train_diagnostics.evaluated_bars - 1,
++        )
++        self.assertEqual(report.holdout_diagnostics.position_exit, 1)
++        self.assertEqual(report.holdout_diagnostics.no_strategy_signal, 1)
++        for diagnostics in (
++            report.train_diagnostics,
++            report.holdout_diagnostics,
++            report.diagnostics,
++        ):
++            self.assertEqual(
++                diagnostics.evaluated_bars,
++                diagnostics.incomplete_timeframes
++                + diagnostics.position_exit
++                + diagnostics.open_position
++                + diagnostics.no_strategy_signal
++                + diagnostics.usable_signals,
++            )
++            self.assertEqual(
++                diagnostics.usable_signals,
++                diagnostics.invalid_atr
++                + diagnostics.rejected_spread
++                + diagnostics.opened_positions,
++            )
++        for diagnostic_field in fields(BacktestDiagnostics):
++            name = diagnostic_field.name
++            self.assertEqual(
++                getattr(report.diagnostics, name),
++                getattr(report.train_diagnostics, name)
++                + getattr(report.holdout_diagnostics, name),
++                name,
++            )
++
++    def test_simulation_is_invariant_to_future_m5_bars(self):
++        def series(period, start, closes):
++            return tuple(
++                Candle(
++                    timestamp=start + index * period,
++                    open=close,
++                    high=close + 0.0001,
++                    low=close - 0.0001,
++                    close=close,
++                    spread_points=10,
++                )
++                for index, close in enumerate(closes)
++            )
++
++        higher_closes = tuple(1.0 + index * 0.001 for index in range(60))
++        higher_timeframes = tuple(
++            series(period, 0, higher_closes)
++            for period in (86_400, 14_400, 3_600, 1_800, 900)
++        )
++        m5_start = len(higher_closes) * 86_400
++        m5_prefix = series(300, m5_start, (1.0,) * 29 + (1.01, 1.01))
++        m5_with_future = m5_prefix + series(
++            300,
++            m5_start + len(m5_prefix) * 300,
++            (0.1, 9.0, 0.1),
++        )
++
++        def simulate(m5):
++            diagnostics: Counter[str] = Counter()
++            result = _simulate_window_trades(
++                *higher_timeframes,
++                m5,
++                start_index=29,
++                end_index=len(m5_prefix),
++                point=0.00001,
++                tick_size=0.00001,
++                tick_value=1,
++                reward_risk=2,
++                costs=BacktestCosts(),
++                diagnostics=diagnostics,
++            )
++            return result, diagnostics
++
++        truncated_result, truncated_diagnostics = simulate(m5_prefix)
++        full_result, full_diagnostics = simulate(m5_with_future)
++
++        self.assertEqual(full_result, truncated_result)
++        self.assertEqual(full_diagnostics, truncated_diagnostics)
++        self.assertEqual(full_diagnostics["usable_signals"], 1)
++        self.assertEqual(full_diagnostics["opened_positions"], 1)
++
++    def test_diagnostic_output_names_the_period_and_new_reason_codes(self):
++        output = fmt_diagnostics(
++            "holdout",
++            BacktestDiagnostics(
++                evaluated_bars=10,
++                incomplete_timeframes=1,
++                open_position=2,
++                position_exit=3,
++                no_strategy_signal=4,
++                usable_signals=5,
++                invalid_atr=6,
++                rejected_spread=7,
++                opened_positions=8,
++            ),
++        )
++        self.assertIn("holdout diagnostics", output)
++        self.assertIn("open-position=2", output)
++        self.assertIn("position-exits=3", output)
+ 
+ 
+ if __name__ == "__main__":
