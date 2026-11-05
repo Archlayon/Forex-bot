@@ -1,0 +1,26 @@
+# DRAFT ONLY - this file is intentionally inactive.
+# @Archlayon is a provisional placeholder, not an independent reviewer.
+# Before activation, replace @Archlayon with a trusted, independent GitHub
+# collaborator who has write access to Archlayon/Forex-bot, then rename this
+# file to CODEOWNERS. Do not enable Code Owner review until that is complete.
+
+# Default review owner
+* @Archlayon
+
+# Execution, runtime, and risk controls
+/desk_risk.py @Archlayon
+/desk_kill_switch.py @Archlayon
+/desk_order_state.py @Archlayon
+/desk_order_result.py @Archlayon
+/desk_runtime.py @Archlayon
+/desk_strategy.py @Archlayon
+/desk_strategy_selection.py @Archlayon
+/agent_loop.py @Archlayon
+/dashboard.py @Archlayon
+
+# Test, CI, and governance controls
+/tests/ @Archlayon
+/.github/workflows/ @Archlayon
+/GOVERNANCE_ENFORCEMENT.md @Archlayon
+/DEMO_FORWARD_CRITERIA.md @Archlayon
+/DEMO_FORWARD_EVIDENCE_PLAN.md @Archlayon
