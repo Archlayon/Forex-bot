@@ -423,7 +423,7 @@ class DeskAgentTests(unittest.TestCase):
 
             def read_snapshot(self, symbols):
                 _ = symbols
-                return BrokerSnapshot(AccountSnapshot(10_000, 10_000, 2, "USD", 77), (self.pair,))
+                return BrokerSnapshot(AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000), (self.pair,))
 
             def calculate_demo_volume(self, pair, equity, risk_percent, stop_distance):
                 _ = pair, equity, risk_percent, stop_distance
@@ -963,7 +963,7 @@ class DeskAgentTests(unittest.TestCase):
                     (),
                 )
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
                     (pair,),
                 )
 
@@ -1216,7 +1216,7 @@ class DeskAgentTests(unittest.TestCase):
                     tuple(self.positions),
                 )
                 return BrokerSnapshot(
-                    AccountSnapshot(self.equity, self.equity, 0, "USD", 7),
+                    AccountSnapshot(self.equity, self.equity, 0, "USD", 7, free_margin=8_000),
                     (pair,),
                 )
 
@@ -1315,7 +1315,7 @@ class DeskAgentTests(unittest.TestCase):
                     server_time=server_time,
                 )
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
                     (pair,),
                 )
 
@@ -1529,7 +1529,7 @@ class DeskAgentTests(unittest.TestCase):
             def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
                 _ = symbols
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
                     (pair,),
                 )
 
@@ -1620,7 +1620,7 @@ class DeskAgentTests(unittest.TestCase):
             def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
                 _ = symbols
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
                     (pair,),
                 )
 
@@ -1716,7 +1716,7 @@ class DeskAgentTests(unittest.TestCase):
             def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
                 _ = symbols
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
                     (pair,),
                 )
 
@@ -1875,7 +1875,7 @@ class DeskAgentTests(unittest.TestCase):
                     )
                     pairs.append(pair)
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
                     tuple(pairs),
                 )
 
@@ -1948,7 +1948,7 @@ class DeskAgentTests(unittest.TestCase):
             def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
                 _ = symbols
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
                     (pair,),
                 )
 
@@ -2094,7 +2094,7 @@ class FakeGatewayForSignalLog:
             server_time=1_700_000_000,
         )
         return BrokerSnapshot(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             (pair,),
         )
 

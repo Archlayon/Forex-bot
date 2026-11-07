@@ -252,7 +252,7 @@ class DefaultDenyTests(unittest.TestCase):
         no kill switch, valid signal → exactly one order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -276,7 +276,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Live permission but no expected login → no order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 2, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -297,7 +297,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Expected login doesn't match → no order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 2, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -318,7 +318,7 @@ class DefaultDenyTests(unittest.TestCase):
         """auto_demo_enabled=False → no order and no close."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -337,7 +337,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Journal with 5 consecutive losses → no order, persists across restart."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
 
@@ -374,7 +374,7 @@ class DefaultDenyTests(unittest.TestCase):
         corrupt_path = Path(self.temporary) / "corrupt.json"
         corrupt_path.write_text("{ not valid json", encoding="utf-8")
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, int(time.time())),
         )
         coordinator = DeskAgentCoordinator(
@@ -399,7 +399,7 @@ class DefaultDenyTests(unittest.TestCase):
         """News feed down → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -418,7 +418,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Calendar feed down → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -437,7 +437,7 @@ class DefaultDenyTests(unittest.TestCase):
         """High-impact calendar event near entry → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -459,7 +459,7 @@ class DefaultDenyTests(unittest.TestCase):
         winning close resets the streak; only reset() re-enables entries."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -504,7 +504,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Journal sync failure → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         gateway.read_demo_deals = mock.Mock(
@@ -526,7 +526,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Equity below daily loss floor → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(9_000, 9_000, 0, "USD", 77),
+            AccountSnapshot(9_000, 9_000, 0, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         with tempfile.TemporaryDirectory() as td:
@@ -589,12 +589,12 @@ class DefaultDenyTests(unittest.TestCase):
         )
         error_pair = dataclasses.replace(base_pair, error="MT5 symbol not found")
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             candles,
         )
         gateway.read_snapshot = mock.Mock(
             return_value=BrokerSnapshot(
-                AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
                 (error_pair,),
             )
         )
@@ -647,12 +647,12 @@ class DefaultDenyTests(unittest.TestCase):
             server_time=server_now,
         )
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             candles,
         )
         gateway.read_snapshot = mock.Mock(
             return_value=BrokerSnapshot(
-                AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
                 (pair,),
             )
         )
@@ -672,7 +672,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Real account, live permission off → no order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 2, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -693,7 +693,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Account with wrong trade mode → no order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 1, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 1, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -762,7 +762,7 @@ class DefaultDenyTests(unittest.TestCase):
                 return 0.01, "risk sized"
 
         gateway = DemoOnlyGateway(
-            AccountSnapshot(10_000, 10_000, 2, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000),
             candles,
             server_now,
         )
@@ -784,13 +784,13 @@ class DefaultDenyTests(unittest.TestCase):
         """No server time → WAIT, no order."""
         candles = self._make_candles(300, 60, int(time.time()))
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             candles,
         )
         # server_time=None → completed-bar check returns WAIT
         gateway.read_snapshot = mock.Mock(
             return_value=BrokerSnapshot(
-                AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+                AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
                 (
                     PairSnapshot(
                         "EURUSD",
@@ -840,7 +840,7 @@ class DefaultDenyTests(unittest.TestCase):
             for i in range(60)
         )
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             flat_candles,
         )
         coordinator = self._make_coordinator(
@@ -859,7 +859,7 @@ class DefaultDenyTests(unittest.TestCase):
         """News interpreter off → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
