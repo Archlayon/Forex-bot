@@ -7,6 +7,7 @@ fail-closed: if any check cannot be computed, the order is blocked.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 from desk_agents import PairAnalysis
 from mt5_demo import PairSnapshot
@@ -72,21 +73,57 @@ class RiskGuard:
         The guard is fail-closed: any unreadable value blocks the order.
         Volume computation remains the gateway's responsibility.
         """
-        # --- Basic parameter validation ---
-        if pair.bid is None or pair.ask is None:
+        # --- Basic parameter validation (fail closed) ---
+        price_increment = pair.point if pair.point not in (None, 0) else pair.tick_size
+        numeric_values = (pair.bid, pair.ask, pair.spread, price_increment, equity,
+                          free_margin, analysis.stop_distance, risk_percent,
+                          reward_risk)
+        if any(value is None or not isinstance(value, (int, float)) or not math.isfinite(value)
+               for value in numeric_values):
             return RiskCheckResult(
                 ok=False,
-                reason="Missing bid/ask quote; cannot validate entry.",
+                reason="Incomplete or non-finite market/risk data; cannot validate entry.",
             )
-        if analysis.stop_distance is not None and analysis.stop_distance <= 0:
+        if pair.bid <= 0 or pair.ask <= 0 or pair.ask < pair.bid or price_increment <= 0:
             return RiskCheckResult(
                 ok=False,
-                reason="Invalid stop distance; must be > 0.",
+                reason="Invalid bid/ask quote; cannot validate entry.",
+            )
+        if pair.spread < 0:
+            return RiskCheckResult(
+                ok=False,
+                reason="Invalid negative spread; cannot validate entry.",
+            )
+        if equity <= 0 or free_margin < 0:
+            return RiskCheckResult(
+                ok=False,
+                reason="Invalid equity or free-margin value; cannot validate entry.",
+            )
+        if analysis.stop_distance <= 0:
+            return RiskCheckResult(
+                ok=False,
+                reason="Missing or invalid stop distance; must be > 0.",
+            )
+        if not 0 < risk_percent <= self.max_risk_percent:
+            return RiskCheckResult(
+                ok=False,
+                reason=(f"Risk {risk_percent:.2f}% is outside the permitted "
+                        f"range (0, {self.max_risk_percent:.2f}%]."),
             )
         if reward_risk <= 0:
             return RiskCheckResult(
                 ok=False,
                 reason=f"Invalid reward/risk {reward_risk}; must be > 0.",
+            )
+        spread_points = pair.spread / price_increment
+        if (
+            self.max_spread_points is not None
+            and spread_points > self.max_spread_points
+        ):
+            return RiskCheckResult(
+                ok=False,
+                reason=(f"Spread {spread_points:.1f} points exceeds configured "
+                        f"limit {self.max_spread_points:.1f} points."),
             )
 
         # --- Position count cap ---
@@ -116,10 +153,7 @@ class RiskGuard:
                 )
 
         # --- Stop distance sanity vs spread ---
-        if (
-            pair.spread is not None
-            and analysis.stop_distance <= pair.spread * 2
-        ):
+        if analysis.stop_distance <= pair.spread * 2:
             return RiskCheckResult(
                 ok=False,
                 reason=(
@@ -131,9 +165,6 @@ class RiskGuard:
         # --- Free margin floor ---
         if (
             self.min_free_margin_percent > 0
-            and free_margin is not None
-            and equity is not None
-            and equity > 0
             and free_margin < equity * self.min_free_margin_percent / 100.0
         ):
             return RiskCheckResult(
