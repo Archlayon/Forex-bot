@@ -6,8 +6,8 @@ fail-closed: if any check cannot be computed, the order is blocked.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 from desk_agents import PairAnalysis
 from mt5_demo import PairSnapshot
