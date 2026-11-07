@@ -549,6 +549,7 @@ class DeskAgentCoordinator:
             raise RuntimeError(pair.error)
         report = run_strategy_validation(
             pair.requested_symbol,
+            pair.candles_by_timeframe.get("D1", ()),
             pair.candles_by_timeframe.get("H4", ()),
             pair.candles_by_timeframe.get("H1", ()),
             pair.candles_by_timeframe.get("M30", ()),
