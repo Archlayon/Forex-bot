@@ -40,6 +40,7 @@ from desk_kill_switch import PortfolioKillSwitch
 from desk_kronos import KronosAdapter
 from desk_learned_setups import LearnedSetupsStore
 from desk_learning import TradePathMetrics, TradeTick, analyze_trade_path
+from desk_order_state import DemoOrderStateStore
 from desk_paths import (
     STATE_PATH,
     ensure_user_data_directory,
@@ -491,6 +492,7 @@ class DeskAgentCoordinator:
             min_free_margin_percent=20.0,
             max_correlated_exposure_percent=5.0,
         )
+        self.order_state = DemoOrderStateStore(self.journal.path)
         self._orders_attempted_bars: set[tuple[str, int]] = set()
         self._signal_log: dict[str, tuple[str, str]] = {}
 
@@ -587,6 +589,79 @@ class DeskAgentCoordinator:
             broker.account.login,
         )
 
+    def _reconcile_unresolved_order_attempts(
+        self,
+        broker: BrokerSnapshot,
+        deals: Sequence[DemoDeal],
+    ) -> str:
+        """Resolve durable pre-submit records from fresh broker evidence only."""
+        unresolved = self.order_state.unresolved_order_attempts()
+        if not unresolved:
+            return ""
+        account_login = broker.account.login if broker.account is not None else None
+        reconciled = 0
+        for record in unresolved:
+            def is_matching_entry(deal: DemoDeal) -> bool:
+                # A current position alone is ambiguous: it can pre-date a crash.
+                # Require a fresh, account-bound entry deal with matching economics.
+                timestamp = deal.timestamp / 1000 if deal.timestamp > 100_000_000_000 else deal.timestamp
+                return (
+                    account_login is not None
+                    and deal.account_login == account_login
+                    and deal.symbol == record.symbol
+                    and deal.side == record.side
+                    and deal.entry.upper() in {"IN", "ENTRY_IN"}
+                    and deal.order_ticket > 0
+                    and timestamp >= record.order_attempted_at - 5
+                    and abs(deal.volume - record.volume) <= 1e-9
+                )
+
+            deal = next((item for item in deals if is_matching_entry(item)), None)
+            if deal is not None:
+                self.order_state.mark_order_filled(
+                    symbol=record.symbol,
+                    closed_bar_timestamp=record.closed_bar_timestamp,
+                    broker_ticket=deal.order_ticket,
+                    magic_number=DESK_MAGIC,
+                    comment="Reconciled from a fresh, matching broker entry deal.",
+                )
+                reconciled += 1
+            elif record.state == "submitted":
+                self.order_state.mark_order_unknown(
+                    symbol=record.symbol,
+                    closed_bar_timestamp=record.closed_bar_timestamp,
+                    reason="Submitted attempt has no matching broker position or entry deal.",
+                )
+        remaining = len(self.order_state.unresolved_order_attempts())
+        if remaining:
+            return f"{remaining} durable order attempt(s) remain unresolved."
+        return f"{reconciled} durable order attempt(s) reconciled."
+
+    def reset_portfolio_kill_switch(
+        self,
+        *,
+        allow_live_orders: bool = False,
+        expected_account_login: int | None = None,
+    ) -> str:
+        """Reset only after a fresh, identity-checked broker snapshot."""
+        broker = self.gateway.read_snapshot(SYMBOLS)
+        account = broker.account
+        if account is None or account.login is None:
+            raise RuntimeError("Kill-switch reset requires a verified connected account.")
+        if expected_account_login is None or account.login != expected_account_login:
+            raise RuntimeError("MT5 account changed; the kill-switch was not reset.")
+        if account.is_real and not allow_live_orders:
+            raise RuntimeError("Live-account kill-switch reset requires current live authorization.")
+        if not (account.is_demo or account.is_real):
+            raise RuntimeError("This MT5 account mode is not eligible for a kill-switch reset.")
+        unresolved = self.order_state.unresolved_order_attempts()
+        if unresolved:
+            raise RuntimeError(
+                "Kill-switch reset refused: unresolved order attempts require broker reconciliation first."
+            )
+        self.portfolio_kill_switch.reset()
+        return "Portfolio kill-switch reset for the verified account. Start automation manually when ready."
+
     @staticmethod
     def _matching_news(symbol: str, headlines: Sequence[NewsItem]) -> tuple[NewsItem, ...]:
         currencies = PAIR_CURRENCIES.get(symbol, ())
@@ -645,6 +720,16 @@ class DeskAgentCoordinator:
         can_open = auto_demo_enabled and account_allowed
         can_manage = auto_demo_enabled and account_allowed
         risk_actions: dict[str, str] = {}
+        if can_open and any(not pair.positions_available for pair in broker.pairs):
+            can_open = False
+            bot_status = "BLOCKED: MT5 could not confirm all open positions; new entries are halted."
+        unresolved_attempts = self.order_state.unresolved_order_attempts()
+        if can_open and unresolved_attempts:
+            can_open = False
+            bot_status = (
+                "BLOCKED: unresolved durable order attempt(s) require broker reconciliation "
+                "before new entries."
+            )
         open_position_count = sum(
             1
             for pair in broker.pairs
@@ -771,6 +856,7 @@ class DeskAgentCoordinator:
 
         if broker.account is None:
             raise RuntimeError("MT5 account state is unavailable after risk management.")
+        deals: tuple[DemoDeal, ...] = ()
         if isinstance(self.gateway, DemoHistoryGateway):
             if broker.account.is_real:
                 if isinstance(self.gateway, LiveHistoryGateway):
@@ -797,6 +883,9 @@ class DeskAgentCoordinator:
                 "Local trade-decision journal is active; this gateway does not support "
                 "MT5 deal-history reconciliation."
             )
+        reconciliation_status = self._reconcile_unresolved_order_attempts(broker, deals)
+        if reconciliation_status:
+            journal_status = journal_status + " " + reconciliation_status
         path_gateway = self.gateway
         if (
             broker.account.login is not None
@@ -853,7 +942,10 @@ class DeskAgentCoordinator:
             m5_candles = pair.candles_by_timeframe.get("M5", ())
             if m5_candles:
                 m5_close = m5_candles[-1].timestamp + 300
-                if (pair.requested_symbol, m5_close) in self._orders_attempted_bars:
+                if (
+                    (pair.requested_symbol, m5_close) in self._orders_attempted_bars
+                    or self.order_state.has_order_attempt(pair.requested_symbol, m5_close)
+                ):
                     analysis = PairAnalysis(
                         pair.requested_symbol,
                         "WAIT",
@@ -1048,110 +1140,174 @@ class DeskAgentCoordinator:
                             "New entries are halted until the switch is manually reset."
                         )
                     else:
-                        # LLM trader is advisory-only: its decision is logged for
-                        # context but deterministic rules own sizing and execution.
-                        # Use desk-default risk and reward/risk, never the LLM's.
-                        advisory_note = ""
-                        if trader_decision is not None and trader_decision.available:
-                            advisory_note = (
-                                f" LLM advisory: {trader_decision.action} "
-                                f"(conf {trader_decision.confidence}%) — "
-                                f"{trader_decision.reasoning[:80]}"
+                        existing_desk_positions = tuple(
+                            position for candidate in broker.pairs
+                            for position in candidate.positions
+                            if position.magic == DESK_MAGIC
+                        )
+                        pair_currencies = set(PAIR_CURRENCIES.get(pair.requested_symbol, ()))
+                        correlated_count = sum(
+                            1 for position in existing_desk_positions
+                            if pair_currencies.intersection(
+                                PAIR_CURRENCIES.get(position.symbol, ())
                             )
-                        action = self._place_order(
-                            pair,
-                            analysis,
-                            broker.account,
+                        )
+                        risk_check = self._risk_guard.validate_entry(
+                            pair=pair,
+                            analysis=analysis,
+                            equity=broker.account.equity,
+                            free_margin=broker.account.free_margin,
                             risk_percent=risk_percent,
                             reward_risk=reward_risk,
-                            allow_live_orders=allow_live_orders,
+                            open_position_count=open_position_count,
+                            correlated_position_count=correlated_count,
                         )
-                        if m5_close is not None:
-                            self._orders_attempted_bars.add(
-                                (pair.requested_symbol, m5_close)
-                            )
-                        if advisory_note:
-                            action += advisory_note
-                        if "filled;" in action:
-                            ticket_match = re.search(
-                                r"\bfilled;\s*ticket\s+(\d+)",
-                                action,
-                                re.IGNORECASE,
-                            )
-                            if ticket_match is None:
-                                action += (
-                                    " Learning review warning: filled order ticket "
-                                    "could not be parsed, so entry context may not link."
+                        if risk_check.blocked:
+                            action = "BLOCKED: " + risk_check.reason
+                        elif m5_close is None:
+                            action = "BLOCKED: completed M5 bar is unavailable; order state cannot be persisted."
+                        else:
+                            # LLM trader is advisory-only: its decision is logged for
+                            # context but deterministic rules own sizing and execution.
+                            # Use desk-default risk and reward/risk, never the LLM's.
+                            advisory_note = ""
+                            if trader_decision is not None and trader_decision.available:
+                                advisory_note = (
+                                    f" LLM advisory: {trader_decision.action} "
+                                    f"(conf {trader_decision.confidence}%) — "
+                                    f"{trader_decision.reasoning[:80]}"
                                 )
+                            entry_price = pair.ask if analysis.signal == "BUY" else pair.bid
+                            assert entry_price is not None and analysis.stop_distance is not None
+                            stop_loss = entry_price - analysis.stop_distance if analysis.signal == "BUY" else entry_price + analysis.stop_distance
+                            take_profit = entry_price + analysis.stop_distance * reward_risk if analysis.signal == "BUY" else entry_price - analysis.stop_distance * reward_risk
+                            try:
+                                self.order_state.record_order_attempt(
+                                    symbol=pair.requested_symbol,
+                                    side=analysis.signal,
+                                    closed_bar_timestamp=m5_close,
+                                    volume=lot_preview,
+                                    stop_loss=stop_loss,
+                                    take_profit=take_profit,
+                                    order_type=analysis.signal,
+                                )
+                            except (OSError, sqlite3.Error, ValueError) as error:
+                                action = f"BLOCKED: durable order state could not be recorded ({error})."
                             else:
-                                context = {
-                                    "strategy_version": "mtf-h4-h1-m30-m15-m5-v2",
-                                    "signal": analysis.signal,
-                                    "rationale": analysis.reason,
-                                    "timeframes": analysis.timeframe_status,
-                                    "challenge": challenge.verdict,
-                                    "challenge_reasons": challenge.reasons,
-                                    "risk_percent": risk_percent,
-                                    "reward_risk": reward_risk,
-                                    "stop_distance": analysis.stop_distance,
-                                    "tick_size": pair.tick_size,
-                                    "tick_value": pair.tick_value,
-                                    "atr": analysis.atr,
-                                    "spread": pair.spread,
-                                    "matched_news": [
-                                        item.headline for item in matched_news
-                                    ],
-                                    "relevant_high_impact_events": [
-                                        event.event
-                                        for event in relevant_high_impact_events(
-                                            pair.requested_symbol,
-                                            calendar_events,
-                                        )
-                                    ],
-                                    "lot_preview": lot_preview,
-                                }
-                                try:
-                                    if broker.account.login is None:
-                                        raise ValueError(
-                                            "account login is unavailable for context attribution"
-                                        )
-                                    self.journal.record_trade_context(
-                                        account_login=broker.account.login,
-                                        order_ticket=int(ticket_match.group(1)),
-                                        symbol=pair.symbol,
-                                        side=analysis.signal,
-                                        context=context,
+                                action = self._place_order(
+                                    pair,
+                                    analysis,
+                                    broker.account,
+                                    risk_percent=risk_percent,
+                                    reward_risk=reward_risk,
+                                    allow_live_orders=allow_live_orders,
+                                )
+                                self._orders_attempted_bars.add(
+                                    (pair.requested_symbol, m5_close)
+                                )
+                                ticket_match = re.search(r"\bticket\s+(\d+)", action, re.IGNORECASE)
+                                if ticket_match is not None and "filled" in action.lower():
+                                    self.order_state.mark_order_filled(
+                                        symbol=pair.requested_symbol,
+                                        closed_bar_timestamp=m5_close,
+                                        broker_ticket=int(ticket_match.group(1)),
+                                        magic_number=DESK_MAGIC,
+                                        comment=action,
                                     )
-                                except (OSError, sqlite3.Error, ValueError) as error:
+                                elif "blocked" in action.lower() or "rejected" in action.lower():
+                                    self.order_state.mark_order_rejected(
+                                        symbol=pair.requested_symbol,
+                                        closed_bar_timestamp=m5_close,
+                                        reason=action,
+                                    )
+                                else:
+                                    self.order_state.mark_order_unknown(
+                                        symbol=pair.requested_symbol,
+                                        closed_bar_timestamp=m5_close,
+                                        reason=action,
+                                    )
+                            if advisory_note:
+                                action += advisory_note
+                            if "filled;" in action:
+                                ticket_match = re.search(
+                                    r"\bfilled;\s*ticket\s+(\d+)",
+                                    action,
+                                    re.IGNORECASE,
+                                )
+                                if ticket_match is None:
                                     action += (
-                                        " Learning review warning: order was filled, "
-                                        f"but its decision context could not be saved ({error})."
+                                        " Learning review warning: filled order ticket "
+                                        "could not be parsed, so entry context may not link."
                                     )
-                                # Generate trade projection for the filled order
-                                try:
-                                    m5_candles = pair.candles_by_timeframe.get("M5", ())
-                                    ref_price = (
-                                        pair.ask
-                                        if analysis.signal == "BUY"
-                                        else pair.bid
-                                    )
-                                    if ref_price is not None and analysis.stop_distance is not None:
-                                        trade_projection = project_trade(
-                                            symbol=pair.requested_symbol,
+                                else:
+                                    context = {
+                                        "strategy_version": "mtf-h4-h1-m30-m15-m5-v2",
+                                        "signal": analysis.signal,
+                                        "rationale": analysis.reason,
+                                        "timeframes": analysis.timeframe_status,
+                                        "challenge": challenge.verdict,
+                                        "challenge_reasons": challenge.reasons,
+                                        "risk_percent": risk_percent,
+                                        "reward_risk": reward_risk,
+                                        "stop_distance": analysis.stop_distance,
+                                        "tick_size": pair.tick_size,
+                                        "tick_value": pair.tick_value,
+                                        "atr": analysis.atr,
+                                        "spread": pair.spread,
+                                        "matched_news": [
+                                            item.headline for item in matched_news
+                                        ],
+                                        "relevant_high_impact_events": [
+                                            event.event
+                                            for event in relevant_high_impact_events(
+                                                pair.requested_symbol,
+                                                calendar_events,
+                                            )
+                                        ],
+                                        "lot_preview": lot_preview,
+                                    }
+                                    try:
+                                        if broker.account.login is None:
+                                            raise ValueError(
+                                                "account login is unavailable for context attribution"
+                                            )
+                                        self.journal.record_trade_context(
+                                            account_login=broker.account.login,
+                                            order_ticket=int(ticket_match.group(1)),
+                                            symbol=pair.symbol,
                                             side=analysis.signal,
-                                            strategy_id=analysis.strategy_id,
-                                            strategy_label=STRATEGY_LABELS.get(
-                                                analysis.strategy_id, analysis.strategy_id
-                                            ),
-                                            entry_price=ref_price,
-                                            stop_distance=analysis.stop_distance,
-                                            reward_risk=reward_risk,
-                                            candles=m5_candles,
-                                            entry_time=int(time.time()),
+                                            context=context,
                                         )
-                                except Exception:
-                                    trade_projection = None
-                        open_position_count += 1
+                                    except (OSError, sqlite3.Error, ValueError) as error:
+                                        action += (
+                                            " Learning review warning: order was filled, "
+                                            f"but its decision context could not be saved ({error})."
+                                        )
+                                    # Generate trade projection for the filled order
+                                    try:
+                                        m5_candles = pair.candles_by_timeframe.get("M5", ())
+                                        ref_price = (
+                                            pair.ask
+                                            if analysis.signal == "BUY"
+                                            else pair.bid
+                                        )
+                                        if ref_price is not None and analysis.stop_distance is not None:
+                                            trade_projection = project_trade(
+                                                symbol=pair.requested_symbol,
+                                                side=analysis.signal,
+                                                strategy_id=analysis.strategy_id,
+                                                strategy_label=STRATEGY_LABELS.get(
+                                                    analysis.strategy_id, analysis.strategy_id
+                                                ),
+                                                entry_price=ref_price,
+                                                stop_distance=analysis.stop_distance,
+                                                reward_risk=reward_risk,
+                                                candles=m5_candles,
+                                                entry_time=int(time.time()),
+                                            )
+                                    except Exception:
+                                        trade_projection = None
+                            open_position_count += 1
             if analysis.signal in {"BUY", "SELL"}:
                 self.journal.record_decision(
                     symbol=pair.symbol,

@@ -63,16 +63,28 @@ class DemoOrderStateStore:
     def __init__(self, journal_path: Path):
         self._db_path = journal_path.parent / "desk_order_state.sqlite3"
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self._db_path))
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=FULL")
+        self._conn: sqlite3.Connection | None = None
         self._init_schema()
         # In-memory cache: keyed on (symbol, closed_bar_timestamp)
         self._order_states: dict[tuple[str, int], OrderStateRecord] = {}
         self._daily_state: Optional[DailyRiskState] = None
         self._load_from_db()
+        self.close()
+
+    def _open_connection(self) -> None:
+        """Open a short-lived SQLite handle for one atomic state operation.
+
+        Windows will not remove a SQLite database while a handle is open. The
+        desk keeps its authoritative state in memory between operations, so
+        closing after each committed operation is both safe and restart-durable.
+        """
+        if self._conn is None:
+            self._conn = sqlite3.connect(str(self._db_path))
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=FULL")
 
     def _init_schema(self) -> None:
+        self._open_connection()
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS order_state (
@@ -102,8 +114,10 @@ class DemoOrderStateStore:
             """
         )
         self._conn.commit()
+        self.close()
 
     def _load_from_db(self) -> None:
+        self._open_connection()
         rows = self._conn.execute(
             "SELECT symbol, side, closed_bar_timestamp, order_attempted_at, "
             "order_type, volume, stop_loss, take_profit, broker_ticket, "
@@ -153,6 +167,7 @@ class DemoOrderStateStore:
         take_profit: float | None,
         order_type: str = "BUY",
     ) -> OrderStateRecord:
+        self._open_connection()
         """Record that an order attempt was made for this bar.
 
         Call this BEFORE placing the order. If the process crashes after
@@ -201,6 +216,7 @@ class DemoOrderStateStore:
             ),
         )
         self._conn.commit()
+        self.close()
         self._order_states[(symbol, closed_bar_timestamp)] = record
         return record
 
@@ -213,6 +229,7 @@ class DemoOrderStateStore:
         magic_number: int | None = None,
         comment: str | None = None,
     ) -> None:
+        self._open_connection()
         """Mark an order attempt as filled by the broker."""
         now = int(time.time())
         self._conn.execute(
@@ -232,6 +249,7 @@ class DemoOrderStateStore:
             ),
         )
         self._conn.commit()
+        self.close()
         key = (symbol, closed_bar_timestamp)
         if key in self._order_states:
             old = self._order_states[key]
@@ -258,6 +276,7 @@ class DemoOrderStateStore:
         closed_bar_timestamp: int,
         reason: str | None = None,
     ) -> None:
+        self._open_connection()
         """Mark an order attempt as rejected by the broker."""
         now = int(time.time())
         self._conn.execute(
@@ -269,6 +288,7 @@ class DemoOrderStateStore:
             (reason, now, symbol, closed_bar_timestamp),
         )
         self._conn.commit()
+        self.close()
         key = (symbol, closed_bar_timestamp)
         if key in self._order_states:
             old = self._order_states[key]
@@ -287,6 +307,47 @@ class DemoOrderStateStore:
                 state="rejected",
                 updated_at=now,
             )
+
+    def mark_order_unknown(
+        self,
+        *,
+        symbol: str,
+        closed_bar_timestamp: int,
+        reason: str | None = None,
+    ) -> None:
+        self._open_connection()
+        """Mark an attempt unresolved. New entries must halt pending review."""
+        now = int(time.time())
+        self._conn.execute(
+            """
+            UPDATE order_state
+            SET state='unknown', comment=COALESCE(?, comment), updated_at=?
+            WHERE symbol=? AND closed_bar_timestamp=?
+            """,
+            (reason, now, symbol, closed_bar_timestamp),
+        )
+        self._conn.commit()
+        self.close()
+        key = (symbol, closed_bar_timestamp)
+        if key in self._order_states:
+            old = self._order_states[key]
+            self._order_states[key] = OrderStateRecord(
+                symbol=old.symbol, side=old.side,
+                closed_bar_timestamp=old.closed_bar_timestamp,
+                order_attempted_at=old.order_attempted_at,
+                order_type=old.order_type, volume=old.volume,
+                stop_loss=old.stop_loss, take_profit=old.take_profit,
+                broker_ticket=old.broker_ticket, magic_number=old.magic_number,
+                comment=reason if reason is not None else old.comment,
+                state="unknown", updated_at=now,
+            )
+
+    def unresolved_order_attempts(self) -> tuple[OrderStateRecord, ...]:
+        """Submitted/unknown records require broker reconciliation before entry."""
+        return tuple(
+            record for record in self._order_states.values()
+            if record.state in {"submitted", "unknown"}
+        )
 
     def get_order_state(
         self, symbol: str, closed_bar_timestamp: int
@@ -307,6 +368,7 @@ class DemoOrderStateStore:
         daily_realized_loss: float,
         equity_including_floating_low: float | None,
     ) -> None:
+        self._open_connection()
         """Persist daily risk state."""
         now = int(time.time())
         state = DailyRiskState(
@@ -340,10 +402,14 @@ class DemoOrderStateStore:
             ),
         )
         self._conn.commit()
+        self.close()
         self._daily_state = state
 
     def get_daily_risk_state(self) -> Optional[DailyRiskState]:
         return self._daily_state
 
     def close(self) -> None:
-        self._conn.close()
+        """Release the SQLite handle; safe to call more than once."""
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
