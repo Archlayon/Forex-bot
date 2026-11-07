@@ -288,6 +288,45 @@ class DemoOrderStateStore:
                 updated_at=now,
             )
 
+    def mark_order_unknown(
+        self,
+        *,
+        symbol: str,
+        closed_bar_timestamp: int,
+        reason: str | None = None,
+    ) -> None:
+        """Mark an attempt unresolved. New entries must halt pending review."""
+        now = int(time.time())
+        self._conn.execute(
+            """
+            UPDATE order_state
+            SET state='unknown', comment=COALESCE(?, comment), updated_at=?
+            WHERE symbol=? AND closed_bar_timestamp=?
+            """,
+            (reason, now, symbol, closed_bar_timestamp),
+        )
+        self._conn.commit()
+        key = (symbol, closed_bar_timestamp)
+        if key in self._order_states:
+            old = self._order_states[key]
+            self._order_states[key] = OrderStateRecord(
+                symbol=old.symbol, side=old.side,
+                closed_bar_timestamp=old.closed_bar_timestamp,
+                order_attempted_at=old.order_attempted_at,
+                order_type=old.order_type, volume=old.volume,
+                stop_loss=old.stop_loss, take_profit=old.take_profit,
+                broker_ticket=old.broker_ticket, magic_number=old.magic_number,
+                comment=reason if reason is not None else old.comment,
+                state="unknown", updated_at=now,
+            )
+
+    def unresolved_order_attempts(self) -> tuple[OrderStateRecord, ...]:
+        """Submitted/unknown records require broker reconciliation before entry."""
+        return tuple(
+            record for record in self._order_states.values()
+            if record.state in {"submitted", "unknown"}
+        )
+
     def get_order_state(
         self, symbol: str, closed_bar_timestamp: int
     ) -> Optional[OrderStateRecord]:
