@@ -14,6 +14,40 @@ LOG_PATH = LOG_DIRECTORY / "native_desk.log"
 LAUNCHER_LOG_PATH = LOG_DIRECTORY / "native_desk_launcher.log"
 
 
+def _load_env_file() -> None:
+    """Load KEY=VALUE pairs from .env into os.environ without overriding.
+
+    A lightweight replacement for python-dotenv: parses the .env file next
+    to this script, skips comments and blank lines, and only sets variables
+    that are not already present in the environment (so explicit shell
+    exports always win). Missing file is a no-op.
+    """
+    env_path = APP_DIRECTORY / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped:
+            continue
+        key, _, value = stripped.partition("=")
+        key = key.strip()
+        if not key or key.startswith("#"):
+            continue
+        value = value.strip()
+        # Strip optional surrounding quotes.
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        # Never override an explicit environment export.
+        if key not in os.environ:
+            os.environ[key] = value
+
+
 def report(message: str, *, error: bool = False) -> None:
     try:
         LOG_DIRECTORY.mkdir(parents=True, exist_ok=True)
@@ -48,6 +82,7 @@ def supervision() -> tuple[Heartbeat, CrashReporter]:
 
 
 def main() -> int:
+    _load_env_file()
     if not APP_SCRIPT.is_file():
         report(f"Native desk script was not found: {APP_SCRIPT}", error=True)
         return 1

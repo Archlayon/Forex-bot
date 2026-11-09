@@ -420,7 +420,7 @@ class CliTests(HeadlessTestBase):
         argv = ["desk_headless.py", "--live", "--poll", "45"]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(
             desk_headless, "HeadlessService", return_value=service
-        ):
+        ), mock.patch.object(desk_headless, "_load_env_file"):
             self.assertEqual(desk_headless.main(), 0)
         service.run.assert_called_once_with(allow_live=True)
         self.assertEqual(os.environ["FOREX_POLL_SECONDS"], "45.0")
@@ -431,7 +431,7 @@ class CliTests(HeadlessTestBase):
         argv = ["desk_headless.py", "--poll", "not-a-number"]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(
             desk_headless, "HeadlessService", return_value=service
-        ):
+        ), mock.patch.object(desk_headless, "_load_env_file"):
             self.assertEqual(desk_headless.main(), 0)
         service.run.assert_called_once_with(allow_live=False)
         self.assertNotIn("FOREX_POLL_SECONDS", os.environ)

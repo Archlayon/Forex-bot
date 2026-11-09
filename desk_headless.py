@@ -80,6 +80,40 @@ __all__ = ["HeadlessService", "main"]
 
 _LOGGER = logging.getLogger("forex_desk")
 
+_APP_DIRECTORY = Path(__file__).resolve().parent
+
+
+def _load_env_file() -> None:
+    """Load KEY=VALUE pairs from .env into os.environ without overriding.
+
+    A lightweight replacement for python-dotenv: parses the .env file next
+    to this script, skips comments and blank lines, and only sets variables
+    that are not already present in the environment (so explicit shell
+    exports always win). Missing file is a no-op.
+    """
+    env_path = _APP_DIRECTORY / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped:
+            continue
+        key, _, value = stripped.partition("=")
+        key = key.strip()
+        if not key or key.startswith("#"):
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        if key not in os.environ:
+            os.environ[key] = value
+
 
 def _env_flag(name: str, default: str = "0") -> bool:
     """Opt-in env flag; anything other than a truthy token keeps it off."""
@@ -349,6 +383,7 @@ class HeadlessService:
 
 def main() -> int:
     """CLI entry point for the headless trading service."""
+    _load_env_file()
     allow_live = "--live" in sys.argv
 
     # Parse --poll override

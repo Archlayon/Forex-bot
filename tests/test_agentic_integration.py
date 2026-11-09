@@ -291,6 +291,7 @@ class LauncherSupervisionTests(unittest.TestCase):
             mock.patch.object(
                 start_native_desk.CrashReporter, "report", new=crash_mock
             ),
+            mock.patch.object(start_native_desk, "_load_env_file"),
         )
         return patches, report_mock, crash_mock
 
