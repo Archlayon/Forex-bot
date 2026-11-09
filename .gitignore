@@ -22,6 +22,12 @@ credentials/
 # Independent repository, not part of this app
 day-trader-skill/
 RD-Agent/
+Kronos/
+TradingAgents/
+market-trackers/
+
+# WorkBuddy workspace state
+.workbuddy-ai/
 
 # Local trading state and account data
 native_desk_state.json

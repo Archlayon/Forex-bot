@@ -111,14 +111,12 @@ def _interpret_single(
     """
     setup = {
         "symbol": symbol,
-        "headline": headline,
+        "headline": headline[:500],
         "base_currency": base_currency,
         "quote_currency": quote_currency,
-        "task": "Classify this Forex news headline as BULLISH/BEARISH/NEUTRAL for "
-        f"{base_currency}/{quote_currency}. Assess impact level (high/medium/low). "
-        "Determine if it should BLOCK new entries (only block if high impact AND "
-        "clearly directional against the pair). Return JSON with: direction, impact, "
-        "confidence (0-100), reasoning, should_block (bool).",
+        "task": "Classify this Forex news headline for "
+        f"{base_currency}/{quote_currency}. Return the classification JSON "
+        "described by the system prompt.",
     }
     try:
         advisory = reviewer.review(setup, purpose="news_interpretation")
@@ -146,26 +144,34 @@ def _interpret_single(
             should_block=True,
         )
 
-    # Parse the LLM's JSON response if it's embedded, otherwise derive from summary
+    # The reviewer returns a `summary` string. For the news purpose that
+    # string is itself a compact JSON object. Accept both the direct object
+    # form and an embedded object so a slightly verbose model still works.
     try:
         import re
 
-        json_match = re.search(r"\{.*\}", advisory.summary, re.DOTALL)
-        if json_match:
-            data = json.loads(json_match.group())
-            direction = str(data.get("direction", "NEUTRAL")).upper()
-            impact = str(data.get("impact", "low")).lower()
-            confidence = int(data.get("confidence", 50))
-            should_block = bool(data.get("should_block", False))
-            reasoning = str(data.get("reasoning", advisory.summary))
-        else:
-            # No parseable JSON: treat as a hard block with full confidence
-            # until the LLM output format is fixed.
+        data = None
+        try:
+            parsed = json.loads(advisory.summary)
+            if isinstance(parsed, dict):
+                data = parsed
+        except json.JSONDecodeError:
+            json_match = re.search(r"\{.*\}", advisory.summary, re.DOTALL)
+            if json_match:
+                candidate = json.loads(json_match.group())
+                if isinstance(candidate, dict):
+                    data = candidate
+        if data is None or "direction" not in data:
+            raise ValueError("news classification JSON is missing")
+        direction = str(data.get("direction", "NEUTRAL")).upper()
+        if direction not in {"BULLISH", "BEARISH", "NEUTRAL"}:
             direction = "NEUTRAL"
-            impact = "medium"
-            confidence = 100
-            should_block = True
-            reasoning = f"Unparseable LLM response: {advisory.summary[:100]}; failing closed."
+        impact = str(data.get("impact", "low")).lower()
+        if impact not in {"high", "medium", "low"}:
+            impact = "low"
+        confidence = int(data.get("confidence", 50))
+        should_block = bool(data.get("should_block", False)) and impact == "high"
+        reasoning = str(data.get("reasoning", advisory.summary))
     except (json.JSONDecodeError, ValueError, KeyError, TypeError):
         direction = "NEUTRAL"
         impact = "medium"
@@ -195,3 +201,87 @@ def blocking_interpretations(
         for i in interpretations
         if i.should_block and i.confidence >= min_confidence
     )
+
+
+CURRENCY_TERMS = {
+    "USD": ("usd", "dollar", "fed", "fomc", "federal reserve", "united states", "u.s."),
+    "EUR": ("eur", "euro", "ecb", "eurozone", "european central bank"),
+    "GBP": ("gbp", "sterling", "pound", "boe", "bank of england", "british"),
+    "JPY": ("jpy", "yen", "boj", "bank of japan", "japan"),
+    "XAU": ("gold", "xau", "bullion", "precious metal"),
+}
+
+HIGH_IMPACT_NEWS_TERMS = (
+    "rate decision",
+    "interest rate",
+    "fomc",
+    "fed decision",
+    "ecb decision",
+    "boe decision",
+    "boj decision",
+    "central bank",
+    "nonfarm",
+    "non-farm",
+    "nfp",
+    "cpi",
+    "inflation report",
+    "gdp",
+    "unemployment",
+    "emergency",
+    "surprise",
+    "intervention",
+    "referendum",
+    "snap election",
+    "war",
+    "devaluation",
+)
+
+
+def deterministic_interpretation(
+    symbol: str,
+    headlines: Sequence[str],
+) -> tuple[NewsInterpretation, ...]:
+    """Offline news gate used when no LLM reviewer is configured.
+
+    This is a conservative keyword filter, not a semantic model: it only
+    blocks headlines that both mention a currency in the traded pair and
+    describe a genuinely high-impact event. Missing optional feeds therefore
+    no longer freeze the whole desk, while real event risk still halts entries.
+    """
+    try:
+        base_currency, quote_currency = _split_symbol(symbol)
+    except ValueError:
+        return ()
+    currencies = (base_currency, quote_currency)
+    interpretations: list[NewsInterpretation] = []
+    for headline in headlines:
+        if not headline.strip():
+            continue
+        text = headline.lower()
+        terms = tuple(
+            term
+            for currency in currencies
+            for term in CURRENCY_TERMS.get(currency, ())
+        )
+        relevant = any(term in text for term in terms)
+        high_impact = relevant and any(
+            keyword in text for keyword in HIGH_IMPACT_NEWS_TERMS
+        )
+        interpretations.append(
+            NewsInterpretation(
+                headline=headline[:200],
+                symbol=symbol,
+                direction="NEUTRAL",
+                impact="high" if high_impact else "low",
+                confidence=90 if high_impact else 40,
+                reasoning=(
+                    "High-impact event headline mentions a traded currency; "
+                    "deterministic gate blocks new entries."
+                    if high_impact
+                    else "No high-impact event matching the traded currencies; "
+                    "deterministic gate allows the entry."
+                ),
+                should_block=high_impact,
+            )
+        )
+    return tuple(interpretations)

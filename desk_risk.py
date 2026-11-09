@@ -153,7 +153,10 @@ class RiskGuard:
                 )
 
         # --- Stop distance sanity vs spread ---
-        if analysis.stop_distance <= pair.spread * 2:
+        if (
+            pair.spread is not None
+            and analysis.stop_distance <= pair.spread * 2
+        ):
             return RiskCheckResult(
                 ok=False,
                 reason=(

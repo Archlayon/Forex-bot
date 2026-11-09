@@ -39,7 +39,7 @@ from desk_agents import (
     relevant_high_impact_events,
 )
 from desk_backtest import BacktestCosts, BacktestTrade
-from desk_paths import APP_DATA_DIRECTORY
+from desk_paths import APP_DATA_DIRECTORY, HEARTBEAT_PATH, LOG_DIRECTORY
 from desk_runtime import (
     SYMBOLS,
     DeskAgentCoordinator,
@@ -51,6 +51,7 @@ from desk_runtime import (
     latest_completed_bar_timestamp,
 )
 from desk_strategy import STRATEGY_CANDIDATES, STRATEGY_LABELS
+from desk_supervision import CrashReporter, Heartbeat, configure_logging
 from local_llm_advisor import (
     DEFAULT_LOCAL_LLM_MODEL,
     DEFAULT_LOCAL_LLM_URL,
@@ -80,6 +81,13 @@ RUNTIME_LOG_PATH = APP_DATA_DIRECTORY.parent / "logs" / "native_desk_runtime.log
 
 
 def _configure_runtime_logging() -> None:
+    # Structured JSONL logs (heartbeats, crashes, supervision events) live
+    # beside the existing human-readable runtime log. Failure here must never
+    # prevent the desk from starting.
+    try:
+        configure_logging(LOG_DIRECTORY)
+    except Exception as error:  # pragma: no cover - filesystem dependent
+        LOGGER.warning("Structured desk logging unavailable: %s", error)
     if any(isinstance(handler, RotatingFileHandler) for handler in LOGGER.handlers):
         return
     try:
@@ -107,9 +115,38 @@ def _configure_runtime_logging() -> None:
     LOGGER.propagate = False
 
 
+def build_supervision() -> tuple[Heartbeat, CrashReporter]:
+    """Create liveness + crash-reporting helpers for one desktop process."""
+    heartbeat = Heartbeat(
+        HEARTBEAT_PATH, stale_after_seconds=POLL_SECONDS * 3.0
+    )
+    reporter = CrashReporter(
+        bot_token=os.environ.get("FOREX_TELEGRAM_BOT_TOKEN", "").strip() or None,
+        chat_id=os.environ.get("FOREX_TELEGRAM_CHAT_ID", "").strip() or None,
+        enabled=os.environ.get("FOREX_SUPERVISION_ALERTS", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+    )
+    # Structured logging is already installed by _configure_runtime_logging;
+    # this call is idempotent and also covers direct NativeDesk construction.
+    try:
+        configure_logging(LOG_DIRECTORY)
+        reporter.install_excepthook()
+    except Exception as error:  # pragma: no cover - filesystem dependent
+        LOGGER.warning("Desk supervision partially unavailable: %s", error)
+    return heartbeat, reporter
+
+
 class NativeDesk:
-    def __init__(self, root: tk.Tk):
+    def __init__(
+        self,
+        root: tk.Tk,
+        *,
+        heartbeat: Heartbeat | None = None,
+        crash_reporter: CrashReporter | None = None,
+    ):
         self.root = root
+        self.heartbeat = heartbeat
+        self.crash_reporter = crash_reporter
         self.root.title("Trade Smart · Grow Steady")
         self.root.geometry("1220x780")
         self.root.minsize(900, 600)
@@ -168,6 +205,15 @@ class NativeDesk:
             )
         self.coordinator = DeskAgentCoordinator(
             enable_kronos=kronos_enabled,
+            # The desktop app runs the offline deterministic news gate by
+            # default; the library/API default stays fail-closed "required".
+            news_gate_mode=os.environ.get("FOREX_NEWS_GATE_MODE", "deterministic"),
+            enable_exit_management=os.environ.get(
+                "FOREX_EXIT_MANAGEMENT", "1"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            enforce_demo_forward_gate=os.environ.get(
+                "FOREX_ENFORCE_DEMO_FORWARD", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
             local_llm_reviewer=LocalLLMReviewer(
                 enabled=local_llm_enabled,
                 base_url=local_llm_url,
@@ -181,6 +227,46 @@ class NativeDesk:
                 risk_percent_per_trade=trader_risk,
                 max_daily_loss_percent=trader_max_loss,
             ),
+            # Agentic capabilities (all opt-in via env, all advisory or
+            # safety-bounded). See .env.example for documentation.
+            enable_llm_debate=os.environ.get(
+                "FOREX_LLM_DEBATE", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            enable_portfolio_sizing=os.environ.get(
+                "FOREX_PORTFOLIO_SIZING", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            enable_multi_source_news=os.environ.get(
+                "FOREX_MULTI_SOURCE_NEWS", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            enable_research_worker=os.environ.get(
+                "FOREX_RESEARCH_WORKER", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            # Realized-edge monitoring and regime/session wiring. All opt-in;
+            # the edge gate defaults to review-only and never manages
+            # existing positions. See .env.example.
+            enable_edge_decay=os.environ.get(
+                "FOREX_EDGE_DECAY", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            edge_decay_mode=os.environ.get("FOREX_EDGE_DECAY_MODE", "review"),
+            enable_regime_strategy=os.environ.get(
+                "FOREX_REGIME_STRATEGY", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            enforce_session_gate=os.environ.get(
+                "FOREX_SESSION_GATE", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            # Shared EA filters: per-symbol research playbooks are always
+            # attached as read-only annotations, but the runtime gate that
+            # enforces spread/ATR, news blackout, the per-setup daily cap
+            # and the Friday early close is opt-in. It blocks NEW ENTRIES
+            # only and fails closed on unreadable state. See .env.example.
+            enforce_shared_filters=os.environ.get(
+                "FOREX_SHARED_FILTERS", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            # Advisory research detector annotations — visible on the
+            # PairAgentReport but never consulted by the entry/action chain.
+            enable_playbook_signals=os.environ.get(
+                "FOREX_PLAYBOOK_SIGNALS", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
         )
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.worker: threading.Thread | None = None
@@ -4380,6 +4466,14 @@ class NativeDesk:
         self._finish_exit()
 
     def _finish_exit(self) -> None:
+        heartbeat = getattr(self, "heartbeat", None)
+        if heartbeat is not None:
+            try:
+                # A clean "stopped" record distinguishes a deliberate exit
+                # from a crash / wedged process on the next launch.
+                heartbeat.beat(status="stopped", detail="user exit")
+            except Exception:
+                LOGGER.exception("Could not record shutdown heartbeat")
         if self.tray_icon is not None:
             self.tray_icon.stop()
         self.root.destroy()
@@ -4522,8 +4616,49 @@ class NativeDesk:
                     max_overall_loss_percent=overall,
                     continue_check=lambda: not self.stop_event.is_set(),
                 )
+                # Active exit management runs after the entry cycle so
+                # breakeven / trailing / partial / time exits are applied
+                # even when new entries are disabled by a risk gate.
+                if automatic and getattr(
+                    self.coordinator, "exit_management_enabled", False
+                ):
+                    try:
+                        exit_actions = self.coordinator.manage_open_positions(
+                            allow_live_orders=live_authorized,
+                        )
+                        self.last_exit_actions = exit_actions
+                        for message in exit_actions:
+                            LOGGER.info("Exit management: %s", message)
+                    except Exception as exit_error:
+                        LOGGER.exception("Exit management failed: %s", exit_error)
                 self.events.put(("cycle", cycle))
+                # A successful poll is the liveness signal. A stale heartbeat
+                # lets the launcher detect a wedged or crashed desk process.
+                heartbeat = getattr(self, "heartbeat", None)
+                if heartbeat is not None:
+                    try:
+                        heartbeat.beat(
+                            status="ok",
+                            detail=(
+                                "automatic" if automatic else "manual"
+                            ) + f"; {len(getattr(cycle, 'reports', ()))} pair reports",
+                        )
+                    except Exception:
+                        LOGGER.exception("Could not record heartbeat")
             except Exception as error:
+                reporter = getattr(self, "crash_reporter", None)
+                if reporter is not None:
+                    try:
+                        reporter.report(
+                            title="Desk cycle failure",
+                            error=error,
+                            context={
+                                "automatic": automatic,
+                                "live_authorized": live_authorized,
+                            },
+                        )
+                    except Exception:
+                        pass  # reporting must never mask the original failure
                 self.events.put(("cycle_error", (automatic, error)))
 
         try:
@@ -5110,11 +5245,10 @@ class NativeDesk:
                 f"Cannot close position {ticket}: no account data."
             )
             return
-        allow_live = (
-            broker.account.is_demo
-            or (broker.account.is_real and self.coordinator.gateway.allow_live_orders)
+        allow_live = broker.account.is_demo or (
+            broker.account.is_real and self.allow_live_var.get()
         )
-        action = self._close_position(
+        action = self.coordinator._close_position(
             ticket, position.symbol, broker.account, allow_live_orders=allow_live
         )
         self.local_llm_trader_status.set(action)
@@ -5143,18 +5277,37 @@ class NativeDesk:
                 f"Cannot partial close position {ticket}: no account data."
             )
             return
-        allow_live = (
-            broker.account.is_demo
-            or (broker.account.is_real and self.coordinator.gateway.allow_live_orders)
+        half = round(float(position.volume) / 2.0, 2)
+        if half <= 0:
+            self.local_llm_trader_status.set(
+                f"Cannot partial close position {ticket}: computed volume is zero."
+            )
+            return
+        allow_live = broker.account.is_demo or (
+            broker.account.is_real and self.allow_live_var.get()
         )
-        # Partial close: close half the volume by reducing the position
-        # Use the existing close_position with a modified volume approach
-        action = self._close_position(
-            ticket, position.symbol, broker.account, allow_live_orders=allow_live
-        )
-        self.local_llm_trader_status.set(
-            f"Partial close 50% requested for ticket {ticket}: {action}"
-        )
+        try:
+            if broker.account.is_demo:
+                action = self.coordinator.gateway.close_demo_position(
+                    ticket, position.symbol, volume=half
+                )
+            elif allow_live and broker.account.login is not None:
+                action = self.coordinator.gateway.close_live_position(
+                    ticket,
+                    position.symbol,
+                    volume=half,
+                    live_authorized=True,
+                    expected_account_login=broker.account.login,
+                )
+            else:
+                self.local_llm_trader_status.set(
+                    f"BLOCKED: live partial close for ticket {ticket} requires "
+                    "the armed live-orders checkbox and a verified account login."
+                )
+                return
+        except Exception as error:
+            action = f"Partial close failed for ticket {ticket}: {error}"
+        self.local_llm_trader_status.set(action)
 
     def _close_all_desk_positions(self) -> None:
         closed = 0
@@ -5172,14 +5325,10 @@ class NativeDesk:
                             f"ticket {position.ticket}: no account data"
                         )
                         continue
-                    allow_live = (
-                        broker.account.is_demo
-                        or (
-                            broker.account.is_real
-                            and self.coordinator.gateway.allow_live_orders
-                        )
+                    allow_live = broker.account.is_demo or (
+                        broker.account.is_real and self.allow_live_var.get()
                     )
-                    action = self._close_position(
+                    action = self.coordinator._close_position(
                         position.ticket,
                         position.symbol,
                         broker.account,
@@ -5483,6 +5632,7 @@ class NativeDesk:
             self.busy
             or self.strategy_sweep_busy
             or not hasattr(self.coordinator.gateway, "read_backtest_pair")
+            or not hasattr(self.coordinator, "strategy_selection")
         ):
             return
         now = int(datetime.now(timezone.utc).timestamp())
@@ -6199,8 +6349,20 @@ class NativeDesk:
 
 def main() -> None:
     _configure_runtime_logging()
+    heartbeat, crash_reporter = build_supervision()
+    last = heartbeat.last()
+    if last is not None and last.status == "ok" and heartbeat.is_stale():
+        # The previous process never wrote a clean "stopped" heartbeat.
+        crash_reporter.report(
+            title="Previous desk session ended unexpectedly",
+            error=(
+                f"Last heartbeat cycle {last.cycle} was status='{last.status}' "
+                "and became stale without a clean shutdown record."
+            ),
+            context={"last_cycle": last.cycle, "last_status": last.status},
+        )
     root = tk.Tk()
-    NativeDesk(root)
+    NativeDesk(root, heartbeat=heartbeat, crash_reporter=crash_reporter)
     root.mainloop()
 
 

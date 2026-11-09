@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import calendar
 import importlib
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -97,6 +98,10 @@ class PositionSnapshot:
     take_profit: float
     profit: float
     magic: int
+    # Optional broker detail used by the active exit manager. Defaults keep
+    # every existing positional constructor (and equality assertion) valid.
+    entry_price: float | None = None
+    opened_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -493,6 +498,8 @@ class MT5DemoGateway:
                 take_profit=float(position.tp),
                 profit=float(position.profit),
                 magic=int(position.magic),
+                entry_price=float(getattr(position, "price_open", 0) or 0) or None,
+                opened_at=int(getattr(position, "time", 0) or 0) or None,
             )
             for position in (raw_positions if raw_positions is not None else ())
         )
@@ -920,8 +927,16 @@ class MT5DemoGateway:
         allow_live_orders: bool = False,
         expected_account_login: int | None = None,
         required_trade_mode: int | None = None,
+        volume: float | None = None,
     ) -> str:
         mt5 = self._module()
+        if volume is not None:
+            try:
+                requested_volume = float(volume)
+            except (TypeError, ValueError):
+                requested_volume = float("nan")
+            if not math.isfinite(requested_volume) or requested_volume <= 0:
+                return f"BLOCKED: invalid partial-close volume for {ticket}."
         if not mt5.initialize():
             return f"MT5 initialize failed; no close sent: {mt5.last_error()}"
         try:
@@ -954,16 +969,45 @@ class MT5DemoGateway:
             if quote_age > 120 or quote_age < -30:
                 return f"Cannot close {ticket}: live MT5 quote is stale or has an invalid timestamp."
             is_buy = int(position.type) == mt5.POSITION_TYPE_BUY
+            position_volume = float(position.volume)
+            comment = "ForexDesk crossover exit"
+            if volume is None or requested_volume >= position_volume - 1e-9:
+                closed_volume = position_volume
+                is_partial = False
+            else:
+                is_partial = True
+                closed_volume = requested_volume
+                symbol_info_fn = getattr(mt5, "symbol_info", None)
+                info = symbol_info_fn(symbol) if symbol_info_fn is not None else None
+                volume_step = (
+                    float(getattr(info, "volume_step", 0) or 0)
+                    if info is not None else 0.0
+                )
+                volume_min = (
+                    float(getattr(info, "volume_min", 0) or 0)
+                    if info is not None else 0.0
+                )
+                if volume_step > 0:
+                    steps = math.floor(round(closed_volume / volume_step, 8))
+                    closed_volume = round(steps * volume_step, 8)
+                if closed_volume <= 0 or (
+                    volume_min > 0 and closed_volume < volume_min - 1e-9
+                ):
+                    return (
+                        f"BLOCKED: partial-close volume for {ticket} is below the "
+                        f"minimum tradable volume; no close was sent."
+                    )
+                comment = "ForexDesk partial exit"
             request = {
                 "action": mt5.TRADE_ACTION_DEAL,
                 "symbol": symbol,
                 "position": ticket,
-                "volume": float(position.volume),
+                "volume": closed_volume,
                 "type": mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY,
                 "price": float(tick.bid if is_buy else tick.ask),
                 "deviation": 20,
                 "magic": DESK_MAGIC,
-                "comment": "ForexDesk crossover exit",
+                "comment": comment,
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
@@ -979,6 +1023,8 @@ class MT5DemoGateway:
                 return f"MT5 close returned no result: {mt5.last_error()}"
             if result.retcode != mt5.TRADE_RETCODE_DONE:
                 return f"MT5 rejected close {ticket}: {result.comment} (retcode {result.retcode})."
+            if is_partial:
+                return f"Position {ticket} partially closed; volume {closed_volume:g}."
             return f"Position {ticket} closed."
         finally:
             mt5.shutdown()
@@ -990,12 +1036,134 @@ class MT5DemoGateway:
         *,
         live_authorized: bool,
         expected_account_login: int,
+        volume: float | None = None,
     ) -> str:
         if not live_authorized:
             return "BLOCKED: live position closing was not authorized."
         return self.close_demo_position(
             ticket,
             symbol,
+            volume=volume,
+            allow_live_orders=live_authorized,
+            expected_account_login=expected_account_login,
+            required_trade_mode=2,
+        )
+
+    @_serialize_mt5_call
+    def modify_position_sl_tp(
+        self,
+        ticket: int,
+        symbol: str,
+        *,
+        stop_loss: float | None = None,
+        take_profit: float | None = None,
+        allow_live_orders: bool = False,
+        expected_account_login: int | None = None,
+        required_trade_mode: int | None = None,
+    ) -> str:
+        mt5 = self._module()
+        if not mt5.initialize():
+            return f"MT5 initialize failed; no SL/TP update sent: {mt5.last_error()}"
+        try:
+            account = mt5.account_info()
+            if account is None:
+                return "BLOCKED: MT5 account state could not be read; no SL/TP update was sent."
+            trade_mode = int(account.trade_mode)
+            is_live = trade_mode == getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", 2)
+            if required_trade_mode is not None and trade_mode != required_trade_mode:
+                return f"BLOCKED: MT5 account mode changed; position {ticket} was not modified."
+            allowed = trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO or (
+                allow_live_orders and is_live
+            )
+            if not allowed:
+                return "BLOCKED: account mode is not authorized for position modification."
+            if (
+                expected_account_login is not None
+                and int(getattr(account, "login", 0) or 0) != expected_account_login
+            ):
+                return f"BLOCKED: the connected MT5 account changed; position {ticket} was not modified."
+            positions = mt5.positions_get(ticket=ticket)
+            if positions is None:
+                return f"Cannot modify {ticket}: MT5 could not verify the position state."
+            if not positions:
+                return f"Position {ticket} is no longer open."
+            position = positions[0]
+            if int(getattr(position, "magic", 0) or 0) != DESK_MAGIC:
+                return f"BLOCKED: position {ticket} was not opened by this desk."
+
+            current_sl = float(getattr(position, "sl", 0.0) or 0.0)
+            current_tp = float(getattr(position, "tp", 0.0) or 0.0)
+            sl = current_sl if stop_loss is None else float(stop_loss)
+            tp = current_tp if take_profit is None else float(take_profit)
+            if abs(sl - current_sl) <= 1e-9 and abs(tp - current_tp) <= 1e-9:
+                return f"Position {ticket} SL/TP unchanged."
+
+            tick = mt5.symbol_info_tick(symbol)
+            if tick is None:
+                return f"Cannot modify {ticket}: current MT5 tick is unavailable."
+            quote_age = _quote_age_seconds(tick, str(getattr(account, "server", "")))
+            if quote_age > 120 or quote_age < -30:
+                return f"Cannot modify {ticket}: live MT5 quote is stale or has an invalid timestamp."
+            bid = float(getattr(tick, "bid", 0.0) or 0.0)
+            ask = float(getattr(tick, "ask", 0.0) or 0.0)
+            is_buy = int(getattr(position, "type", 0) or 0) == mt5.POSITION_TYPE_BUY
+            epsilon = 1e-9
+            if is_buy:
+                if sl != 0.0 and sl >= bid - epsilon:
+                    return f"BLOCKED: stop loss for {ticket} must be strictly below the current bid."
+                if tp != 0.0 and tp <= ask + epsilon:
+                    return f"BLOCKED: take profit for {ticket} must be strictly above the current ask."
+            else:
+                if sl != 0.0 and sl <= ask + epsilon:
+                    return f"BLOCKED: stop loss for {ticket} must be strictly above the current ask."
+                if tp != 0.0 and tp >= bid - epsilon:
+                    return f"BLOCKED: take profit for {ticket} must be strictly below the current bid."
+
+            request = {
+                "action": mt5.TRADE_ACTION_SLTP,
+                "position": ticket,
+                "symbol": symbol,
+                "sl": sl,
+                "tp": tp,
+                "magic": DESK_MAGIC,
+            }
+            checked = mt5.order_check(request)
+            if checked is None or getattr(checked, "retcode", None) != 0:
+                return (
+                    f"MT5 SL/TP pre-trade check failed for {ticket}: "
+                    f"{getattr(checked, 'comment', 'no result')} "
+                    f"(retcode {getattr(checked, 'retcode', 'unknown')})."
+                )
+            result = mt5.order_send(request)
+            if result is None:
+                return f"MT5 SL/TP modify returned no result: {mt5.last_error()}"
+            if getattr(result, "retcode", None) != mt5.TRADE_RETCODE_DONE:
+                return (
+                    f"MT5 rejected SL/TP modify for {ticket}: "
+                    f"{getattr(result, 'comment', 'no comment')} "
+                    f"(retcode {getattr(result, 'retcode', 'unknown')})."
+                )
+            return f"Position {ticket} SL/TP updated to SL {sl:g}, TP {tp:g}."
+        finally:
+            mt5.shutdown()
+
+    def modify_live_position_sl_tp(
+        self,
+        ticket,
+        symbol,
+        *,
+        stop_loss=None,
+        take_profit=None,
+        live_authorized: bool,
+        expected_account_login: int,
+    ) -> str:
+        if not live_authorized:
+            return "BLOCKED: live position modification was not authorized."
+        return self.modify_position_sl_tp(
+            ticket,
+            symbol,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
             allow_live_orders=live_authorized,
             expected_account_login=expected_account_login,
             required_trade_mode=2,

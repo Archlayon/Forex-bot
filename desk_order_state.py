@@ -11,15 +11,20 @@ Persists signal-log and order state to SQLite so that:
 All writes are atomic (single transaction per change). On restart,
 DeskRuntime reconciles this store against live broker state and fails
 closed if anything cannot be matched.
+
+Connections are opened and closed per operation. Holding a single long-lived
+SQLite handle locks the database file on Windows, which prevents temporary
+test directories (and user data directory moves) from being cleaned up.
 """
 
 from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 
 @dataclass(frozen=True)
@@ -53,6 +58,34 @@ class DailyRiskState:
     updated_at: int | None = None
 
 
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS order_state (
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,
+    closed_bar_timestamp INTEGER NOT NULL,
+    order_attempted_at INTEGER NOT NULL,
+    order_type TEXT NOT NULL,
+    volume REAL NOT NULL,
+    stop_loss REAL,
+    take_profit REAL,
+    broker_ticket INTEGER,
+    magic_number INTEGER,
+    comment TEXT,
+    state TEXT NOT NULL DEFAULT 'submitted',
+    updated_at INTEGER,
+    PRIMARY KEY (symbol, closed_bar_timestamp)
+);
+CREATE TABLE IF NOT EXISTS daily_risk_state (
+    trade_date TEXT PRIMARY KEY,
+    consecutive_losses INTEGER NOT NULL DEFAULT 0,
+    equity_high_water_mark REAL,
+    daily_realized_loss REAL NOT NULL DEFAULT 0.0,
+    equity_including_floating_low REAL,
+    updated_at INTEGER
+);
+"""
+
+
 class DemoOrderStateStore:
     """In-memory + SQLite backed store for order and risk state.
 
@@ -61,13 +94,11 @@ class DemoOrderStateStore:
     """
 
     def __init__(self, journal_path: Path):
-        self._db_path = journal_path.parent / "desk_order_state.sqlite3"
+        self._db_path = Path(journal_path).parent / "desk_order_state.sqlite3"
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn: sqlite3.Connection | None = None
-        self._init_schema()
-        # In-memory cache: keyed on (symbol, closed_bar_timestamp)
         self._order_states: dict[tuple[str, int], OrderStateRecord] = {}
         self._daily_state: Optional[DailyRiskState] = None
+        self._init_schema()
         self._load_from_db()
         self.close()
 
@@ -83,69 +114,51 @@ class DemoOrderStateStore:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=FULL")
 
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        connection = sqlite3.connect(str(self._db_path), timeout=10)
+        try:
+            yield connection
+            connection.commit()
+        finally:
+            connection.close()
+
+    def _write(self, sql: str, params: tuple) -> None:
+        with self._connect() as connection:
+            connection.execute(sql, params)
+
     def _init_schema(self) -> None:
-        self._open_connection()
-        self._conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS order_state (
-                symbol TEXT NOT NULL,
-                side TEXT NOT NULL,
-                closed_bar_timestamp INTEGER NOT NULL,
-                order_attempted_at INTEGER NOT NULL,
-                order_type TEXT NOT NULL,
-                volume REAL NOT NULL,
-                stop_loss REAL,
-                take_profit REAL,
-                broker_ticket INTEGER,
-                magic_number INTEGER,
-                comment TEXT,
-                state TEXT NOT NULL DEFAULT 'submitted',
-                updated_at INTEGER,
-                PRIMARY KEY (symbol, closed_bar_timestamp)
-            );
-            CREATE TABLE IF NOT EXISTS daily_risk_state (
-                trade_date TEXT PRIMARY KEY,
-                consecutive_losses INTEGER NOT NULL DEFAULT 0,
-                equity_high_water_mark REAL,
-                daily_realized_loss REAL NOT NULL DEFAULT 0.0,
-                equity_including_floating_low REAL,
-                updated_at INTEGER
-            );
-            """
-        )
-        self._conn.commit()
-        self.close()
+        with self._connect() as connection:
+            connection.executescript(_SCHEMA_SQL)
 
     def _load_from_db(self) -> None:
-        self._open_connection()
-        rows = self._conn.execute(
-            "SELECT symbol, side, closed_bar_timestamp, order_attempted_at, "
-            "order_type, volume, stop_loss, take_profit, broker_ticket, "
-            "magic_number, comment, state, updated_at FROM order_state"
-        ).fetchall()
-        for row in rows:
-            record = OrderStateRecord(
-                symbol=row[0],
-                side=row[1],
-                closed_bar_timestamp=row[2],
-                order_attempted_at=row[3],
-                order_type=row[4],
-                volume=row[5],
-                stop_loss=row[6],
-                take_profit=row[7],
-                broker_ticket=row[8],
-                magic_number=row[9],
-                comment=row[10],
-                state=row[11],
-                updated_at=row[12],
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT symbol, side, closed_bar_timestamp, order_attempted_at, "
+                "order_type, volume, stop_loss, take_profit, broker_ticket, "
+                "magic_number, comment, state, updated_at FROM order_state"
+            ).fetchall()
+            row = connection.execute(
+                "SELECT trade_date, consecutive_losses, equity_high_water_mark, "
+                "daily_realized_loss, equity_including_floating_low, updated_at "
+                "FROM daily_risk_state LIMIT 1"
+            ).fetchone()
+        for item in rows:
+                symbol=item[0],
+                side=item[1],
+                closed_bar_timestamp=item[2],
+                order_attempted_at=item[3],
+                order_type=item[4],
+                volume=item[5],
+                stop_loss=item[6],
+                take_profit=item[7],
+                broker_ticket=item[8],
+                magic_number=item[9],
+                comment=item[10],
+                state=item[11],
+                updated_at=item[12],
             )
             self._order_states[(record.symbol, record.closed_bar_timestamp)] = record
-
-        row = self._conn.execute(
-            "SELECT trade_date, consecutive_losses, equity_high_water_mark, "
-            "daily_realized_loss, equity_including_floating_low, updated_at "
-            "FROM daily_risk_state LIMIT 1"
-        ).fetchone()
         if row is not None:
             self._daily_state = DailyRiskState(
                 trade_date=row[0],
@@ -187,7 +200,7 @@ class DemoOrderStateStore:
             state="submitted",
             updated_at=now,
         )
-        self._conn.execute(
+        self._write(
             """
             INSERT INTO order_state
                 (symbol, side, closed_bar_timestamp, order_attempted_at,
@@ -215,8 +228,6 @@ class DemoOrderStateStore:
                 record.updated_at,
             ),
         )
-        self._conn.commit()
-        self.close()
         self._order_states[(symbol, closed_bar_timestamp)] = record
         return record
 
@@ -232,7 +243,7 @@ class DemoOrderStateStore:
         self._open_connection()
         """Mark an order attempt as filled by the broker."""
         now = int(time.time())
-        self._conn.execute(
+        self._write(
             """
             UPDATE order_state
             SET state='filled', broker_ticket=?, magic_number=?,
@@ -248,11 +259,9 @@ class DemoOrderStateStore:
                 closed_bar_timestamp,
             ),
         )
-        self._conn.commit()
-        self.close()
         key = (symbol, closed_bar_timestamp)
-        if key in self._order_states:
-            old = self._order_states[key]
+        old = self._order_states.get(key)
+        if old is not None:
             self._order_states[key] = OrderStateRecord(
                 symbol=old.symbol,
                 side=old.side,
@@ -276,10 +285,9 @@ class DemoOrderStateStore:
         closed_bar_timestamp: int,
         reason: str | None = None,
     ) -> None:
-        self._open_connection()
         """Mark an order attempt as rejected by the broker."""
         now = int(time.time())
-        self._conn.execute(
+        self._write(
             """
             UPDATE order_state
             SET state='rejected', comment=COALESCE(?, comment), updated_at=?
@@ -287,11 +295,9 @@ class DemoOrderStateStore:
             """,
             (reason, now, symbol, closed_bar_timestamp),
         )
-        self._conn.commit()
-        self.close()
         key = (symbol, closed_bar_timestamp)
-        if key in self._order_states:
-            old = self._order_states[key]
+        old = self._order_states.get(key)
+        if old is not None:
             self._order_states[key] = OrderStateRecord(
                 symbol=old.symbol,
                 side=old.side,
@@ -315,10 +321,9 @@ class DemoOrderStateStore:
         closed_bar_timestamp: int,
         reason: str | None = None,
     ) -> None:
-        self._open_connection()
         """Mark an attempt unresolved. New entries must halt pending review."""
         now = int(time.time())
-        self._conn.execute(
+        self._write(
             """
             UPDATE order_state
             SET state='unknown', comment=COALESCE(?, comment), updated_at=?
@@ -326,8 +331,6 @@ class DemoOrderStateStore:
             """,
             (reason, now, symbol, closed_bar_timestamp),
         )
-        self._conn.commit()
-        self.close()
         key = (symbol, closed_bar_timestamp)
         if key in self._order_states:
             old = self._order_states[key]
@@ -379,7 +382,7 @@ class DemoOrderStateStore:
             equity_including_floating_low=equity_including_floating_low,
             updated_at=now,
         )
-        self._conn.execute(
+        self._write(
             """
             INSERT INTO daily_risk_state
                 (trade_date, consecutive_losses, equity_high_water_mark,
@@ -401,15 +404,11 @@ class DemoOrderStateStore:
                 state.updated_at,
             ),
         )
-        self._conn.commit()
-        self.close()
         self._daily_state = state
 
     def get_daily_risk_state(self) -> Optional[DailyRiskState]:
         return self._daily_state
 
     def close(self) -> None:
-        """Release the SQLite handle; safe to call more than once."""
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        """Retained for API compatibility; connections are per-operation."""
+        return None

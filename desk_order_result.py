@@ -90,3 +90,63 @@ def result_from_unknown(reason: str, gateway_error: str | None = None) -> "Trade
         reason=reason,
         gateway_error=gateway_error,
     )
+
+
+def parse_gateway_result(text: str) -> "TradeProjectionRequestResult":
+    """Normalise a legacy gateway status string into a typed result.
+
+    The MT5 gateway still returns human-readable strings (the UI and journal
+    depend on them). This parser lets the runtime stop relying on ad-hoc
+    regexes while preserving those strings for display.
+    """
+    import re
+
+    raw = (text or "").strip()
+    lowered = raw.lower()
+    if lowered.startswith("blocked") or "no close sent" in lowered:
+        return result_from_rejected(None, raw, gateway_error=raw)
+    if "rejected" in lowered or "failed" in lowered or "returned no result" in lowered:
+        retcode_match = re.search(r"retcode\s+(-?\d+)", raw, re.IGNORECASE)
+        retcode = int(retcode_match.group(1)) if retcode_match else None
+        return result_from_rejected(retcode, raw, gateway_error=raw)
+    if "filled" in lowered or "closed" in lowered or "partially closed" in lowered:
+        # An explicit "ticket N" (entry fills) always wins; "Position N"
+        # covers close messages; the legacy "closed N" form is last. The old
+        # single alternation matched "0" from "closed; volume 0.05." and
+        # recorded a bogus broker ticket.
+        ticket_match = re.search(r"\bticket\s+(\d+)", raw, re.IGNORECASE)
+        position_match = re.search(r"\bposition\s+(\d+)\b", raw, re.IGNORECASE)
+        closed_match = re.search(r"closed[^\d]*?(\d+)", raw, re.IGNORECASE)
+        ticket = None
+        for match in (ticket_match, position_match, closed_match):
+            if match is not None:
+                ticket = int(match.group(1))
+                break
+        if ticket is None:
+            return result_from_unknown(
+                "Order reported as filled but no broker ticket could be parsed.",
+                gateway_error=raw,
+            )
+        # Gateway strings are human-readable prose ("volume 0.01. Risk: ...").
+        # A trailing full stop must NOT be swallowed into the number: float()
+        # would raise and take down the whole trading cycle. Match a strict
+        # numeric token and degrade to None on anything unexpected.
+        volume_match = re.search(r"volume\s+(\d+(?:\.\d+)?)", raw, re.IGNORECASE)
+        price_match = re.search(r"entry\s+(\d+(?:\.\d+)?)", raw, re.IGNORECASE)
+
+        def _as_float(match) -> float | None:
+            if match is None:
+                return None
+            try:
+                return float(match.group(1))
+            except (TypeError, ValueError):
+                return None
+
+        return TradeProjectionRequestResult(
+            status="filled",
+            ticket=ticket,
+            fill_volume=_as_float(volume_match),
+            price=_as_float(price_match),
+            reason=raw,
+        )
+    return result_from_unknown(raw, gateway_error=raw)

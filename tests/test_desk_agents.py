@@ -1469,6 +1469,10 @@ class DeskAgentTests(unittest.TestCase):
                 shadow_only.reports[0].agent_verdict.opinions[-1].role,
                 "Coordinator",
             )
+            # Shadow-advisory coverage above is complete. Disable the reviewer
+            # for the remaining cycles so they do not attempt a real localhost
+            # Ollama call (the advisory path is optional and networkless here).
+            coordinator.local_llm_reviewer.enabled = False
             with mock.patch.object(
                 journal,
                 "review_trade_memory",
@@ -1488,10 +1492,40 @@ class DeskAgentTests(unittest.TestCase):
                     reward_risk=2,
                     max_daily_loss_percent=2,
                 )
-            self.assertEqual(len(gateway.orders), 1)
-            self.assertIn("filled; ticket 345", memory_blocked.reports[0].action)
+            # The episodic memory critic is a documented veto (README):
+            # 5+ scored comparable outcomes, >=80% losses and negative total R
+            # must halt new entries. This used to be a no-op because the
+            # runtime hardcoded memory_review=None.
+            self.assertEqual(len(gateway.orders), 0)
+            self.assertIn("BLOCKED: trade memory", memory_blocked.reports[0].action)
+            self.assertIn(
+                "Memory critic veto", memory_blocked.reports[0].action
+            )
             self.assertTrue(memory_blocked.reports[0].agent_verdict.approved)
             self.assertTrue(memory_blocked.reports[0].agent_verdict.opinions[2].approved)
+            # A non-blocking memory review must NOT halt the deterministic
+            # order path; the critic can veto but never approve or size trades.
+            with mock.patch.object(
+                journal,
+                "review_trade_memory",
+                return_value=TradeMemoryReview(
+                    similar_positions=5,
+                    scored_positions=5,
+                    losses=1,
+                    net_r=4.0,
+                    average_net_r=0.8,
+                    blocks_entry=False,
+                    message="Comparable setups are profitable.",
+                ),
+            ):
+                memory_allowed = coordinator.run_cycle(
+                    auto_demo_enabled=True,
+                    risk_percent=0.25,
+                    reward_risk=2,
+                    max_daily_loss_percent=2,
+                )
+            self.assertEqual(len(gateway.orders), 1)
+            self.assertIn("filled; ticket 345", memory_allowed.reports[0].action)
             gateway.orders.clear()
             now = int(time.time()) * 1000
             journal.record_deals(

@@ -8,13 +8,21 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Sequence
 
 from desk_blocked_trades import BlockedTradeStore
+from desk_hypothesis_engine import (
+    DetectorSpec,
+    HypothesisContext,
+    HypothesisSignal,
+    detector_for,
+    evaluate_symbol,
+)
 from desk_news_interpretation import (
     blocking_interpretations,
+    deterministic_interpretation,
     interpret_news_headlines,
 )
 from desk_strategy import (
@@ -33,6 +41,19 @@ from desk_strategy import (
     strategy_signal,
     trend_direction,
     weighted_confluence_score,
+)
+from desk_strategy_playbook import (
+    DEFAULT_SHARED_FILTER_POLICY,
+    STATUS_NO_PLAYBOOK,
+    SharedFilterDecision,
+    SharedFilterPolicy,
+    StrategyHypothesis,
+    SymbolPlaybook,
+    playbook_fields,
+    symbol_playbook,
+)
+from desk_strategy_playbook import (
+    evaluate_shared_filters as evaluate_shared_filter_policy,
 )
 from local_llm_advisor import LocalLLMReviewer
 
@@ -74,6 +95,11 @@ class PairAnalysis:
     timeframe_status: tuple[str, ...] = ()
     confluence_score: float | None = None
     strategy_id: str = BASELINE_STRATEGY
+    # Research-only per-symbol playbook annotations. These ids are NEVER
+    # registered in STRATEGY_CANDIDATES and cannot be selected for live orders.
+    playbook_hypotheses: tuple[str, ...] = ()
+    playbook_risk_filters: tuple[str, ...] = ()
+    playbook_status: str = STATUS_NO_PLAYBOOK
 
 
 @dataclass(frozen=True)
@@ -162,6 +188,80 @@ def news_mentions_currency(text: str, currency: str) -> bool:
 
 
 class PairResearchAgent:
+    """Per-symbol research agent.
+
+    The agent owns a declarative, research-only playbook and the shared EA
+    filter policy. Playbook ids are annotations for validation work; they are
+    deliberately not runtime strategy ids.
+    """
+
+    def __init__(
+        self,
+        symbol: str | None = None,
+        *,
+        playbook: SymbolPlaybook | None = None,
+        shared_filter_policy: SharedFilterPolicy = DEFAULT_SHARED_FILTER_POLICY,
+    ) -> None:
+        normalized = str(symbol or "").strip().upper()
+        resolved = playbook or (symbol_playbook(normalized) if normalized else None)
+        if resolved is not None and normalized and resolved.symbol != normalized:
+            raise ValueError(
+                f"Playbook symbol {resolved.symbol!r} does not match agent {normalized!r}."
+            )
+        self.symbol = resolved.symbol if resolved is not None else normalized or None
+        self.playbook = resolved
+        self.shared_filter_policy = shared_filter_policy
+
+    def playbook_for(self, symbol: str | None = None) -> SymbolPlaybook:
+        normalized = str(symbol or "").strip().upper()
+        if self.playbook is not None and (
+            not normalized or self.playbook.symbol == normalized
+        ):
+            return self.playbook
+        return symbol_playbook(normalized)
+
+    def strategy_hypotheses(
+        self,
+        symbol: str | None = None,
+    ) -> tuple[StrategyHypothesis, ...]:
+        return self.playbook_for(symbol or self.symbol or "").strategy_hypotheses
+
+    def playbook_hypothesis_ids(self, symbol: str | None = None) -> tuple[str, ...]:
+        return self.playbook_for(symbol or self.symbol or "").strategy_ids
+
+    def playbook_risk_filter_ids(self, symbol: str | None = None) -> tuple[str, ...]:
+        return self.playbook_for(symbol or self.symbol or "").risk_filter_ids
+
+    def evaluate_shared_filters(self, **kwargs: Any) -> SharedFilterDecision:
+        return evaluate_shared_filter_policy(self.shared_filter_policy, **kwargs)
+
+    def hypothesis_ids(self, symbol: str | None = None) -> tuple[str, ...]:
+        """All catalog ids owned by this agent, strategies AND risk filters."""
+        playbook = self.playbook_for(symbol or self.symbol or "")
+        return tuple(item.hypothesis_id for item in playbook.hypotheses)
+
+    def playbook_detectors(self, symbol: str | None = None) -> tuple[DetectorSpec, ...]:
+        """Executable detector specs attached to THIS individual agent."""
+        return tuple(detector_for(item_id) for item_id in self.hypothesis_ids(symbol))
+
+    def evaluate_playbook(
+        self, context: HypothesisContext
+    ) -> tuple[HypothesisSignal, ...]:
+        """Run this agent's research detectors over caller-supplied bars.
+
+        STRICTLY ADVISORY. This method is never called from ``analyze()`` for
+        an order decision and its output can never reach ``_place_order()``.
+        Hypothesis ids are not runtime strategy ids. Missing inputs fail closed
+        to WAIT; no market data is invented here.
+        """
+        requested = str(context.symbol or "").strip().upper()
+        if requested and self.symbol and requested != self.symbol:
+            raise ValueError(
+                f"Agent {self.symbol!r} cannot evaluate playbook for {requested!r}."
+            )
+        symbol = requested or (self.symbol or "")
+        return evaluate_symbol(replace(context, symbol=symbol))
+
     def analyze(
         self,
         symbol: str,
@@ -184,12 +284,21 @@ class PairResearchAgent:
             ("M15", m15_candles),
             ("M5", m5_candles),
         )
+        playbook = self.playbook_for(symbol)
+        annotations = playbook_fields(playbook)
+
+        def emit(*args: Any, **kwargs: Any) -> PairAnalysis:
+            # Every early WAIT branch must carry the same research-only
+            # annotations as a full analysis, so the report never loses the
+            # per-symbol playbook just because there was no entry signal.
+            return PairAnalysis(*args, **kwargs, **annotations)
+
         if any(
             not all(math.isfinite(value) for value in (candle.open, candle.high, candle.low, candle.close))
             for _, timeframe_candles in timeframes
             for candle in timeframe_candles
         ):
-            return PairAnalysis(
+            return emit(
                 symbol, "WAIT", None, None, None, None, None, None, "Unknown",
                 "MT5 history contained a non-finite OHLC value.",
                 strategy_id=strategy_id,
@@ -201,7 +310,7 @@ class PairResearchAgent:
         # Enforce completed-bar filter: never trade on a forming (incomplete) bar.
         # If server_now is not provided, we cannot verify bar completion and wait.
         if server_now is None:
-            return PairAnalysis(
+            return emit(
                 symbol,
                 "WAIT",
                 closes[-1] if closes else None,
@@ -219,7 +328,7 @@ class PairResearchAgent:
                 name, timeframe_candles, server_now, max_age_bars=float("inf")
             )
             if problem is not None:
-                return PairAnalysis(
+                return emit(
                     symbol,
                     "WAIT",
                     closes[-1] if closes else None,
@@ -234,7 +343,7 @@ class PairResearchAgent:
                 )
 
         if any(len(timeframe_candles) < SLOW_PERIOD + 1 for _, timeframe_candles in timeframes):
-            return PairAnalysis(
+            return emit(
                 symbol,
                 "WAIT",
                 closes[-1] if closes else None,
@@ -250,7 +359,7 @@ class PairResearchAgent:
             )
 
         if atr is None or atr <= 0:
-            return PairAnalysis(
+            return emit(
                 symbol, "WAIT", closes[-1], None, None, None, atr, None, session,
                 "H1 ATR is unavailable; risk-based stop sizing cannot be calculated.",
                 strategy_id=strategy_id,
@@ -310,7 +419,7 @@ class PairResearchAgent:
         elif strategy_id == BASELINE_STRATEGY:
             reason = "No aligned multi-timeframe entry signal."
 
-        return PairAnalysis(
+        return emit(
             symbol=symbol,
             signal=signal,
             close=closes[-1],
@@ -337,7 +446,11 @@ class NewsResearchAgent:
         self._fetched_at = 0.0
 
     def fetch(self, api_key: str | None = None, timeout: float = 6) -> tuple[list[NewsItem], str]:
-        token = api_key or os.environ.get("FINNHUB_API_KEY", "").strip()
+        token = (
+            api_key
+            or os.environ.get("FINNHUB_API_KEY", "")
+            or os.environ.get("FINNHUB_TOKEN", "")
+        ).strip()
         if not token:
             return [], "Set the FINNHUB_API_KEY environment variable to enable live Forex headlines."
         now = time.monotonic()
@@ -579,8 +692,10 @@ class ChallengeAgent:
     ) -> None:
         from desk_blocked_trades import BlockedTradeStore
 
-        if news_gate_mode not in {"required", "off"}:
-            raise ValueError("news_gate_mode must be 'required' or 'off'")
+        if news_gate_mode not in {"required", "deterministic", "off"}:
+            raise ValueError(
+                "news_gate_mode must be 'required', 'deterministic', or 'off'"
+            )
         self.local_llm_reviewer = local_llm_reviewer
         self.blocked_trades_store = blocked_trades_store or BlockedTradeStore.load()
         self.news_gate_mode = news_gate_mode
@@ -655,6 +770,9 @@ class ChallengeAgent:
         calendar_blocks = []
         now = int(time.time()) if current_time is None else current_time
         if not calendar_available:
+            # The scheduled-event gate is a hard safety invariant in EVERY
+            # news mode. Without a complete calendar we cannot prove there is
+            # no high-impact event near the entry, so entries fail closed.
             calendar_blocks.append("Economic calendar is unavailable; entries blocked.")
         for event in relevant_high_impact_events(
             analysis.symbol,
@@ -684,6 +802,26 @@ class ChallengeAgent:
             info_notes.append(
                 "News gate is set to off; entries proceed without news filtering."
             )
+        elif self.news_gate_mode == "deterministic":
+            # Offline gate: no LLM and no credentials required. Blocks only
+            # high-impact headlines that mention a traded currency.
+            if not news_available:
+                info_notes.append(
+                    "News feed is unavailable; the deterministic news gate had "
+                    "no headlines to filter."
+                )
+            else:
+                interpretations = deterministic_interpretation(
+                    analysis.symbol, tuple(h.headline for h in headlines)
+                )
+                news_interpretations = interpretations
+                for interp in blocking_interpretations(
+                    interpretations, min_confidence=60
+                ):
+                    news_block_reasons.append(
+                        f"Deterministic news block ({impact_label(interp.impact)}, "
+                        f"conf {interp.confidence}%): {interp.headline}"
+                    )
         elif not news_available:
             news_block_reasons.append("News feed is unavailable; entries blocked.")
         elif self.local_llm_reviewer is None or not self.local_llm_reviewer.enabled:
@@ -696,11 +834,35 @@ class ChallengeAgent:
                     analysis.symbol,
                     headline_texts,
                 )
-                news_interpretations = interpretations
-                blockers = blocking_interpretations(interpretations, min_confidence=60)
-                for interp in blockers:
+                # The semantic model may ADD blocks, but it may never REMOVE
+                # a deterministic high-impact block. A local model that calls
+                # an obvious "central bank" headline low-impact must not be
+                # allowed to silently disable the news risk gate.
+                deterministic = deterministic_interpretation(
+                    analysis.symbol, tuple(headline_texts)
+                )
+                news_interpretations = tuple(interpretations) + tuple(
+                    item
+                    for item in deterministic
+                    if item.should_block
+                    and item.headline not in {i.headline for i in interpretations}
+                )
+                llm_blockers = blocking_interpretations(
+                    interpretations, min_confidence=60
+                )
+                for interp in llm_blockers:
                     news_block_reasons.append(
                         f"LLM news block ({impact_label(interp.impact)}, "
+                        f"conf {interp.confidence}%): {interp.headline}"
+                    )
+                llm_blocked_headlines = {i.headline for i in llm_blockers}
+                for interp in blocking_interpretations(
+                    deterministic, min_confidence=60
+                ):
+                    if interp.headline in llm_blocked_headlines:
+                        continue
+                    news_block_reasons.append(
+                        f"Deterministic news block ({impact_label(interp.impact)}, "
                         f"conf {interp.confidence}%): {interp.headline}"
                     )
             except Exception as error:
@@ -726,8 +888,15 @@ class ChallengeAgent:
             (
                 f"The {STRATEGY_LABELS.get(analysis.strategy_id, analysis.strategy_id)} "
                 "signal, spread, and data checks passed.",
-                "Headlines are interpreted by local LLM, not keyword-matched.",
-                "High-impact scheduled events and missing calendar/news feeds block entries.",
+                (
+                    "Headlines are filtered by the local LLM news interpreter."
+                    if self.news_gate_mode == "required"
+                    else "Headlines are filtered by the deterministic news gate."
+                    if self.news_gate_mode == "deterministic"
+                    else "News filtering is disabled."
+                ),
+                "High-impact scheduled events block entries; optional feeds only "
+                "fail closed in required mode.",
                 *info_notes,
             ),
             news_interpretations,

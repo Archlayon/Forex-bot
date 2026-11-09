@@ -72,7 +72,6 @@ class HistoricalGateway:
 
 @unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class StrategyLabRuntimeTests(unittest.TestCase):
-    @unittest.skip("run_strategy_lab not implemented in DeskAgentCoordinator")
     def test_strategy_lab_returns_holdout_report_candles_and_broker_sizing_inputs(self):
         candles = (Candle(1_000, 1.1, 1.11, 1.09, 1.105, 10),)
         pair = PairSnapshot(
@@ -157,7 +156,6 @@ class StrategyLabRuntimeTests(unittest.TestCase):
             ("0.25", "+37.50"),
         )
 
-    @unittest.skip("run_strategy_sweep not implemented in DeskAgentCoordinator")
     def test_candidate_sweep_runs_every_fixed_strategy_and_persists_result(self):
         candle = Candle(1_000, 1.1, 1.11, 1.09, 1.105, 10)
         pair = PairSnapshot(
@@ -266,7 +264,6 @@ class StrategyLabRuntimeTests(unittest.TestCase):
         self.assertEqual(len(candidates), len(STRATEGY_CANDIDATES))
         self.assertIn("Holdout results are diagnostic", result.report_text)
 
-    @unittest.skip("latest_completed_bar_timestamp signature changed")
     def test_daily_schedule_uses_only_completed_m5_bar_timestamps(self):
         candles = (
             Candle(1_000, 1.1, 1.11, 1.09, 1.105),
@@ -278,7 +275,6 @@ class StrategyLabRuntimeTests(unittest.TestCase):
             1_000,
         )
 
-    @unittest.skip("_realized_strategy_feedback not implemented in DeskAgentCoordinator")
     def test_realized_feedback_is_scoped_to_account_pair_and_strategy_version(self):
         context = {
             "strategy_id": BASELINE_STRATEGY,
