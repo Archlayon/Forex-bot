@@ -33,3 +33,7 @@ A proposal receipt beside the ledger records provider identity, budgets, summary
 Intrabar adverse-equity drawdown is a conservative OHLC-based estimate; OHLC cannot reveal the exact sequence of every intrabar event. This simulator omits margin, financing, liquidity, market impact, broker-specific pricing and session/DST effects. Each scoring segment starts flat. Spread, slippage and commission must be justified from the intended market and nonzero when evaluating deployability. Obtain properly sourced historical OHLC with known price side and timestamp/timezone semantics and document data quality and thresholds **before** evaluation. Validation is selection data. An untouched holdout is a one-shot check, not permission to trade; additional forward testing requires its own isolated environment and elapsed market time.
 
 No model provider, qualified historical dataset, broker interface or real order pathway is bundled. Research outputs are evidence only, not a guarantee of profit or readiness.
+
+## Local data checks
+
+`data_qualification.py` checks explicitly declared midpoint CSV semantics, timezones, cadence, OHLC integrity and cost assumptions without running a strategy. See `DATA_QUALITY.md` for its input format and strict limits. Its integrity-qualified status does not verify the source or costs and is not evidence of trading readiness. HistData bid/ask ticks are not supported by this importer.
