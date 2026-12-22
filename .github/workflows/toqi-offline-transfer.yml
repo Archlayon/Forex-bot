@@ -92,8 +92,8 @@ jobs:
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -- research/offline/ai_proposals.py research/offline/data_qualification.py research/offline/proposal_workflow.py research/offline/research_controller.py research/offline/research_engine.py research/offline/test_ai_proposals.py research/offline/test_data_qualification.py research/offline/test_proposal_workflow.py research/offline/test_research_controller.py research/offline/test_research_engine.py research/offline/DATA_QUALITY.md research/offline/README.md .github/workflows/offline-research.yml
-          git rm -r -- .toqi-offline-transfer .github/workflows/toqi-offline-transfer.yml
+          git add -- research/offline/ai_proposals.py research/offline/data_qualification.py research/offline/proposal_workflow.py research/offline/research_controller.py research/offline/research_engine.py research/offline/test_ai_proposals.py research/offline/test_data_qualification.py research/offline/test_proposal_workflow.py research/offline/test_research_controller.py research/offline/test_research_engine.py research/offline/DATA_QUALITY.md research/offline/README.md
+          git rm -r -- .toqi-offline-transfer
           git commit -m 'Add isolated offline research package'
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin HEAD:refs/heads/feat/offline-research-package-20261222
