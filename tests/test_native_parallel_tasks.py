@@ -96,32 +96,6 @@ class NativeParallelTaskTests(unittest.TestCase):
         desk.status_indicator.configure.assert_not_called()
         desk._show_validation_report.assert_called_once_with("Backtest report")
 
-    def test_trade_learning_review_can_run_during_automation(self):
-        desk = NativeDesk.__new__(NativeDesk)
-        desk.learning_review_busy = False
-        desk.stop_event = threading.Event()
-        desk.stop_event.clear()
-        desk.forward_test_active = True
-        desk.coordinator = SimpleNamespace(
-            local_llm_reviewer=SimpleNamespace(enabled=True),
-            journal=SimpleNamespace(recent_trade_reflections=Mock()),
-        )
-        desk.last_cycle = SimpleNamespace(
-            account=SimpleNamespace(login=77),
-        )
-        desk.learning_llm_review_status = Mock()
-        desk.background_tasks = {}
-        desk.background_task_issue = ""
-        desk.background_task_status = Mock()
-        desk.events = queue.Queue()
-
-        with patch("native_desk.threading.Thread") as thread_type:
-            desk.review_learning_memory()
-
-        self.assertTrue(desk.learning_review_busy)
-        self.assertFalse(desk.stop_event.is_set())
-        thread_type.return_value.start.assert_called_once()
-
     def test_mt5_history_calls_are_serialized_across_background_workers(self):
         state_lock = threading.Lock()
         active_calls = 0

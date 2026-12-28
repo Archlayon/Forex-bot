@@ -15,6 +15,13 @@ STATE_PATH = APP_DATA_DIRECTORY / "native_desk_state.json"
 JOURNAL_PATH = APP_DATA_DIRECTORY / "demo_trade_journal.sqlite3"
 KILL_SWITCH_PATH = APP_DATA_DIRECTORY / "portfolio_kill_switch.json"
 STRATEGY_SELECTION_PATH = APP_DATA_DIRECTORY / "strategy_selection.json"
+LOG_DIRECTORY = APP_DATA_DIRECTORY.parent / "logs"
+HEARTBEAT_PATH = APP_DATA_DIRECTORY / "desk_heartbeat.json"
+# Human-owned edge-demotion latch. Recovery never clears it automatically.
+EDGE_DECAY_STATE_PATH = APP_DATA_DIRECTORY / "edge_decay_state.json"
+# Sandboxed research proposals are deliberately kept out of the live config
+# path: nothing here is ever auto-promoted into running strategy parameters.
+RESEARCH_PROPOSALS_DIRECTORY = APP_DATA_DIRECTORY / "research_proposals"
 
 
 def ensure_user_data_directory() -> None:

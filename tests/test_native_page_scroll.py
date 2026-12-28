@@ -99,11 +99,6 @@ class NativePageScrollTests(unittest.TestCase):
                     challenge=SimpleNamespace(reasons=("Wait for confirmation.",)),
                     memory_review=SimpleNamespace(message="No relevant trades."),
                     agent_verdict=SimpleNamespace(rationale="No action."),
-                    llm_advisory=SimpleNamespace(
-                        summary="",
-                        display_summary="",
-                        status="disabled",
-                    ),
                     lot_note="Not available.",
                     simulation=SimpleNamespace(message="No historical scenario."),
                 ),
@@ -115,6 +110,38 @@ class NativePageScrollTests(unittest.TestCase):
 
         desk.market_context.configure.assert_called_once()
         desk._show_page.assert_not_called()
+
+    def test_market_context_update_handles_missing_memory_review(self):
+        desk = NativeDesk.__new__(NativeDesk)
+        desk.market_context = mock.Mock()
+        desk.selected_symbol = "EURUSD"
+        desk.last_cycle = SimpleNamespace(
+            reports=(
+                SimpleNamespace(
+                    analysis=SimpleNamespace(
+                        symbol="EURUSD",
+                        reason="No aligned entry signal.",
+                    ),
+                    challenge=SimpleNamespace(reasons=()),
+                    memory_review=None,
+                    agent_verdict=None,
+                    lot_note="Not available.",
+                    simulation=SimpleNamespace(message="No historical scenario."),
+                ),
+            )
+        )
+
+        desk._update_market_context()
+
+        desk.market_context.configure.assert_called_once()
+        self.assertIn(
+            "Memory critic: Not evaluated for this signal.",
+            desk.market_context.configure.call_args.kwargs["text"],
+        )
+        self.assertIn(
+            "Agent committee: Not evaluated for this signal.",
+            desk.market_context.configure.call_args.kwargs["text"],
+        )
 
     def test_stopping_strategy_playback_ignores_destroyed_page_button(self):
         desk = NativeDesk.__new__(NativeDesk)

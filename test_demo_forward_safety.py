@@ -205,8 +205,6 @@ class DefaultDenyTests(unittest.TestCase):
             calendar_agent=FakeCalendar(available=calendar_available),
             journal=DemoTradeJournal(self.journal_path),
             state_path=self.state_path,
-            local_llm_reviewer=mock.MagicMock(),
-            local_llm_trader=None,
             news_gate_mode=news_gate_mode,
         )
 
@@ -383,8 +381,6 @@ class DefaultDenyTests(unittest.TestCase):
             calendar_agent=FakeCalendar(available=True),
             journal=DemoTradeJournal(self.journal_path),
             state_path=corrupt_path,
-            local_llm_reviewer=mock.MagicMock(),
-            local_llm_trader=None,
         )
         reports = coordinator.run_cycle(
             auto_demo_enabled=True,
@@ -537,9 +533,7 @@ class DefaultDenyTests(unittest.TestCase):
                 calendar_agent=FakeCalendar(available=True),
                 journal=DemoTradeJournal(self.journal_path),
                 state_path=state_path,
-                local_llm_reviewer=mock.MagicMock(),
-                local_llm_trader=None,
-                news_gate_mode="off",
+                        news_gate_mode="off",
             )
             # Seed the daily guard with a 10000 starting balance.
             coordinator.daily_guard.state_path = state_path
@@ -855,8 +849,7 @@ class DefaultDenyTests(unittest.TestCase):
         )
         self._assert_denied(gateway, reports)
 
-    def test_news_interpreter_disabled_blocks(self):
-        """News interpreter off → entries blocked."""
+    def test_required_news_mode_uses_deterministic_filter_without_llm(self):
         server_now = int(time.time())
         gateway = FakeGateway(
             AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
@@ -865,9 +858,6 @@ class DefaultDenyTests(unittest.TestCase):
         coordinator = self._make_coordinator(
             gateway, news_available=True, calendar_available=True, news_gate_mode="required"
         )
-        # Disable the LLM reviewer via mock
-        coordinator.local_llm_reviewer = mock.MagicMock()
-        coordinator.local_llm_reviewer.enabled = False
         reports = coordinator.run_cycle(
             auto_demo_enabled=True,
             risk_percent=0.5,
@@ -875,7 +865,8 @@ class DefaultDenyTests(unittest.TestCase):
             max_daily_loss_percent=5,
             max_overall_loss_percent=10,
         )
-        self._assert_denied(gateway, reports)
+        self.assertEqual(len(gateway.orders), 1)
+        self.assertTrue(reports.reports[0].challenge.approved)
 
 
 if __name__ == "__main__":

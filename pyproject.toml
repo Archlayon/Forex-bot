@@ -1,6 +1,17 @@
 [tool.ruff]
 line-length = 100
 target-version = "py313"
+extend-exclude = [
+    "venv",
+    ".venv",
+    "Kronos",
+    "TradingAgents",
+    "market-trackers",
+    "day-trader-skill",
+    "RD-Agent",
+    ".env",
+    ".env.example",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]

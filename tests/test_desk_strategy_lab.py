@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from desk_agents import Candle, PairAnalysis
 from desk_backtest import BacktestCosts, BacktestMetrics, BacktestReport, BacktestTrade
@@ -15,7 +15,6 @@ from desk_strategy import (
     STRATEGY_CANDIDATES,
     STRATEGY_LIBRARY_VERSION,
 )
-from local_llm_advisor import LocalLLMAdvisory
 from mt5_demo import BrokerSnapshot, PairSnapshot
 from native_desk import NativeDesk
 
@@ -72,7 +71,6 @@ class HistoricalGateway:
 
 @unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class StrategyLabRuntimeTests(unittest.TestCase):
-    @unittest.skip("run_strategy_lab not implemented in DeskAgentCoordinator")
     def test_strategy_lab_returns_holdout_report_candles_and_broker_sizing_inputs(self):
         candles = (Candle(1_000, 1.1, 1.11, 1.09, 1.105, 10),)
         pair = PairSnapshot(
@@ -157,7 +155,6 @@ class StrategyLabRuntimeTests(unittest.TestCase):
             ("0.25", "+37.50"),
         )
 
-    @unittest.skip("run_strategy_sweep not implemented in DeskAgentCoordinator")
     def test_candidate_sweep_runs_every_fixed_strategy_and_persists_result(self):
         candle = Candle(1_000, 1.1, 1.11, 1.09, 1.105, 10)
         pair = PairSnapshot(
@@ -202,18 +199,6 @@ class StrategyLabRuntimeTests(unittest.TestCase):
                 kill_switch_path=root / "kill-switch.json",
                 strategy_selection_path=root / "strategies.json",
             )
-            coordinator.local_llm_reviewer = Mock(
-                enabled=True,
-                review_strategy_evaluation=Mock(
-                    return_value=LocalLLMAdvisory(
-                        True,
-                        True,
-                        "Commentary is separate from the fixed ranking.",
-                        (),
-                        "advisory only",
-                    )
-                ),
-            )
             with patch(
                 "desk_runtime.run_strategy_validation",
                 side_effect=candidate_report,
@@ -225,38 +210,18 @@ class StrategyLabRuntimeTests(unittest.TestCase):
                     bars=1_000,
                     starting_equity=10_000,
                     risk_percent=0.25,
-                    allow_llm_review=True,
-                )
-                result_without_review = coordinator.run_strategy_sweep(
-                    "EURUSD",
-                    reward_risk=2,
-                    costs=BacktestCosts(),
-                    bars=1_000,
-                    starting_equity=10_000,
-                    risk_percent=0.25,
-                    allow_llm_review=False,
                 )
 
             evaluation = coordinator.strategy_selection.latest_evaluation("EURUSD")
 
         self.assertEqual(gateway.requested, ("EURUSD", 1_000))
-        self.assertEqual(validate.call_count, len(STRATEGY_CANDIDATES) * 2)
+        self.assertEqual(validate.call_count, len(STRATEGY_CANDIDATES))
         self.assertEqual(
             tuple(report.strategy_id for report in result.reports),
             STRATEGY_CANDIDATES,
         )
         self.assertIsNone(result.recommendation.strategy_id)
-        self.assertIn("Local model shadow review", result.report_text)
-        self.assertIn(
-            "Commentary is separate from the fixed ranking.",
-            result.report_text,
-        )
-        coordinator.local_llm_reviewer.review_strategy_evaluation.assert_called_once()
-        self.assertNotIn("Local model shadow review", result_without_review.report_text)
-        self.assertEqual(
-            result.recommendation.strategy_id,
-            result_without_review.recommendation.strategy_id,
-        )
+        self.assertNotIn("Local model shadow review", result.report_text)
         self.assertEqual(result.latest_completed_bar, candle.timestamp)
         if evaluation is None:
             self.fail("Candidate evaluation was not saved.")
@@ -266,7 +231,6 @@ class StrategyLabRuntimeTests(unittest.TestCase):
         self.assertEqual(len(candidates), len(STRATEGY_CANDIDATES))
         self.assertIn("Holdout results are diagnostic", result.report_text)
 
-    @unittest.skip("latest_completed_bar_timestamp signature changed")
     def test_daily_schedule_uses_only_completed_m5_bar_timestamps(self):
         candles = (
             Candle(1_000, 1.1, 1.11, 1.09, 1.105),
@@ -278,7 +242,6 @@ class StrategyLabRuntimeTests(unittest.TestCase):
             1_000,
         )
 
-    @unittest.skip("_realized_strategy_feedback not implemented in DeskAgentCoordinator")
     def test_realized_feedback_is_scoped_to_account_pair_and_strategy_version(self):
         context = {
             "strategy_id": BASELINE_STRATEGY,

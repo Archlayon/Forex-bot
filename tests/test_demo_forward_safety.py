@@ -205,8 +205,6 @@ class DefaultDenyTests(unittest.TestCase):
             calendar_agent=FakeCalendar(available=calendar_available),
             journal=DemoTradeJournal(self.journal_path),
             state_path=self.state_path,
-            local_llm_reviewer=mock.MagicMock(),
-            local_llm_trader=None,
             news_gate_mode=news_gate_mode,
         )
 
@@ -269,6 +267,34 @@ class DefaultDenyTests(unittest.TestCase):
         self._assert_allowed(gateway, reports)
         self.assertEqual(gateway.orders[0][1], "BUY")
         self.assertIsNotNone(reports.reports[0].trade_projection)
+
+    def test_order_state_persistence_failure_prevents_broker_submission(self):
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True, news_gate_mode="off"
+        )
+
+        with mock.patch.object(
+            coordinator.order_state,
+            "record_order_attempt",
+            side_effect=OSError("simulated order-state persistence failure"),
+        ):
+            reports = coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.5,
+                reward_risk=2,
+                max_daily_loss_percent=5,
+                max_overall_loss_percent=10,
+            )
+
+        self.assertEqual(gateway.orders, [])
+        self.assertTrue(
+            any("durable order state could not be recorded" in r.action for r in reports.reports)
+        )
 
     # --- Default-deny table ---------------------------------------------
 
@@ -383,8 +409,6 @@ class DefaultDenyTests(unittest.TestCase):
             calendar_agent=FakeCalendar(available=True),
             journal=DemoTradeJournal(self.journal_path),
             state_path=corrupt_path,
-            local_llm_reviewer=mock.MagicMock(),
-            local_llm_trader=None,
         )
         reports = coordinator.run_cycle(
             auto_demo_enabled=True,
@@ -500,6 +524,40 @@ class DefaultDenyTests(unittest.TestCase):
         )
         self._assert_allowed(gateway, reports3)
 
+    def test_runtime_kill_switch_reset_acknowledges_journal_streak(self):
+        server_now = int(time.time())
+        gateway = FakeGateway(
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            self._make_candles(300, 60, server_now),
+        )
+        coordinator = self._make_coordinator(
+            gateway, news_available=True, calendar_available=True
+        )
+
+        with mock.patch.object(
+            coordinator.journal,
+            "latest_closed_position_cursor",
+            return_value=(1_700_000_000, 105),
+        ):
+            coordinator.reset_portfolio_kill_switch(expected_account_login=77)
+
+        with mock.patch.object(
+            coordinator.journal, "consecutive_losses", return_value=0
+        ):
+            self.assertFalse(
+                coordinator.portfolio_kill_switch.is_stopped(
+                    coordinator.journal, 77
+                )
+            )
+        with mock.patch.object(
+            coordinator.journal, "consecutive_losses", return_value=5
+        ):
+            self.assertTrue(
+                coordinator.portfolio_kill_switch.is_stopped(
+                    coordinator.journal, 77
+                )
+            )
+
     def test_failed_journal_sync_blocks_entries(self):
         """Journal sync failure → entries blocked."""
         server_now = int(time.time())
@@ -531,18 +589,17 @@ class DefaultDenyTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td:
             state_path = Path(td) / "risk.json"
+            daily_path = Path(td) / "daily-risk.json"
             coordinator = DeskAgentCoordinator(
                 gateway=gateway,
                 news_agent=FakeNews(available=True),
                 calendar_agent=FakeCalendar(available=True),
                 journal=DemoTradeJournal(self.journal_path),
                 state_path=state_path,
-                local_llm_reviewer=mock.MagicMock(),
-                local_llm_trader=None,
-                news_gate_mode="off",
+                        news_gate_mode="off",
             )
             # Seed the daily guard with a 10000 starting balance.
-            coordinator.daily_guard.state_path = state_path
+            coordinator.daily_guard.path = daily_path
             coordinator.daily_guard._write({
                 "date": coordinator.daily_guard._trading_date(),
                 "starting_equity": 10_000.0,
@@ -558,6 +615,113 @@ class DefaultDenyTests(unittest.TestCase):
                 max_overall_loss_percent=10,
             )
         self._assert_denied(gateway, reports)
+
+    def test_daily_loss_guard_closes_loser_despite_unresolved_order(self):
+        server_now = int(time.time())
+        account = AccountSnapshot(9_000, 9_000, 0, "USD", 77, free_margin=8_000)
+        gateway = FakeGateway(account, self._make_candles(300, 60, server_now))
+        initial = gateway.read_snapshot(("EURUSD",))
+        losing_position = SimpleNamespace(
+            ticket=444,
+            magic=DESK_MAGIC,
+            symbol="EURUSD",
+            side="BUY",
+            profit=-100.0,
+        )
+        loss_pair = dataclasses.replace(
+            initial.pairs[0], positions=(losing_position,)
+        )
+        empty_pair = dataclasses.replace(loss_pair, positions=())
+        gateway.read_snapshot = mock.Mock(
+            side_effect=[
+                BrokerSnapshot(account, (loss_pair,)),
+                BrokerSnapshot(account, (empty_pair,)),
+                BrokerSnapshot(account, (empty_pair,)),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "risk.json"
+            daily_path = Path(td) / "daily-risk.json"
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=FakeNews(available=True),
+                calendar_agent=FakeCalendar(available=True),
+                journal=DemoTradeJournal(Path(td) / "journal.sqlite3"),
+                state_path=state_path,
+                        news_gate_mode="off",
+            )
+            coordinator.daily_guard.path = daily_path
+            coordinator.daily_guard._write({
+                "date": coordinator.daily_guard._trading_date(),
+                "starting_equity": 10_000.0,
+                "overall_starting_equity": 10_000.0,
+                "daily_stopped": False,
+                "overall_stopped": False,
+                "account_id": 77,
+            })
+            coordinator.order_state.record_order_attempt(
+                symbol="EURUSD",
+                side="BUY",
+                closed_bar_timestamp=server_now - 300,
+                volume=0.01,
+                stop_loss=1.09,
+                take_profit=1.12,
+            )
+            coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.5,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+                max_overall_loss_percent=10,
+            )
+            daily_stopped = coordinator.daily_guard._read()["daily_stopped"]
+
+        self.assertEqual(gateway.orders, [])
+        self.assertEqual(gateway.closes, [("demo", 444)])
+        self.assertTrue(daily_stopped)
+        self.assertEqual(len(coordinator.order_state.unresolved_order_attempts()), 1)
+
+    def test_daily_loss_guard_runs_but_does_not_close_unconfirmed_positions(self):
+        server_now = int(time.time())
+        account = AccountSnapshot(9_000, 9_000, 0, "USD", 77, free_margin=8_000)
+        gateway = FakeGateway(account, self._make_candles(300, 60, server_now))
+        initial = gateway.read_snapshot(("EURUSD",))
+        unconfirmed_pair = dataclasses.replace(
+            initial.pairs[0], positions_available=False
+        )
+        gateway.read_snapshot = mock.Mock(
+            return_value=BrokerSnapshot(account, (unconfirmed_pair,))
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "risk.json"
+            coordinator = DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=FakeNews(available=True),
+                calendar_agent=FakeCalendar(available=True),
+                journal=DemoTradeJournal(Path(td) / "journal.sqlite3"),
+                state_path=state_path,
+                        news_gate_mode="off",
+            )
+            coordinator.daily_guard.path = Path(td) / "daily-risk.json"
+            coordinator.daily_guard._write({
+                "date": coordinator.daily_guard._trading_date(),
+                "starting_equity": 10_000.0,
+                "overall_starting_equity": 10_000.0,
+                "daily_stopped": False,
+                "overall_stopped": False,
+                "account_id": 77,
+            })
+            coordinator.run_cycle(
+                auto_demo_enabled=True,
+                risk_percent=0.5,
+                reward_risk=2,
+                max_daily_loss_percent=2,
+                max_overall_loss_percent=10,
+            )
+            daily_stopped = coordinator.daily_guard._read()["daily_stopped"]
+
+        self.assertEqual(gateway.closes, [])
+        self.assertTrue(daily_stopped)
 
     def test_pair_error_blocks_entries(self):
         """Pair with an error → entries blocked."""
@@ -855,8 +1019,7 @@ class DefaultDenyTests(unittest.TestCase):
         )
         self._assert_denied(gateway, reports)
 
-    def test_news_interpreter_disabled_blocks(self):
-        """News interpreter off → entries blocked."""
+    def test_required_news_mode_uses_deterministic_filter_without_llm(self):
         server_now = int(time.time())
         gateway = FakeGateway(
             AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
@@ -865,9 +1028,6 @@ class DefaultDenyTests(unittest.TestCase):
         coordinator = self._make_coordinator(
             gateway, news_available=True, calendar_available=True, news_gate_mode="required"
         )
-        # Disable the LLM reviewer via mock
-        coordinator.local_llm_reviewer = mock.MagicMock()
-        coordinator.local_llm_reviewer.enabled = False
         reports = coordinator.run_cycle(
             auto_demo_enabled=True,
             risk_percent=0.5,
@@ -875,7 +1035,8 @@ class DefaultDenyTests(unittest.TestCase):
             max_daily_loss_percent=5,
             max_overall_loss_percent=10,
         )
-        self._assert_denied(gateway, reports)
+        self.assertEqual(len(gateway.orders), 1)
+        self.assertTrue(reports.reports[0].challenge.approved)
 
 
 if __name__ == "__main__":

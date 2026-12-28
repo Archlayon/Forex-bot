@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 import math
-import re
+import os
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence, runtime_checkable
+from types import SimpleNamespace
+from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 from agent_debate import DebateVerdict, compute_dynamic_confluence, debate_signal
 from desk_agents import (
@@ -35,22 +36,68 @@ from desk_backtest import (
     run_strategy_validation,
 )
 from desk_blocked_trades import BlockedTradeStore
+from desk_edge_decay import (
+    DEFAULT_STATE_FILENAME,
+    STATUS_DECAYED,
+    EdgeAssessment,
+    EdgeDecayMonitor,
+    assess_edge,
+    edge_outcomes,
+    normalize_mode,
+)
+from desk_evidence import DemoForwardGate, analyze_evidence, format_evidence_report
+from desk_exit_manager import (
+    ExitAction,
+    ExitContext,
+    ExitPolicy,
+    PositionView,
+    decide_exit,
+    prioritize,
+)
 from desk_journal import DemoTradeJournal, TradeMemoryReview
 from desk_kill_switch import PortfolioKillSwitch
-from desk_kronos import KronosAdapter
-from desk_learned_setups import LearnedSetupsStore
+from desk_learned_setups import LearnedSetupsStore, record_trade_as_learned_setup
 from desk_learning import TradePathMetrics, TradeTick, analyze_trade_path
+from desk_market_state import (
+    build_thesis,
+    classify_regime,
+    currency_exposure,
+    regime_strategy_map,
+    session_state,
+)
+from desk_news_sources import NewsAggregator
+from desk_order_result import parse_gateway_result
 from desk_order_state import DemoOrderStateStore
 from desk_paths import (
     STATE_PATH,
+    STRATEGY_SELECTION_PATH,
     ensure_user_data_directory,
     migrate_legacy_state,
 )
+from desk_portfolio import (
+    PortfolioRiskMetrics,
+    PortfolioSnapshot,
+    PositionInfo,
+    analyze_portfolio,
+    optimize_position_size,
+)
 from desk_projection import TradeProjection, project_trade
 from desk_risk import RiskGuard
-from desk_strategy import FAST_PERIOD, SLOW_PERIOD, STOP_ATR_MULTIPLIER, STRATEGY_LABELS
-from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
-from local_llm_trader import LLMTradeDecision, LocalLLMTrader, TraderContext
+from desk_setup_limits import DailySetupTradeCap
+from desk_strategy import (
+    BASELINE_STRATEGY,
+    FAST_PERIOD,
+    SLOW_PERIOD,
+    STOP_ATR_MULTIPLIER,
+    STRATEGY_CANDIDATES,
+    STRATEGY_LABELS,
+    STRATEGY_LIBRARY_VERSION,
+)
+from desk_strategy_playbook import (
+    DEFAULT_SHARED_FILTER_POLICY,
+    atr_percentile_rank,
+    evaluate_shared_filters,
+)
 from mt5_demo import (
     DESK_MAGIC,
     AccountSnapshot,
@@ -58,6 +105,12 @@ from mt5_demo import (
     DemoDeal,
     MT5DemoGateway,
     PairSnapshot,
+)
+from strategy_selection import (
+    StrategyCandidateScore,
+    StrategyRecommendation,
+    StrategySelectionStore,
+    rank_strategy_candidates,
 )
 
 
@@ -67,19 +120,85 @@ class StrategyLabResult:
     report_text: str
     report: object
     candles: tuple
+    tick_size: float = 0.0
+    tick_value: float = 0.0
+    volume_min: float = 0.0
+    volume_max: float = 0.0
+    volume_step: float = 0.0
+    starting_equity: float = 10_000.0
+    risk_percent: float = 0.25
+    reward_risk: float = 2.0
 
 
 @dataclass(frozen=True)
 class StrategySweepResult:
     symbol: str
-    scores: tuple
-    best_strategy_id: str | None
+    scores: tuple[StrategyCandidateScore, ...] = ()
+    best_strategy_id: str | None = None
+    reports: tuple = ()
+    recommendation: StrategyRecommendation | None = None
+    report_text: str = ""
+    latest_completed_bar: int | None = None
 
 
-def latest_completed_bar_timestamp(candles: tuple) -> int | None:
+_NEWS_GATE_MODES = frozenset({"required", "deterministic", "off"})
+
+
+def resolve_news_gate_mode(value: str | None = None) -> str:
+    """Resolve the news gate mode, failing closed on unknown configuration.
+
+    The library default is ``required`` (fail closed). The desktop app opts
+    into ``deterministic`` via ``FOREX_NEWS_GATE_MODE``. Both modes use the
+    fixed high-impact keyword filter; ``required`` also blocks when the news
+    feed is unavailable.
+    """
+    raw = (
+        value
+        if value is not None
+        else os.environ.get("FOREX_NEWS_GATE_MODE", "")
+    ).strip().lower()
+    if not raw:
+        return "required"
+    if raw not in _NEWS_GATE_MODES:
+        # An unrecognised setting must never relax a safety gate.
+        return "required"
+    return raw
+
+
+def _sma_bias(candles: Sequence, *, fast: int = FAST_PERIOD, slow: int = SLOW_PERIOD) -> str:
+    """Directional bias from the actual timeframe's closes, not H1 reused."""
+    closes = [float(c.close) for c in candles if math.isfinite(float(c.close))]
+    if len(closes) < slow:
+        return "UNKNOWN"
+    fast_mean = sum(closes[-fast:]) / fast
+    slow_mean = sum(closes[-slow:]) / slow
+    if fast_mean > slow_mean:
+        return "UP"
+    if fast_mean < slow_mean:
+        return "DOWN"
+    return "FLAT"
+
+
+def latest_completed_bar_timestamp(
+    candles: tuple,
+    *,
+    now: int | None = None,
+    bar_seconds: int = 300,
+) -> int | None:
+    """Return the timestamp of the most recent *completed* M5 bar.
+
+    With ``now=None`` the legacy behaviour (latest bar timestamp) is kept for
+    backtest/Strategy Lab callers. When ``now`` is supplied, a bar only counts
+    as completed once its full interval has elapsed; this prevents the daily
+    strategy evaluation from scheduling off an in-progress candle.
+    """
     if not candles:
         return None
-    return max(c.timestamp for c in candles)
+    timestamps = [int(c.timestamp) for c in candles]
+    if now is None:
+        return max(timestamps)
+    completed = [t for t in timestamps if t + bar_seconds <= now]
+    return max(completed) if completed else None
 
 SYMBOLS = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
 MAX_OPEN_DESK_POSITIONS = 3
@@ -231,10 +350,10 @@ class PairAgentReport:
     lot_note: str
     action: str
     memory_review: TradeMemoryReview | None = None
-    trader_decision: LLMTradeDecision | None = None
     trade_projection: TradeProjection | None = None
-    llm_advisory: LocalLLMAdvisory | None = None
     agent_verdict: DebateVerdict | None = None
+    portfolio_sizing: object = None  # PositionSizingResult or None
+    edge_decay: EdgeAssessment | None = None
 
 
 @dataclass(frozen=True)
@@ -458,30 +577,43 @@ class DeskAgentCoordinator:
         journal: DemoTradeJournal | None = None,
         state_path: Path | None = None,
         kill_switch_path: Path | None = None,
-        enable_kronos: bool | None = None,
-        kronos_adapter: KronosAdapter | None = None,
         strategy_selection_path: Path | None = None,
-        local_llm_reviewer: LocalLLMReviewer | None = None,
-        local_llm_trader: LocalLLMTrader | None = None,
-        news_gate_mode: str = "required",
+        news_gate_mode: str | None = None,
+        enable_exit_management: bool = False,
+        enforce_demo_forward_gate: bool = False,
+        demo_forward_config: Mapping[str, object] | None = None,
+        enable_portfolio_sizing: bool = False,
+        enable_multi_source_news: bool = False,
+        enable_edge_decay: bool = False,
+        edge_decay_mode: str = "review",
+        edge_decay_state_path: Path | None = None,
+        enable_regime_strategy: bool = False,
+        enforce_session_gate: bool = False,
+        enforce_shared_filters: bool = False,
     ):
         self.gateway = gateway or MT5DemoGateway()
         self.news_agent = news_agent or NewsResearchAgent()
         self.calendar_agent = calendar_agent or FinanceCalendarAgent()
         self.journal = journal or DemoTradeJournal()
-        self.pair_agents = {symbol: PairResearchAgent() for symbol in SYMBOLS}
+        self.shared_filter_policy = DEFAULT_SHARED_FILTER_POLICY
+        self.shared_filters_enabled = bool(enforce_shared_filters)
+        self.pair_agents = {
+            symbol: PairResearchAgent(
+                symbol,
+                shared_filter_policy=self.shared_filter_policy,
+            )
+            for symbol in SYMBOLS
+        }
+        self.news_gate_mode = resolve_news_gate_mode(news_gate_mode)
         self.challenge_agent = ChallengeAgent(
-            local_llm_reviewer=local_llm_reviewer,
             blocked_trades_store=BlockedTradeStore.load(),
-            news_gate_mode=news_gate_mode,
+            news_gate_mode=self.news_gate_mode,
         )
         self.scenario_agent = ScenarioAgent()
         self.daily_guard = DailyLossGuard(state_path)
         if kill_switch_path is None and state_path is not None:
             kill_switch_path = state_path.with_name("portfolio_kill_switch.json")
         self.portfolio_kill_switch = PortfolioKillSwitch(kill_switch_path)
-        self.local_llm_reviewer = local_llm_reviewer or LocalLLMReviewer()
-        self.local_llm_trader = local_llm_trader
         self.learned_setups = LearnedSetupsStore.load()
         self.blocked_trades = self.challenge_agent.blocked_trades_store
         self._risk_guard = RiskGuard(
@@ -490,11 +622,120 @@ class DeskAgentCoordinator:
             max_overall_loss_percent=10.0,
             max_open_positions=MAX_OPEN_DESK_POSITIONS,
             min_free_margin_percent=20.0,
-            max_correlated_exposure_percent=5.0,
+            # The old 5% count-based cap made any two USD pairs impossible
+            # (all four desk symbols share USD). Real currency netting lives
+            # in desk_market_state.currency_exposure instead.
+            max_correlated_exposure_percent=0.0,
         )
         self.order_state = DemoOrderStateStore(self.journal.path)
         self._orders_attempted_bars: set[tuple[str, int]] = set()
         self._signal_log: dict[str, tuple[str, str]] = {}
+
+        # --- Wired capability layer ------------------------------------ #
+        # Strategy selection used to exist only as a standalone store; the
+        # live coordinator never instantiated it, so the GUI's Strategy Lab
+        # calls raised AttributeError and every cycle silently used the
+        # baseline strategy.
+        if strategy_selection_path is None and state_path is not None:
+            strategy_selection_path = state_path.with_name("strategy_selection.json")
+        self.strategy_selection = StrategySelectionStore(
+            strategy_selection_path or STRATEGY_SELECTION_PATH
+        )
+        self.exit_management_enabled = bool(enable_exit_management)
+        self.exit_policy = ExitPolicy()
+        self.demo_forward_enforced = bool(enforce_demo_forward_gate)
+        self.demo_forward_config: dict[str, object] = dict(
+            demo_forward_config or self._default_demo_forward_config()
+        )
+        self._demo_forward_starting_equity: dict[int, float] = {}
+
+        state_root = state_path.parent if state_path is not None else STATE_PATH.parent
+        try:
+            state_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            state_root = STATE_PATH.parent
+        self.order_state = self._safe_construct(
+            DemoOrderStateStore, state_root / "desk_order_state.sqlite3"
+        )
+        # Opt-in durable per-setup daily cap. If construction fails, the
+        # shared-filter gate blocks new entries rather than bypassing the cap.
+        self.daily_setup_trade_cap = (
+            self._safe_construct(
+                DailySetupTradeCap,
+                state_root / "daily_setup_trade_counts.sqlite3",
+            )
+            if self.shared_filters_enabled
+            else None
+        )
+        self._demo_forward_gate_root = state_root
+        self._demo_forward_gates: dict[int, DemoForwardGate] = {}
+        self.demo_forward_gate: DemoForwardGate | None = None
+
+        # --- Agentic capability layer (portfolio, news, research) ---------- #
+        # Portfolio-level risk optimization: VaR, Kelly, correlation-aware sizing.
+        # Reduces per-trade risk when portfolio risk is elevated; never increases
+        # above the base risk_percent.
+        self.portfolio_sizing_enabled = bool(enable_portfolio_sizing)
+        self._last_portfolio_metrics: PortfolioRiskMetrics | None = None
+
+        # Multi-source news aggregation: RSS feeds + Finnhub + central bank
+        # calendar. Enriches the existing news gate with broader context.
+        self.multi_source_news_enabled = bool(enable_multi_source_news)
+        self._news_aggregator: NewsAggregator | None = None
+        if self.multi_source_news_enabled:
+            try:
+                self._news_aggregator = NewsAggregator()
+            except Exception:
+                self._news_aggregator = None
+
+        # --- Edge decay + regime/session wiring --------------------------- #
+        # Realized-edge monitoring is opt-in. It is a NEW-ENTRY gate only:
+        # position management, exits and all existing guards keep running.
+        # `review` (default) reports without blocking; `enforce` blocks new
+        # entries while a sticky, human-resettable demotion is latched.
+        self.edge_decay_enabled = bool(enable_edge_decay)
+        self.edge_decay_mode = normalize_mode(edge_decay_mode)
+        decay_path = (
+            edge_decay_state_path or state_root / DEFAULT_STATE_FILENAME
+        )
+        self.edge_decay_monitor: EdgeDecayMonitor | None = (
+            self._safe_construct(
+                EdgeDecayMonitor, decay_path, mode=self.edge_decay_mode
+            )
+            if self.edge_decay_enabled
+            else None
+        )
+        self._edge_decay_assessment: EdgeAssessment | None = None
+        self._edge_decay_next_check = 0.0
+        self.edge_decay_check_interval = 300.0  # seconds; journal is expensive
+
+        # Both of these are opt-in behaviour changes. Regime selection can
+        # only *constrain* the governed demo strategy; live accounts are
+        # never overridden. The session gate only stops NEW entries.
+        self.regime_strategy_enabled = bool(enable_regime_strategy)
+        self.session_gate_enabled = bool(enforce_session_gate)
+
+    @staticmethod
+    def _safe_construct(factory, *args, **kwargs):
+        """Construct an optional persisted helper without breaking startup."""
+        try:
+            return factory(*args, **kwargs)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _default_demo_forward_config() -> dict[str, object]:
+        """Frozen configuration whose hash anchors demo-forward governance."""
+        return {
+            "strategy_version": STRATEGY_LIBRARY_VERSION,
+            "fast_period": FAST_PERIOD,
+            "slow_period": SLOW_PERIOD,
+            "atr_period": 14,
+            "stop_atr_multiplier": STOP_ATR_MULTIPLIER,
+            "max_open_positions": MAX_OPEN_DESK_POSITIONS,
+            "reward_risk_bounds": (1.0, 5.0),
+            "risk_percent_bounds": (0.0, 1.0),
+        }
 
     def run_backtest(
         self,
@@ -660,8 +901,522 @@ class DeskAgentCoordinator:
             raise RuntimeError(
                 "Kill-switch reset refused: unresolved order attempts require broker reconciliation first."
             )
-        self.portfolio_kill_switch.reset()
+        journal_loss_cursor = self.journal.latest_closed_position_cursor(
+            account.login
+        )
+        self.portfolio_kill_switch.reset(
+            journal_loss_cursor=journal_loss_cursor,
+            account_login=account.login,
+        )
         return "Portfolio kill-switch reset for the verified account. Start automation manually when ready."
+    # -- Strategy selection ------------------------------------------------ #
+
+    def selected_strategy(
+        self,
+        symbol: str,
+        *,
+        account_login: int | None = None,
+        is_live: bool = False,
+        regime: str | None = None,
+    ) -> str:
+        """Return the governed strategy for this symbol/account.
+
+        Live accounts fall back to the baseline unless a strategy was
+        explicitly approved for that exact account login. Unknown or corrupt
+        selection state also falls back to the baseline (fail closed).
+
+        With ``FOREX_REGIME_STRATEGY=1`` a *demo* account's governed strategy
+        is constrained to the whitelist from ``regime_strategy_map``. A
+        governed non-baseline strategy is kept when the whitelist allows it;
+        otherwise the whitelist's first approved strategy is used. The
+        baseline is the "no explicit preference" default, so a known regime
+        selects its preferred strategy instead of leaving the feature inert.
+        This can only replace a selection with another approved library
+        strategy; it never invents one and never weakens live-account
+        governance. An UNKNOWN regime carries no information, so no override
+        is applied. A store error always fails closed to the baseline.
+        """
+        try:
+            if is_live:
+                governed = (
+                    self.strategy_selection.live_strategy(symbol, account_login)
+                    or BASELINE_STRATEGY
+                )
+            else:
+                governed = self.strategy_selection.demo_strategy(
+                    symbol, account_login
+                )
+        except (RuntimeError, ValueError, OSError):
+            return BASELINE_STRATEGY
+
+        if (
+            not self.regime_strategy_enabled
+            or is_live
+            or not regime
+            or str(regime).upper() == "UNKNOWN"
+        ):
+            return governed
+        allowed = tuple(
+            candidate
+            for candidate in regime_strategy_map(str(regime))
+            if candidate in STRATEGY_CANDIDATES
+        )
+        if not allowed:
+            return BASELINE_STRATEGY
+        if governed == BASELINE_STRATEGY:
+            return allowed[0]
+        return governed if governed in allowed else allowed[0]
+
+    def run_strategy_lab(
+        self,
+        symbol: str,
+        *,
+        reward_risk: float,
+        costs: BacktestCosts,
+        bars: int = 50_000,
+        starting_equity: float = 10_000,
+        risk_percent: float = 0.25,
+        strategy_id: str | None = None,
+    ) -> StrategyLabResult:
+        """Run one walk-forward validation and return everything the UI needs."""
+        if not isinstance(self.gateway, HistoricalDataGateway):
+            raise RuntimeError("The configured MT5 gateway cannot load historical bars.")
+        pair = self.gateway.read_backtest_pair(symbol, bars)
+        if pair.error:
+            raise RuntimeError(pair.error)
+        tf = pair.candles_by_timeframe
+        report = run_strategy_validation(
+            pair.requested_symbol,
+            tf.get("D1", ()),
+            tf.get("H4", ()),
+            tf.get("H1", ()),
+            tf.get("M30", ()),
+            tf.get("M15", ()),
+            tf.get("M5", ()),
+            point=float(pair.point or 0),
+            tick_size=float(pair.tick_size or 0),
+            tick_value=float(pair.tick_value or 0),
+            reward_risk=reward_risk,
+            costs=costs,
+            strategy_id=strategy_id or BASELINE_STRATEGY,
+        )
+        return StrategyLabResult(
+            symbol=symbol,
+            report_text=format_validation_report(report),
+            report=report,
+            candles=tuple(tf.get("M5", ())),
+            tick_size=float(pair.tick_size or 0),
+            tick_value=float(pair.tick_value or 0),
+            volume_min=float(pair.volume_min or 0),
+            volume_max=float(pair.volume_max or 0),
+            volume_step=float(pair.volume_step or 0),
+            starting_equity=starting_equity,
+            risk_percent=risk_percent,
+            reward_risk=reward_risk,
+        )
+
+    def _realized_strategy_feedback(
+        self, account_login: int
+    ) -> dict[tuple[str, str], tuple[float, ...]]:
+        """Realized R outcomes scoped to account, symbol and strategy version.
+
+        Stale strategy-library versions are excluded so a code change cannot
+        silently carry old evidence into a new ranking.
+        """
+        try:
+            learning = self.journal.learning_report(100, account_login=account_login)
+        except (OSError, sqlite3.Error, ValueError, AttributeError):
+            return {}
+        feedback: dict[tuple[str, str], tuple[float, ...]] = {}
+        for trade in getattr(learning, "recent_trades", ()) or ():
+            if getattr(trade, "account_login", None) != account_login:
+                continue
+            raw_context = getattr(trade, "decision_context", None)
+            if not isinstance(raw_context, str) or not raw_context:
+                continue
+            try:
+                context = json.loads(raw_context)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(context, dict):
+                continue
+            # Accept the legacy version string that older journal entries
+            # used, but never mix versions within one ranking.
+            version = str(context.get("strategy_version", ""))
+            if version not in {
+                STRATEGY_LIBRARY_VERSION,
+                "mtf-h4-h1-m30-m15-m5-v2",
+            }:
+                continue
+            strategy_id = context.get("strategy_id")
+            symbol = getattr(trade, "symbol", None)
+            net_r = getattr(trade, "actual_net_r", None)
+            if (
+                strategy_id not in STRATEGY_CANDIDATES
+                or not symbol
+                or net_r is None
+                or not math.isfinite(float(net_r))
+            ):
+                continue
+            key = (str(symbol), str(strategy_id))
+            feedback[key] = feedback.get(key, ()) + (float(net_r),)
+        return feedback
+
+    def run_strategy_sweep(
+        self,
+        symbol: str,
+        *,
+        reward_risk: float,
+        costs: BacktestCosts,
+        bars: int = 50_000,
+        starting_equity: float = 10_000,
+        risk_percent: float = 0.25,
+        account_login: int | None = None,
+        auto_select_demo: bool = False,
+    ) -> StrategySweepResult:
+        """Compare every fixed candidate, persist the evaluation, and rank them."""
+        if not isinstance(self.gateway, HistoricalDataGateway):
+            raise RuntimeError("The configured MT5 gateway cannot load historical bars.")
+        pair = self.gateway.read_backtest_pair(symbol, bars)
+        if pair.error:
+            raise RuntimeError(pair.error)
+        tf = pair.candles_by_timeframe
+        reports = []
+        for candidate_id in STRATEGY_CANDIDATES:
+            reports.append(
+                run_strategy_validation(
+                    pair.requested_symbol,
+                    tf.get("D1", ()),
+                    tf.get("H4", ()),
+                    tf.get("H1", ()),
+                    tf.get("M30", ()),
+                    tf.get("M15", ()),
+                    tf.get("M5", ()),
+                    point=float(pair.point or 0),
+                    tick_size=float(pair.tick_size or 0),
+                    tick_value=float(pair.tick_value or 0),
+                    reward_risk=reward_risk,
+                    costs=costs,
+                    strategy_id=candidate_id,
+                )
+            )
+        realized: dict[str, list[float]] = {}
+        if account_login is not None:
+            for (trade_symbol, strategy_id), outcomes in self._realized_strategy_feedback(
+                account_login
+            ).items():
+                if trade_symbol in {symbol, pair.requested_symbol, pair.symbol}:
+                    realized.setdefault(strategy_id, []).extend(outcomes)
+        recommendation = rank_strategy_candidates(tuple(reports), realized)
+        latest_bar = latest_completed_bar_timestamp(tuple(tf.get("M5", ())))
+
+        lines = [
+            f"Candidate evaluation for {symbol} ({len(reports)} fixed strategies).",
+            "Holdout results are diagnostic only; walk-forward evidence selects the strategy.",
+            f"Starting equity {starting_equity:,.2f}; risk {risk_percent:.2f}%; "
+            f"reward/risk {reward_risk:g}.",
+            "",
+        ]
+        for score in recommendation.scores:
+            lines.append(
+                f"{STRATEGY_LABELS.get(score.strategy_id, score.strategy_id):32s} "
+                f"trades={score.trades:4d} net_R={score.net_r:+.2f} "
+                f"exp={score.expectancy_r:+.3f}R maxDD={score.max_drawdown_r:.2f}R "
+                f"holdout={score.holdout_net_r:+.2f}R "
+                f"{'eligible' if score.eligible else 'not eligible'} — {score.reason}"
+            )
+        lines.append("")
+        lines.append(
+            f"Recommendation: {recommendation.strategy_id or 'none'} "
+            f"— {recommendation.reason}"
+        )
+
+        if latest_bar is not None and latest_bar > 0:
+            try:
+                self.strategy_selection.record_evaluation(
+                    symbol,
+                    latest_bar,
+                    recommendation,
+                    account_login=account_login,
+                    auto_select_demo=bool(auto_select_demo and account_login is not None),
+                )
+            except (RuntimeError, ValueError, OSError) as error:
+                lines.append(f"Evaluation state was not persisted: {error}")
+
+        return StrategySweepResult(
+            symbol=symbol,
+            scores=recommendation.scores,
+            best_strategy_id=recommendation.strategy_id,
+            reports=tuple(reports),
+            recommendation=recommendation,
+            report_text="\n".join(lines),
+            latest_completed_bar=latest_bar,
+        )
+
+    # -- Evidence and demo-forward governance ------------------------------ #
+
+    def _recent_performance(
+        self, account_login: int | None
+    ) -> tuple[float | None, float | None, int]:
+        """Realized win rate, cumulative drawdown and closed-trade count."""
+        try:
+            learning = self.journal.learning_report(100, account_login=account_login)
+        except (OSError, sqlite3.Error, ValueError, AttributeError):
+            return None, None, 0
+        outcomes = []
+        for trade in getattr(learning, "recent_trades", ()) or ():
+            value = getattr(trade, "actual_net_r", None)
+            if value is None or not math.isfinite(float(value)):
+                continue
+            outcomes.append(float(value))
+        if not outcomes:
+            return None, None, 0
+        wins = sum(1 for value in outcomes if value > 0)
+        running = 0.0
+        peak = 0.0
+        worst = 0.0
+        for value in outcomes:
+            running += value
+            peak = max(peak, running)
+            worst = min(worst, running - peak)
+        return wins / len(outcomes), worst, len(outcomes)
+
+    def evaluate_evidence(
+        self,
+        *,
+        account_login: int | None = None,
+        trials: int = 1,
+    ) -> str:
+        """Statistical proof-of-edge report from realized journal outcomes."""
+        try:
+            learning = self.journal.learning_report(100, account_login=account_login)
+        except (OSError, sqlite3.Error, ValueError, AttributeError) as error:
+            return f"Evidence report unavailable: {error}"
+        outcomes = []
+        for trade in getattr(learning, "recent_trades", ()) or ():
+            value = getattr(trade, "actual_net_r", None)
+            if value is not None and math.isfinite(float(value)):
+                outcomes.append(float(value))
+        report = analyze_evidence(outcomes, trials=max(1, trials))
+        return format_evidence_report(report)
+
+    def demo_forward_decision(
+        self,
+        *,
+        equity: float,
+        closed_trades: int,
+        config: Mapping[str, object] | None = None,
+        unexplained_blocks: int = 0,
+        kill_switch_trips: int = 0,
+        gate_violations: int = 0,
+        account_is_demo: bool = True,
+        account_login: int | None = None,
+    ):
+        """Evaluate the enforced demo-forward gate (or an advisory-only one)."""
+        if account_login is None or account_login <= 0:
+            return None
+        gate = self._demo_forward_gates.get(account_login)
+        if gate is None:
+            gate = self._safe_construct(
+                DemoForwardGate,
+                self._demo_forward_gate_root / f"demo_forward_gate_{account_login}.json",
+                frozen_config=self.demo_forward_config,
+            )
+            if gate is None:
+                return None
+            self._demo_forward_gates[account_login] = gate
+        self.demo_forward_gate = gate
+        starting_equity = self._demo_forward_starting_equity.setdefault(
+            account_login, equity
+        )
+        return gate.evaluate(
+            account_is_demo=account_is_demo,
+            equity=equity,
+            starting_equity=starting_equity,
+            closed_trades=closed_trades,
+            config=dict(config or self.demo_forward_config),
+            unexplained_blocks=unexplained_blocks,
+            kill_switch_trips=kill_switch_trips,
+            gate_violations=gate_violations,
+            account_login=account_login,
+        )
+
+    def note_demo_review_session(self, account_login: int) -> int:
+        if account_login <= 0:
+            raise ValueError("A verified MT5 account login is required.")
+        gate = self._demo_forward_gates.get(account_login)
+        if gate is None:
+            gate = self._safe_construct(
+                DemoForwardGate,
+                self._demo_forward_gate_root / f"demo_forward_gate_{account_login}.json",
+                frozen_config=self.demo_forward_config,
+            )
+            if gate is None:
+                raise OSError("Demo-forward state is unavailable; entries remain blocked.")
+            self._demo_forward_gates[account_login] = gate
+        self.demo_forward_gate = gate
+        return gate.note_review_session(account_login=account_login)
+
+    # -- Active exit management -------------------------------------------- #
+
+    def manage_open_positions(
+        self,
+        *,
+        allow_live_orders: bool = False,
+        now: int | None = None,
+    ) -> tuple[str, ...]:
+        """Apply breakeven / trailing / partial / time / invalidation exits.
+
+        Reads a fresh broker snapshot, builds a thesis-aware exit context per
+        position, and executes at most one action per position per cycle.
+        Broker calls are only made for gateways that actually support them.
+        """
+        if not self.exit_management_enabled:
+            return ()
+        try:
+            broker = self.gateway.read_snapshot(SYMBOLS)
+        except Exception as error:
+            return (f"Exit management skipped: broker snapshot failed ({error}).",)
+        if broker.account is None:
+            return ("Exit management skipped: no account snapshot.",)
+        current = int(time.time()) if now is None else int(now)
+        account = broker.account
+        actions: list[str] = []
+        all_views: list[PositionView] = []
+        context_by_ticket: dict[int, ExitContext] = {}
+        pair_by_ticket: dict[int, PairSnapshot] = {}
+        for pair in broker.pairs:
+            m5 = tuple(pair.candles_by_timeframe.get("M5", ())) or tuple(pair.candles)
+            closes = tuple(float(c.close) for c in m5[-120:])
+            highs = tuple(float(c.high) for c in m5[-120:])
+            lows = tuple(float(c.low) for c in m5[-120:])
+            regime = classify_regime(closes, highs, lows)
+            for position in pair.positions:
+                if position.magic != DESK_MAGIC:
+                    continue
+                entry = position.entry_price
+                current_price = pair.bid if position.side == "BUY" else pair.ask
+                if entry is None or current_price is None or entry <= 0:
+                    continue
+                view = PositionView(
+                    ticket=int(position.ticket),
+                    symbol=pair.symbol,
+                    side=position.side,
+                    volume=float(position.volume),
+                    entry_price=float(entry),
+                    current_price=float(current_price),
+                    stop_loss=float(position.stop_loss) or None,
+                    take_profit=float(position.take_profit) or None,
+                    opened_at=int(position.opened_at or 0),
+                    profit=float(position.profit),
+                    magic=int(position.magic),
+                )
+                stop_distance = abs(float(entry) - float(position.stop_loss)) if (
+                    float(position.stop_loss) > 0
+                ) else abs(float(entry)) * 0.005
+                stop_distance = max(stop_distance, float(pair.tick_size or 0.00001))
+                context_by_ticket[view.ticket] = ExitContext(
+                    now=current,
+                    initial_stop_distance=stop_distance,
+                    atr=regime.atr,
+                    regime=regime.regime,
+                    spread=pair.spread,
+                    high_impact_event=False,
+                    current_stop_is_breakeven=(
+                        float(position.stop_loss) > 0
+                        and abs(float(position.stop_loss) - float(entry)) < 1e-9
+                    ),
+                )
+                all_views.append(view)
+                pair_by_ticket[view.ticket] = pair
+
+        exposure = currency_exposure(
+            tuple((v.symbol, v.side, v.volume) for v in all_views)
+        )
+        decisions: list[ExitAction] = []
+        for view in all_views:
+            try:
+                decisions.append(
+                    decide_exit(view, context_by_ticket[view.ticket], self.exit_policy)
+                )
+            except Exception:
+                continue
+        for decision in prioritize(tuple(decisions)):
+            if decision.kind == "NONE":
+                continue
+            pair = pair_by_ticket.get(decision.ticket)
+            if pair is None:
+                continue
+            try:
+                if decision.kind in {"CLOSE_FULL", "CLOSE_PARTIAL"}:
+                    volume = decision.volume if decision.kind == "CLOSE_PARTIAL" else None
+                    if account.is_real:
+                        if not allow_live_orders or account.login is None:
+                            actions.append(
+                                f"BLOCKED: live exit for {decision.ticket} not authorized."
+                            )
+                            continue
+                        close = getattr(self.gateway, "close_live_position", None)
+                        if close is None:
+                            actions.append(
+                                f"BLOCKED: gateway cannot close live position {decision.ticket}."
+                            )
+                            continue
+                        result = close(
+                            decision.ticket,
+                            pair.symbol,
+                            volume=volume,
+                            live_authorized=True,
+                            expected_account_login=account.login,
+                        )
+                    else:
+                        close = getattr(self.gateway, "close_demo_position", None)
+                        if close is None:
+                            continue
+                        result = close(decision.ticket, pair.symbol, volume=volume)
+                    actions.append(f"{decision.ticket} {decision.reason}: {result}")
+                elif decision.kind == "MOVE_STOP":
+                    modify = getattr(self.gateway, "modify_position_sl_tp", None)
+                    if modify is None:
+                        continue
+                    kwargs: dict[str, Any] = {"stop_loss": decision.new_stop}
+                    if account.is_real:
+                        if not allow_live_orders or account.login is None:
+                            actions.append(
+                                f"BLOCKED: live stop change for {decision.ticket} not authorized."
+                            )
+                            continue
+                        live_modify = getattr(
+                            self.gateway, "modify_live_position_sl_tp", None
+                        )
+                        if live_modify is None:
+                            continue
+                        result = live_modify(
+                            decision.ticket,
+                            pair.symbol,
+                            live_authorized=True,
+                            expected_account_login=account.login,
+                            **kwargs,
+                        )
+                    else:
+                        result = modify(decision.ticket, pair.symbol, **kwargs)
+                    actions.append(f"{decision.ticket} {decision.reason}: {result}")
+                else:
+                    actions.append(
+                        f"{decision.ticket} {decision.kind} deferred: {decision.reason}"
+                    )
+            except Exception as error:
+                actions.append(
+                    f"{decision.ticket} exit action failed ({type(error).__name__}): {error}"
+                )
+        if exposure.largest_bucket is not None and abs(
+            exposure.largest_bucket_value
+        ) > 2.0:
+            actions.append(
+                f"Correlation warning: {exposure.largest_bucket} net exposure "
+                f"{exposure.largest_bucket_value:+.2f} lots."
+            )
+        return tuple(actions)
 
     @staticmethod
     def _matching_news(symbol: str, headlines: Sequence[NewsItem]) -> tuple[NewsItem, ...]:
@@ -675,6 +1430,346 @@ class DeskAgentCoordinator:
             if any(news_mentions_currency(searchable, currency) for currency in currencies):
                 matches.append(item)
         return tuple(matches[:8])
+
+    # -- Portfolio-level risk optimization --------------------------------- #
+
+    def _compute_portfolio_snapshot(
+        self,
+        broker: BrokerSnapshot,
+    ) -> PortfolioSnapshot | None:
+        """Build a PortfolioSnapshot from the current broker state."""
+        if not self.portfolio_sizing_enabled:
+            return None
+        try:
+            positions = []
+            for pair in broker.pairs:
+                for pos in pair.positions:
+                    if getattr(pos, "magic", None) == DESK_MAGIC:
+                        positions.append(PositionInfo(
+                            symbol=str(getattr(pos, "symbol", pair.symbol)),
+                            side=str(getattr(pos, "side", "BUY")),
+                            volume=float(getattr(pos, "volume", 0.0) or 0.0),
+                            entry_price=float(getattr(pos, "entry_price", 0.0) or 0.0),
+                            current_price=float(getattr(pos, "current_price", 0.0) or getattr(pair, "tick_price", 0.0) or 0.0),
+                            stop_loss=getattr(pos, "stop_loss", None),
+                            take_profit=getattr(pos, "take_profit", None),
+                        ))
+            # Build recent daily returns from journal if available
+            recent_returns: tuple[float, ...] = ()
+            try:
+                learning = self.journal.learning_report(account_login=broker.account.login if broker.account else None)
+                if learning and hasattr(learning, "daily_returns"):
+                    recent_returns = tuple(float(r) for r in learning.daily_returns if math.isfinite(float(r)))
+            except Exception:
+                pass
+            # free_margin is optional on AccountSnapshot; a missing value is
+            # not a reason to silently disable portfolio sizing.
+            return PortfolioSnapshot(
+                equity=float((broker.account.equity if broker.account else 0.0) or 0.0),
+                free_margin=float(
+                    (broker.account.free_margin if broker.account else 0.0) or 0.0
+                ),
+                open_positions=tuple(positions),
+                recent_returns=recent_returns,
+            )
+        except Exception:
+            return None
+
+    def _adjust_risk_for_portfolio(
+        self,
+        *,
+        symbol: str,
+        base_risk_percent: float,
+        broker: BrokerSnapshot,
+        max_risk_percent: float = 1.0,
+    ) -> tuple[float, object | None]:
+        """Adjust per-trade risk based on portfolio context.
+
+        Returns (adjusted_risk_percent, PositionSizingResult|None).
+        Never increases risk above base_risk_percent.
+        """
+        if not self.portfolio_sizing_enabled:
+            return base_risk_percent, None
+        snapshot = self._compute_portfolio_snapshot(broker)
+        if snapshot is None:
+            return base_risk_percent, None
+        try:
+            # Gather per-symbol stats from journal if available
+            win_rate = None
+            avg_win_r = None
+            avg_loss_r = None
+            try:
+                memory = self.journal.review_trade_memory(
+                    account_login=broker.account.login if broker.account else None,
+                    symbol=symbol,
+                    side="BUY",  # not used for stats, just to query
+                    strategy_id=BASELINE_STRATEGY,
+                    strategy_version=STRATEGY_LIBRARY_VERSION,
+                )
+                if memory and hasattr(memory, "recent_win_rate"):
+                    win_rate = memory.recent_win_rate
+            except Exception:
+                pass
+            result = optimize_position_size(
+                symbol=symbol,
+                base_risk_percent=base_risk_percent,
+                portfolio=snapshot,
+                recent_symbol_win_rate=win_rate,
+                recent_symbol_avg_win_r=avg_win_r,
+                recent_symbol_avg_loss_r=avg_loss_r,
+                max_risk_percent=max_risk_percent,
+            )
+            # Defense in depth: the sizing helper is downward-only today, but
+            # a future regression must never be able to raise per-trade risk.
+            adjusted = min(
+                float(result.adjusted_risk_percent),
+                base_risk_percent,
+                max_risk_percent,
+            )
+            result = replace(result, adjusted_risk_percent=adjusted)
+            # Update cached portfolio metrics
+            self._last_portfolio_metrics = analyze_portfolio(snapshot)
+            return result.adjusted_risk_percent, result
+        except Exception:
+            return base_risk_percent, None
+
+    # -- Multi-source news enrichment -------------------------------------- #
+
+    @staticmethod
+    def _published_timestamp(value: str) -> int:
+        """Convert an ISO-8601 article timestamp to epoch seconds.
+
+        Returns 0 for missing/unparseable dates so undated articles can never
+        be mistaken for fresh primary-feed headlines.
+        """
+        try:
+            parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return int(parsed.timestamp())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return 0
+
+    def _enrich_news(
+        self,
+        headlines: Sequence[NewsItem],
+        symbols: Sequence[str],
+    ) -> list[NewsItem]:
+        """Augment the headline list with multi-source aggregated news.
+
+        Falls back to the original headlines if the aggregator is unavailable.
+        Enriched articles keep their real published timestamp and URL; they
+        provide extra blocking context but cannot signal news availability.
+        """
+        if not self.multi_source_news_enabled or self._news_aggregator is None:
+            return headlines if isinstance(headlines, list) else list(headlines)
+        base = list(headlines)
+        try:
+            aggregated = self._news_aggregator.fetch_all(symbols)
+            extra = [
+                NewsItem(
+                    timestamp=self._published_timestamp(article.published_at),
+                    source=article.source,
+                    headline=article.headline,
+                    summary=article.summary,
+                    url=article.url,
+                )
+                for article in aggregated.articles
+            ]
+            # Deduplicate by headline prefix (case-insensitive, first 80 chars)
+            seen = {h.headline[:80].lower() for h in base}
+            unique = [
+                item for item in extra
+                if item.headline[:80].lower() not in seen
+            ]
+            return base + unique[:15]
+        except Exception:
+            return base
+
+    # -- Edge-decay monitor ------------------------------------------------- #
+
+    def _edge_decay_check(
+        self,
+        *,
+        account_login: int | None,
+    ) -> EdgeAssessment | None:
+        """Assess realized edge once per interval and return the assessment.
+
+        The journal query is throttled so a 60-second headless cycle does not
+        rescan the same closed trades. Any failure to read outcomes, or a
+        missing monitor, fails closed in enforce mode: the desk cannot prove
+        its edge is intact, so it must not open new positions. Review mode
+        reports the same condition without blocking.
+        """
+        if not self.edge_decay_enabled:
+            return None
+        now = time.time()
+        if (
+            self._edge_decay_assessment is not None
+            and now < self._edge_decay_next_check
+        ):
+            return self._edge_decay_assessment
+        self._edge_decay_next_check = now + max(0.0, self.edge_decay_check_interval)
+
+        monitor = self.edge_decay_monitor
+
+        def failed(reason: str) -> EdgeAssessment:
+            base = assess_edge((), now=int(now))
+            return replace(
+                base,
+                status=STATUS_DECAYED,
+                reason=reason + " A human reset or operator review is required.",
+                triggers=("outcome data unavailable",),
+                demoted=True,
+                mode=self.edge_decay_mode,
+                blocking=self.edge_decay_mode == "enforce",
+                manual_reset_required=True,
+            )
+
+        if monitor is None:
+            assessment = failed("Edge-decay monitor is unavailable; failing closed.")
+        else:
+            try:
+                login = (
+                    account_login
+                    if account_login is not None and account_login > 0
+                    else None
+                )
+                report = self.journal.learning_report(limit=100, account_login=login)
+                assessment = monitor.assess(edge_outcomes(report.recent_trades))
+            except Exception as error:
+                # A 24/5 service must not crash because an optional monitor
+                # misbehaved. Any unreadable outcome path fails closed.
+                assessment = failed(
+                    "Edge-decay outcomes could not be read "
+                    f"({type(error).__name__}); failing closed."
+                )
+        if self.edge_decay_mode == "review":
+            # Belt and braces: review mode is never allowed to block, even if
+            # an underlying component returns a blocking assessment.
+            note = " [review-only: no entries blocked]"
+            reason = (
+                assessment.reason
+                if "review-only" in assessment.reason
+                else assessment.reason + note
+            )
+            assessment = replace(assessment, blocking=False, reason=reason)
+        self._edge_decay_assessment = assessment
+        return assessment
+
+    # -- Shared EA filter policy -------------------------------------------- #
+
+    @staticmethod
+    def _shared_filter_key(
+        *,
+        utc_now: datetime,
+        account_login: int | None,
+        symbol: str,
+        setup_id: str,
+    ) -> dict[str, object]:
+        return {
+            "trade_date": utc_now.astimezone(timezone.utc).date().isoformat(),
+            "account_login": int(account_login or 0),
+            "symbol": str(symbol or "").strip().upper(),
+            "setup_id": str(setup_id or "").strip(),
+        }
+
+    @staticmethod
+    def _shared_filter_atr_percentile(pair: PairSnapshot) -> float | None:
+        """Rolling ATR percentile from completed H1 bars, M5 as a fallback.
+
+        A missing or unreadable rank is returned as ``None``; the policy
+        evaluator then fails closed instead of assuming a calm market.
+        """
+        candles = tuple(getattr(pair, "candles", ()) or ())
+        if len(candles) < 34:
+            timeframes = getattr(pair, "candles_by_timeframe", {}) or {}
+            candles = tuple(timeframes.get("M5", ()) or ())
+        try:
+            return atr_percentile_rank(
+                tuple(float(candle.high) for candle in candles),
+                tuple(float(candle.low) for candle in candles),
+                tuple(float(candle.close) for candle in candles),
+            )
+        except (TypeError, ValueError, AttributeError):
+            return None
+
+    def _shared_filter_block_reason(
+        self,
+        *,
+        utc_now: datetime,
+        account_login: int | None,
+        symbol: str,
+        setup_id: str,
+        spread: float | None,
+        atr: float | None,
+        atr_percentile: float | None,
+        high_impact_event: bool,
+        risk_guard_allows_new_entries: bool = True,
+    ) -> str:
+        """Return a blocking reason from the opt-in shared filter policy.
+
+        The gate applies to NEW ENTRIES only. Opposite-side closes, exit
+        management and every existing deterministic guard stay active. An
+        unreadable durable counter or an unknown ATR percentile fails closed.
+        """
+        if not self.shared_filters_enabled:
+            return ""
+        if self.daily_setup_trade_cap is None:
+            return "shared-filter trade store is unavailable; failing closed"
+        key = self._shared_filter_key(
+            utc_now=utc_now,
+            account_login=account_login,
+            symbol=symbol,
+            setup_id=setup_id,
+        )
+        try:
+            setup_trades_today = self.daily_setup_trade_cap.count(**key)
+        except Exception as error:
+            return (
+                "shared-filter daily cap could not be read "
+                f"({type(error).__name__}); failing closed"
+            )
+        decision = evaluate_shared_filters(
+            self.shared_filter_policy,
+            utc_weekday=utc_now.weekday(),
+            utc_hour=utc_now.hour,
+            spread=spread,
+            atr=atr,
+            atr_percentile=atr_percentile,
+            high_impact_event=high_impact_event,
+            setup_trades_today=setup_trades_today,
+            risk_guard_allows_new_entries=risk_guard_allows_new_entries,
+        )
+        return "; ".join(decision.reasons) if decision.blocked else ""
+
+    def _record_shared_filter_attempt(
+        self,
+        *,
+        utc_now: datetime,
+        account_login: int | None,
+        symbol: str,
+        setup_id: str,
+    ) -> str:
+        """Count an order attempt before submission; return a block on error."""
+        if not self.shared_filters_enabled:
+            return ""
+        if self.daily_setup_trade_cap is None:
+            return "BLOCKED: shared-filter trade store is unavailable; failing closed."
+        key = self._shared_filter_key(
+            utc_now=utc_now,
+            account_login=account_login,
+            symbol=symbol,
+            setup_id=setup_id,
+        )
+        try:
+            self.daily_setup_trade_cap.record(**key)
+        except Exception as error:
+            return (
+                "BLOCKED: shared-filter daily cap could not be recorded "
+                f"({type(error).__name__}); failing closed."
+            )
+        return ""
 
     def run_cycle(
         self,
@@ -749,7 +1844,7 @@ class DeskAgentCoordinator:
                     bot_status = "BLOCKED: live-account order execution has not been explicitly authorized."
             else:
                 bot_status = "BLOCKED: this MT5 account is not supported for automated trading."
-        elif can_open:
+        elif can_manage:
             risk_status_account_id = broker.account.login
             risk_status_trade_mode = broker.account.trade_mode
             risk_status = self.daily_guard.evaluate(
@@ -758,12 +1853,11 @@ class DeskAgentCoordinator:
                 max_overall_loss_percent,
                 broker.account.login,
             )
-            can_open = risk_status.allowed
-            bot_status = (
-                f"Automation active. {risk_status.message}"
-                if risk_status.allowed
-                else f"Automation stopped. {risk_status.message}"
-            )
+            can_open = can_open and risk_status.allowed
+            if not risk_status.allowed:
+                bot_status = f"Automation stopped. {risk_status.message}"
+            elif can_open:
+                bot_status = f"Automation active. {risk_status.message}"
             if risk_status.close_required:
                 unconfirmed_pairs = [
                     pair.requested_symbol
@@ -899,11 +1993,24 @@ class DeskAgentCoordinator:
             if path_status:
                 journal_status = f"{journal_status} {path_status}"
         headlines, news_status = self.news_agent.fetch()
+        # Freshness is a SAFETY signal from the PRIMARY feed. Keep a snapshot
+        # before enrichment: RSS/central-bank articles add blocking context but
+        # must never be able to manufacture "news available" when Finnhub is
+        # stale or empty (that would fail open the news gate).
+        primary_headlines = tuple(headlines)
+        # Multi-source news enrichment: augment Finnhub with RSS + central bank
+        # calendar headlines for broader context. Fails gracefully to the
+        # original headline list if the aggregator is unavailable.
+        headlines = self._enrich_news(headlines, SYMBOLS)
         calendar_events, calendar_status = self.calendar_agent.fetch()
         calendar_available = calendar_status.startswith("FinanceCalendar:")
         now = int(time.time())
+        # One UTC instant per cycle: session windows, the shared-filter Friday
+        # close and the durable per-setup daily counter must use the same date.
+        utc_now = datetime.fromtimestamp(now, timezone.utc)
         news_available = news_status.startswith("Finnhub:") and any(
-            0 <= now - item.timestamp <= 24 * 60 * 60 for item in headlines
+            0 <= now - item.timestamp <= 24 * 60 * 60
+            for item in primary_headlines
         )
         if news_status.startswith("Finnhub:") and not news_available:
             news_status = "Finnhub returned no fresh Forex headlines; new entries are blocked."
@@ -914,13 +2021,64 @@ class DeskAgentCoordinator:
             if position.magic == DESK_MAGIC
         )
 
+        # Realized performance drives the dynamic confluence threshold, the
+        # memory critic and the demo-forward governance gate. Previously all
+        # three were fed None/hardcoded values, so the desk could never adapt.
+        login = broker.account.login if broker.account is not None else None
+        recent_win_rate, recent_drawdown_r, closed_trades = self._recent_performance(login)
+        if self.demo_forward_enforced and can_open:
+            try:
+                gate = self.demo_forward_decision(
+                    equity=broker.account.equity if broker.account else 0.0,
+                    closed_trades=closed_trades,
+                    account_login=login,
+                    account_is_demo=bool(
+                        broker.account is not None and broker.account.is_demo
+                    ),
+                )
+                if gate is None:
+                    raise RuntimeError("demo-forward gate is unavailable")
+                if gate.phase != "demo-auto" or not gate.allowed:
+                    can_open = False
+                    bot_status += (
+                        f" Demo-forward gate ({gate.phase}): {gate.reason}"
+                    )
+            except Exception as error:
+                can_open = False
+                bot_status += (
+                    " Demo-forward gate could not be evaluated; entries halted "
+                    f"({type(error).__name__})."
+                )
+
+        # One assessment per cycle, not per pair. In enforce mode a decayed
+        # or unprovable edge blocks NEW ENTRIES only; exits, position
+        # management and every existing guard continue unchanged.
+        edge_assessment = self._edge_decay_check(account_login=login)
+        if edge_assessment is not None and edge_assessment.blocking:
+            bot_status += (
+                " Edge-decay demotion is active: new entries are halted until "
+                "a human reset; position management remains active."
+            )
+
         reports = []
         for pair in broker.pairs:
             trade_projection = None
-            trader_decision = None
             pair_agent = self.pair_agents.get(pair.requested_symbol)
             if pair_agent is None:
                 pair_agent = PairResearchAgent()
+
+            # Regime is classified BEFORE analysis so the opt-in regime map
+            # can constrain the strategy id handed to the pair agent. This is
+            # the same M5 snapshot used for the written thesis below.
+            m5_for_state = (
+                tuple(pair.candles_by_timeframe.get("M5", ())) or tuple(pair.candles)
+            )
+            recent = tuple(m5_for_state[-120:])
+            regime = classify_regime(
+                tuple(float(c.close) for c in recent),
+                tuple(float(c.high) for c in recent),
+                tuple(float(c.low) for c in recent),
+            )
             analysis = pair_agent.analyze(
                 pair.requested_symbol,
                 pair.candles,
@@ -931,6 +2089,12 @@ class DeskAgentCoordinator:
                 m5_candles=pair.candles_by_timeframe.get("M5", ()),
                 h4_candles=pair.candles_by_timeframe.get("H4", ()),
                 server_now=pair.server_time,
+                strategy_id=self.selected_strategy(
+                    pair.requested_symbol,
+                    account_login=login,
+                    is_live=bool(broker.account and broker.account.is_real),
+                    regime=regime.regime,
+                ),
             )
             # One-bar guard: entries are one-bar events. Once an order is
             # attempted on a closed M5 bar for a symbol, skip re-entry on
@@ -943,10 +2107,15 @@ class DeskAgentCoordinator:
             m5_candles = pair.candles_by_timeframe.get("M5", ())
             if m5_candles:
                 m5_close = m5_candles[-1].timestamp + 300
-                if (
-                    (pair.requested_symbol, m5_close) in self._orders_attempted_bars
-                    or self.order_state.has_order_attempt(pair.requested_symbol, m5_close)
-                ):
+                durable_attempt = False
+                if self.order_state is not None:
+                    try:
+                        durable_attempt = self.order_state.has_order_attempt(
+                            pair.requested_symbol, m5_close
+                        )
+                    except Exception:
+                        durable_attempt = False
+                if (pair.requested_symbol, m5_close) in self._orders_attempted_bars or durable_attempt:
                     analysis = PairAnalysis(
                         pair.requested_symbol,
                         "WAIT",
@@ -973,55 +2142,66 @@ class DeskAgentCoordinator:
             )
             simulation = self.scenario_agent.simulate(pair.candles, matched_news)
 
-            # Local LLM trader decision + advisory
-            trader_decision = None
-            llm_advisory = None
-            if self.local_llm_trader is not None and self.local_llm_trader.enabled and analysis.signal in {"BUY", "SELL"}:
-                try:
-                    trader_context = TraderContext(
-                        symbol=pair.requested_symbol,
-                        candles_by_timeframe=pair.candles_by_timeframe,
-                        positions=tuple(p for p in pair.positions if p.magic == DESK_MAGIC),
-                        account_equity=broker.account.equity,
-                        account_balance=broker.account.balance,
-                        spread_points=pair.spread,
-                        atr_points=analysis.atr,
-                        h1_bias="UP" if analysis.fast_sma and analysis.slow_sma and analysis.fast_sma > analysis.slow_sma else "DOWN",
-                        m15_bias="UP" if analysis.fast_sma and analysis.slow_sma and analysis.fast_sma > analysis.slow_sma else "DOWN",
-                        m5_crossover="UP",
-                        confluence_score=analysis.confluence_score,
-                        news_headlines=tuple(h.headline for h in matched_news),
-                        strategy_id=analysis.strategy_id,
-                        fast_sma_period=FAST_PERIOD,
-                        slow_sma_period=SLOW_PERIOD,
-                        stop_atr_multiplier=STOP_ATR_MULTIPLIER,
-                        max_open_positions=MAX_OPEN_DESK_POSITIONS,
-                        spread_max_atr_percent=15.0,
-                        confluence_threshold=0.50,
-                        min_confidence=50,
-                        risk_percent_per_trade=risk_percent,
+            # --- Professional market reasoning ---------------------------- #
+            # `regime` was classified before analysis (above). The written
+            # thesis with invalidation conditions, session liquidity and net
+            # currency exposure are computed from real candles here instead
+            # of hardcoded "UP"/"UNKNOWN" placeholders.
+            high_impact_events = tuple(
+                relevant_high_impact_events(
+                    pair.requested_symbol, calendar_events, now=now
+                )
+            )
+            thesis = build_thesis(
+                symbol=pair.requested_symbol,
+                direction=analysis.signal,
+                regime=regime,
+                stop_distance=analysis.stop_distance,
+                reward_risk=reward_risk,
+                confluence=analysis.confluence_score,
+                spread=pair.spread,
+                matched_news=tuple(item.headline for item in matched_news),
+                high_impact_event=bool(high_impact_events),
+                now=now,
+            )
+            # Reuse the cycle's single UTC instant. Session windows, the
+            # Friday early close and the durable per-setup counter must all
+            # agree on the same date even if a slow cycle crosses midnight.
+            session = session_state(utc_now.hour, utc_weekday=utc_now.weekday())
+            exposure = currency_exposure(
+                tuple(
+                    (
+                        str(getattr(position, "symbol", pair.symbol)),
+                        str(getattr(position, "side", "BUY")),
+                        float(getattr(position, "volume", 0.0) or 0.0),
                     )
-                    trader_decision = self.local_llm_trader.decide(trader_context)
-                except Exception:
-                    trader_decision = None
+                    for other in broker.pairs
+                    for position in other.positions
+                    if getattr(position, "magic", None) == DESK_MAGIC
+                )
+            )
 
-            # Local LLM shadow advisory (always runs for context)
-            try:
-                setup = {
-                    "symbol": pair.requested_symbol,
-                    "signal": analysis.signal,
-                    "strategy": analysis.strategy_id,
-                    "session": analysis.session,
-                    "regime": analysis.market_regime if hasattr(analysis, "market_regime") else "UNKNOWN",
-                    "confluence": analysis.confluence_score,
-                    "memory": "No comparable setups stored.",
-                    "deterministic_risk_veto": not challenge.approved,
-                    "research_summary": analysis.reason,
-                    "timeframe_context": "; ".join(analysis.timeframe_status),
-                }
-                llm_advisory = self.local_llm_reviewer.review(setup, purpose="setup")
-            except Exception:
-                llm_advisory = None
+            # Evaluate the deterministic journal-based memory critic before
+            # the entry gates so its result is available for this setup.
+            memory_review = None
+            if (
+                analysis.signal in {"BUY", "SELL"}
+                and login is not None
+                and login > 0
+            ):
+                try:
+                    memory_review = self.journal.review_trade_memory(
+                        account_login=login,
+                        symbol=pair.symbol,
+                        side=analysis.signal,
+                        strategy_id=analysis.strategy_id,
+                        strategy_version=STRATEGY_LIBRARY_VERSION,
+                        session=analysis.session,
+                        market_regime=regime.regime,
+                        high_impact_event=bool(high_impact_events),
+                    )
+                except (OSError, sqlite3.Error, ValueError, AttributeError):
+                    memory_review = None
 
             lot_preview = None
             lot_note = "Lot sizing unavailable until MT5 symbol specifications are loaded."
@@ -1033,15 +2213,32 @@ class DeskAgentCoordinator:
                     analysis.stop_distance,
                 )
 
+            # --- P1 risk guard (was instantiated but never called) --------- #
+            risk_check = None
+            if analysis.signal in {"BUY", "SELL"}:
+                try:
+                    risk_check = self._risk_guard.validate_entry(
+                        pair=pair,
+                        analysis=analysis,
+                        equity=broker.account.equity,
+                        free_margin=broker.account.free_margin,
+                        risk_percent=risk_percent,
+                        reward_risk=reward_risk,
+                        open_position_count=open_position_count,
+                    )
+                except (TypeError, ValueError, AttributeError):
+                    risk_check = None
+
             # Agent debate with dynamic confluence threshold
             agent_verdict = None
             if analysis.signal in {"BUY", "SELL"}:
                 try:
-                    # Compute dynamic confluence based on recent performance
-                    # Use a simple heuristic: if daily guard is near limit, tighten
+                    # Dynamic confluence is now driven by realized journal
+                    # performance instead of always receiving None (which made
+                    # the threshold a constant).
                     dynamic_min_confluence = compute_dynamic_confluence(
-                        recent_win_rate=None,  # Will be populated from trade history
-                        recent_drawdown_r=None,  # Will be populated from equity curve
+                        recent_win_rate=recent_win_rate,
+                        recent_drawdown_r=recent_drawdown_r,
                     )
                     agent_verdict = debate_signal(
                         analysis.signal,
@@ -1053,6 +2250,44 @@ class DeskAgentCoordinator:
                     )
                 except Exception:
                     agent_verdict = None
+
+            # --- Portfolio-level risk sizing -------------------------------- #
+            # Adjust per-trade risk based on portfolio VaR, correlation, and
+            # Kelly fraction. Never increases above base risk_percent.
+            portfolio_sizing_result = None
+            adjusted_risk_percent = risk_percent
+            if (
+                self.portfolio_sizing_enabled
+                and analysis.signal in {"BUY", "SELL"}
+                and challenge.approved
+            ):
+                adjusted_risk_percent, portfolio_sizing_result = (
+                    self._adjust_risk_for_portfolio(
+                        symbol=pair.requested_symbol,
+                        base_risk_percent=risk_percent,
+                        broker=broker,
+                        max_risk_percent=1.0,
+                    )
+                )
+
+            # --- Shared EA filters (opt-in, NEW ENTRIES only) --------------- #
+            # Consolidated policy check. Every input that cannot be proven is
+            # passed through as unknown and fails closed in the evaluator.
+            # The setup id is the GOVERNED runtime strategy, never a research
+            # hypothesis id from the per-symbol playbook.
+            shared_filter_reason = ""
+            if self.shared_filters_enabled and analysis.signal in {"BUY", "SELL"}:
+                shared_filter_reason = self._shared_filter_block_reason(
+                    utc_now=utc_now,
+                    account_login=login,
+                    symbol=pair.requested_symbol,
+                    setup_id=analysis.strategy_id,
+                    spread=pair.spread,
+                    atr=analysis.atr,
+                    atr_percentile=self._shared_filter_atr_percentile(pair),
+                    high_impact_event=bool(high_impact_events),
+                    risk_guard_allows_new_entries=can_open,
+                )
 
             action = risk_actions.get(pair.requested_symbol, "No action.")
             if analysis.signal in {"BUY", "SELL"} and not auto_demo_enabled and action == "No action.":
@@ -1113,6 +2348,23 @@ class DeskAgentCoordinator:
                         )
                     elif not can_open:
                         action = "BLOCKED: new entries are disabled by the account or risk guard."
+                    elif self.session_gate_enabled and not session.allows_new_entries:
+                        # NEW ENTRIES ONLY. Opposite-side closes above and
+                        # exit management elsewhere in the cycle still run.
+                        action = f"BLOCKED: session gate — {session.reason}"
+                    elif edge_assessment is not None and edge_assessment.blocking:
+                        # Sticky, human-resettable demotion. No automatic
+                        # recovery and no effect on open positions.
+                        action = (
+                            "BLOCKED: realized edge decay — "
+                            f"{edge_assessment.reason} "
+                            "Reset: run_edge_decay.py --reset "
+                            "--i-understand --by \"Risk Owner\"."
+                        )
+                    elif shared_filter_reason:
+                        # NEW ENTRIES ONLY: closes above and exit management
+                        # elsewhere in the cycle are unaffected.
+                        action = f"BLOCKED: shared filters — {shared_filter_reason}"
                     elif open_position_count >= MAX_OPEN_DESK_POSITIONS:
                         action = (
                             f"BLOCKED: the desk-wide limit of {MAX_OPEN_DESK_POSITIONS} "
@@ -1130,6 +2382,10 @@ class DeskAgentCoordinator:
                         )
                     elif lot_preview is None:
                         action = f"BLOCKED: {lot_note}"
+                    elif risk_check is not None and risk_check.blocked:
+                        action = f"BLOCKED: risk guard — {risk_check.reason}"
+                    elif memory_review is not None and memory_review.blocks_entry:
+                        action = f"BLOCKED: trade memory — {memory_review.message}"
                     elif self.portfolio_kill_switch.is_stopped(
                         self.journal, broker.account.login if broker.account else None
                     ):
@@ -1140,6 +2396,19 @@ class DeskAgentCoordinator:
                             f"{self.portfolio_kill_switch.status.loss_threshold}). "
                             "New entries are halted until the switch is manually reset."
                         )
+                    elif (shared_filter_block := self._record_shared_filter_attempt(
+                        utc_now=utc_now,
+                        account_login=login,
+                        symbol=pair.requested_symbol,
+                        setup_id=analysis.strategy_id,
+                    )):
+                        # Count the attempt only after EVERY other gate has
+                        # passed, immediately before submission. If the
+                        # durable counter cannot be written, block the order
+                        # rather than silently bypassing the daily cap. When
+                        # shared filters are disabled this returns "" and the
+                        # order path is completely unchanged.
+                        action = shared_filter_block
                     else:
                         existing_desk_positions = tuple(
                             position for candidate in broker.pairs
@@ -1163,151 +2432,163 @@ class DeskAgentCoordinator:
                             open_position_count=open_position_count,
                             correlated_position_count=correlated_count,
                         )
+                        # Durable, crash-safe one-bar dedup: record the
+                        # attempt BEFORE the broker call so a restart can
+                        # reconcile an ambiguous fill.
                         if risk_check.blocked:
                             action = "BLOCKED: " + risk_check.reason
                         elif m5_close is None:
                             action = "BLOCKED: completed M5 bar is unavailable; order state cannot be persisted."
+                        elif self.order_state is None:
+                            action = "BLOCKED: durable order state is unavailable; new entries are halted."
                         else:
-                            # LLM trader is advisory-only: its decision is logged for
-                            # context but deterministic rules own sizing and execution.
-                            # Use desk-default risk and reward/risk, never the LLM's.
-                            advisory_note = ""
-                            if trader_decision is not None and trader_decision.available:
-                                advisory_note = (
-                                    f" LLM advisory: {trader_decision.action} "
-                                    f"(conf {trader_decision.confidence}%) — "
-                                    f"{trader_decision.reasoning[:80]}"
-                                )
                             entry_price = pair.ask if analysis.signal == "BUY" else pair.bid
-                            assert entry_price is not None and analysis.stop_distance is not None
-                            stop_loss = entry_price - analysis.stop_distance if analysis.signal == "BUY" else entry_price + analysis.stop_distance
-                            take_profit = entry_price + analysis.stop_distance * reward_risk if analysis.signal == "BUY" else entry_price - analysis.stop_distance * reward_risk
-                            try:
-                                self.order_state.record_order_attempt(
-                                    symbol=pair.requested_symbol,
-                                    side=analysis.signal,
-                                    closed_bar_timestamp=m5_close,
-                                    volume=lot_preview,
-                                    stop_loss=stop_loss,
-                                    take_profit=take_profit,
-                                    order_type=analysis.signal,
-                                )
-                            except (OSError, sqlite3.Error, ValueError) as error:
-                                action = f"BLOCKED: durable order state could not be recorded ({error})."
+                            if entry_price is None or analysis.stop_distance is None:
+                                action = "BLOCKED: entry price or stop distance is unavailable."
                             else:
-                                action = self._place_order(
-                                    pair,
-                                    analysis,
-                                    broker.account,
-                                    risk_percent=risk_percent,
-                                    reward_risk=reward_risk,
-                                    allow_live_orders=allow_live_orders,
+                                stop_loss = (
+                                    entry_price - analysis.stop_distance
+                                    if analysis.signal == "BUY"
+                                    else entry_price + analysis.stop_distance
                                 )
-                                self._orders_attempted_bars.add(
-                                    (pair.requested_symbol, m5_close)
+                                take_profit = (
+                                    entry_price + analysis.stop_distance * reward_risk
+                                    if analysis.signal == "BUY"
+                                    else entry_price - analysis.stop_distance * reward_risk
                                 )
-                                ticket_match = re.search(r"\bticket\s+(\d+)", action, re.IGNORECASE)
-                                if ticket_match is not None and "filled" in action.lower():
+                                try:
+                                    self.order_state.record_order_attempt(
+                                        symbol=pair.requested_symbol,
+                                        side=analysis.signal,
+                                        closed_bar_timestamp=m5_close,
+                                        volume=float(lot_preview or 0.0),
+                                        stop_loss=stop_loss,
+                                        take_profit=take_profit,
+                                        order_type=analysis.signal,
+                                    )
+                                except (OSError, sqlite3.Error, ValueError) as error:
+                                    action = (
+                                        "BLOCKED: durable order state could not be recorded "
+                                        f"({error})."
+                                    )
+                                else:
+                                    self._orders_attempted_bars.add(
+                                        (pair.requested_symbol, m5_close)
+                                    )
+                                    action = self._place_order(
+                                        pair,
+                                        analysis,
+                                        broker.account,
+                                        risk_percent=adjusted_risk_percent,
+                                        reward_risk=reward_risk,
+                                        allow_live_orders=allow_live_orders,
+                                    )
+                        order_result = parse_gateway_result(action)
+                        if (
+                            self.order_state is not None
+                            and m5_close is not None
+                            and self.order_state.has_order_attempt(
+                                pair.requested_symbol, m5_close
+                            )
+                        ):
+                            try:
+                                if order_result.is_filled and order_result.ticket is not None:
                                     self.order_state.mark_order_filled(
                                         symbol=pair.requested_symbol,
                                         closed_bar_timestamp=m5_close,
-                                        broker_ticket=int(ticket_match.group(1)),
+                                        broker_ticket=order_result.ticket,
                                         magic_number=DESK_MAGIC,
                                         comment=action,
                                     )
-                                elif "blocked" in action.lower() or "rejected" in action.lower():
+                                elif order_result.is_blocked:
                                     self.order_state.mark_order_rejected(
                                         symbol=pair.requested_symbol,
                                         closed_bar_timestamp=m5_close,
-                                        reason=action,
+                                        reason=order_result.reason[:200],
                                     )
                                 else:
                                     self.order_state.mark_order_unknown(
                                         symbol=pair.requested_symbol,
                                         closed_bar_timestamp=m5_close,
-                                        reason=action,
+                                        reason=order_result.reason[:200],
                                     )
-                            if advisory_note:
-                                action += advisory_note
-                            if "filled;" in action:
-                                ticket_match = re.search(
-                                    r"\bfilled;\s*ticket\s+(\d+)",
-                                    action,
-                                    re.IGNORECASE,
+                            except (OSError, sqlite3.Error, ValueError) as error:
+                                action += (
+                                    " WARNING: broker result could not be persisted; "
+                                    f"reconciliation is required ({error})."
                                 )
-                                if ticket_match is None:
-                                    action += (
-                                        " Learning review warning: filled order ticket "
-                                        "could not be parsed, so entry context may not link."
+                        if order_result.is_filled and order_result.ticket is not None:
+                            context = {
+                                "strategy_version": STRATEGY_LIBRARY_VERSION,
+                                "strategy_id": analysis.strategy_id,
+                                "market_regime": regime.regime,
+                                "regime_bias": regime.bias,
+                                "session": session.session,
+                                "thesis": thesis.thesis,
+                                "invalidation": thesis.invalidation,
+                                "net_currency_exposure": exposure.net_currency_exposure,
+                                "signal": analysis.signal,
+                                "rationale": analysis.reason,
+                                "timeframes": analysis.timeframe_status,
+                                "challenge": challenge.verdict,
+                                "challenge_reasons": challenge.reasons,
+                                "risk_percent": risk_percent,
+                                "reward_risk": reward_risk,
+                                "stop_distance": analysis.stop_distance,
+                                "tick_size": pair.tick_size,
+                                "tick_value": pair.tick_value,
+                                "atr": analysis.atr,
+                                "spread": pair.spread,
+                                "matched_news": [
+                                    item.headline for item in matched_news
+                                ],
+                                "relevant_high_impact_events": [
+                                    event.event
+                                    for event in relevant_high_impact_events(
+                                        pair.requested_symbol,
+                                        calendar_events,
                                     )
-                                else:
-                                    context = {
-                                        "strategy_version": "mtf-h4-h1-m30-m15-m5-v2",
-                                        "signal": analysis.signal,
-                                        "rationale": analysis.reason,
-                                        "timeframes": analysis.timeframe_status,
-                                        "challenge": challenge.verdict,
-                                        "challenge_reasons": challenge.reasons,
-                                        "risk_percent": risk_percent,
-                                        "reward_risk": reward_risk,
-                                        "stop_distance": analysis.stop_distance,
-                                        "tick_size": pair.tick_size,
-                                        "tick_value": pair.tick_value,
-                                        "atr": analysis.atr,
-                                        "spread": pair.spread,
-                                        "matched_news": [
-                                            item.headline for item in matched_news
-                                        ],
-                                        "relevant_high_impact_events": [
-                                            event.event
-                                            for event in relevant_high_impact_events(
-                                                pair.requested_symbol,
-                                                calendar_events,
-                                            )
-                                        ],
-                                        "lot_preview": lot_preview,
-                                    }
-                                    try:
-                                        if broker.account.login is None:
-                                            raise ValueError(
-                                                "account login is unavailable for context attribution"
-                                            )
-                                        self.journal.record_trade_context(
-                                            account_login=broker.account.login,
-                                            order_ticket=int(ticket_match.group(1)),
-                                            symbol=pair.symbol,
-                                            side=analysis.signal,
-                                            context=context,
-                                        )
-                                    except (OSError, sqlite3.Error, ValueError) as error:
-                                        action += (
-                                            " Learning review warning: order was filled, "
-                                            f"but its decision context could not be saved ({error})."
-                                        )
-                                    # Generate trade projection for the filled order
-                                    try:
-                                        m5_candles = pair.candles_by_timeframe.get("M5", ())
-                                        ref_price = (
-                                            pair.ask
-                                            if analysis.signal == "BUY"
-                                            else pair.bid
-                                        )
-                                        if ref_price is not None and analysis.stop_distance is not None:
-                                            trade_projection = project_trade(
-                                                symbol=pair.requested_symbol,
-                                                side=analysis.signal,
-                                                strategy_id=analysis.strategy_id,
-                                                strategy_label=STRATEGY_LABELS.get(
-                                                    analysis.strategy_id, analysis.strategy_id
-                                                ),
-                                                entry_price=ref_price,
-                                                stop_distance=analysis.stop_distance,
-                                                reward_risk=reward_risk,
-                                                candles=m5_candles,
-                                                entry_time=int(time.time()),
-                                            )
-                                    except Exception:
-                                        trade_projection = None
+                                ],
+                                "lot_preview": lot_preview,
+                            }
+                            try:
+                                if broker.account.login is None:
+                                    raise ValueError(
+                                        "account login is unavailable for context attribution"
+                                    )
+                                self.journal.record_trade_context(
+                                    account_login=broker.account.login,
+                                    order_ticket=order_result.ticket,
+                                    symbol=pair.symbol,
+                                    side=analysis.signal,
+                                    context=context,
+                                )
+                            except (OSError, sqlite3.Error, ValueError) as error:
+                                action += (
+                                    " Learning review warning: order was filled, "
+                                    f"but its decision context could not be saved ({error})."
+                                )
+                            try:
+                                m5_candles = pair.candles_by_timeframe.get("M5", ())
+                                ref_price = (
+                                    pair.ask if analysis.signal == "BUY" else pair.bid
+                                )
+                                if ref_price is not None and analysis.stop_distance is not None:
+                                    trade_projection = project_trade(
+                                        symbol=pair.requested_symbol,
+                                        side=analysis.signal,
+                                        strategy_id=analysis.strategy_id,
+                                        strategy_label=STRATEGY_LABELS.get(
+                                            analysis.strategy_id, analysis.strategy_id
+                                        ),
+                                        entry_price=ref_price,
+                                        stop_distance=analysis.stop_distance,
+                                        reward_risk=reward_risk,
+                                        candles=m5_candles,
+                                        entry_time=int(time.time()),
+                                    )
+                            except Exception:
+                                trade_projection = None
                             open_position_count += 1
             if analysis.signal in {"BUY", "SELL"}:
                 self.journal.record_decision(
@@ -1321,7 +2602,9 @@ class DeskAgentCoordinator:
             # Per-cycle signal log: one row per symbol per cycle,
             # only when (signal, reason) changes for that symbol.
             signal = analysis.signal
-            reason = "; ".join(challenge.reasons) if challenge.reasons else ""
+            reason_parts = [analysis.reason]
+            reason_parts.extend(challenge.reasons)
+            reason = "; ".join(part for part in reason_parts if part)
             log_key = (signal, reason)
             previous = self._signal_log.get(pair.requested_symbol)
             if previous != log_key:
@@ -1344,11 +2627,11 @@ class DeskAgentCoordinator:
                     lot_preview=lot_preview,
                     lot_note=lot_note,
                     action=action,
-                    memory_review=None,
-                    trader_decision=trader_decision,
+                    memory_review=memory_review,
                     trade_projection=trade_projection,
-                    llm_advisory=llm_advisory,
                     agent_verdict=agent_verdict,
+                    portfolio_sizing=portfolio_sizing_result,
+                    edge_decay=edge_assessment,
                 )
             )
 
@@ -1431,13 +2714,72 @@ class DeskAgentCoordinator:
                 metrics=metrics,
                 actual_net_r=actual_net_r,
             )
+            self._record_learned_setup(candidate, metrics, actual_net_r)
             completed += metrics.status == "COMPLETE"
             unavailable += metrics.status == "UNAVAILABLE"
+        # The memory critic needs reflections to exist before it can veto a
+        # repeat setup; previously reflect_completed_trades had no callers.
+        try:
+            self.journal.reflect_completed_trades(account_login)
+            self.learned_setups.save()
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            pass
         partial = len(candidates) - completed - unavailable
         return (
             f"Tick-path review: {completed} complete, {partial} partial, "
             f"{unavailable} unavailable."
         )
+
+    def _record_learned_setup(self, candidate, metrics, actual_net_r) -> None:
+        """Persist a reviewed trade as a reusable learned setup.
+
+        This closes the learning loop: completed trades become comparable
+        setups that feed the memory critic on future entries.
+        """
+        if actual_net_r is None or not math.isfinite(float(actual_net_r)):
+            return
+        stop_distance = candidate.stop_distance or 0.0
+        direction = 1.0 if candidate.side == "BUY" else -1.0
+        entry = float(candidate.entry_price)
+        try:
+            review = SimpleNamespace(
+                symbol=candidate.symbol,
+                side=candidate.side,
+                strategy_id=BASELINE_STRATEGY,
+                strategy_label=STRATEGY_LABELS.get(
+                    BASELINE_STRATEGY, BASELINE_STRATEGY
+                ),
+                entry_price=entry,
+                stop_price=entry - direction * stop_distance,
+                target_price=entry + direction * stop_distance * 2.0,
+                actual_net_r=float(actual_net_r),
+                actual_outcome=(
+                    "WIN" if actual_net_r > 0
+                    else "LOSS" if actual_net_r < 0
+                    else "BREAKEVEN"
+                ),
+                mfe_r=getattr(metrics, "mfe_r", None),
+                mae_r=getattr(metrics, "mae_r", None),
+                time_in_trade_seconds=max(
+                    0,
+                    int(
+                        (candidate.closed_at_msc - candidate.opened_at_msc) / 1000
+                    ),
+                ),
+                challenge_verdict="REVIEWED_FROM_PATH",
+                should_have_been_blocked=False,
+                improvement_note=getattr(metrics, "message", "") or "",
+                lessons_learned=(
+                    f"Realized {float(actual_net_r):+.2f}R with "
+                    f"{metrics.status.lower()} tick-path coverage."
+                ),
+                alternative_exit_suggestions=(),
+            )
+            self.learned_setups = record_trade_as_learned_setup(
+                self.learned_setups, review=review, source="MT5_PATH_REVIEW"
+            )
+        except (OSError, ValueError, TypeError, AttributeError):
+            return
 
     def _close_position(
         self,

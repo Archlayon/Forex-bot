@@ -1293,11 +1293,67 @@ class DemoTradeJournal:
             average_net=float(row[4]),
         )
 
-    def consecutive_losses(self, account_login: int, limit: int = 3) -> int:
+    def latest_closed_position_cursor(
+        self, account_login: int
+    ) -> tuple[int, int] | None:
+        if account_login <= 0:
+            raise ValueError("A valid MT5 account login is required.")
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                WITH position_totals AS (
+                    SELECT position_id, symbol,
+                           SUM(pnl) AS net_pnl,
+                           SUM(CASE WHEN action = 'MT5 deal IN' THEN volume ELSE 0 END)
+                               AS entry_volume,
+                           SUM(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN volume ELSE 0 END) AS exit_volume,
+                           MAX(timestamp) AS closed_at
+                    FROM journal_events
+                    WHERE kind = 'deal'
+                      AND account_login = ?
+                      AND position_id IS NOT NULL
+                      AND position_id > 0
+                    GROUP BY position_id, symbol
+                    HAVING entry_volume > 0
+                       AND exit_volume >= entry_volume - 0.00000001
+                )
+                SELECT closed_at, position_id
+                FROM position_totals
+                ORDER BY closed_at DESC, position_id DESC
+                LIMIT 1
+                """,
+                (account_login,),
+            ).fetchone()
+        if row is None:
+            return None
+        return int(row[0]), int(row[1])
+
+    def consecutive_losses(
+        self,
+        account_login: int,
+        limit: int = 3,
+        *,
+        after_cursor: tuple[int, int] | None = None,
+    ) -> int:
         if account_login <= 0:
             raise ValueError("A valid MT5 account login is required.")
         if not 1 <= limit <= 100:
             raise ValueError("Loss-streak lookback must be between 1 and 100 positions.")
+        if after_cursor is not None and (
+            not isinstance(after_cursor, tuple)
+            or len(after_cursor) != 2
+            or any(
+                isinstance(value, bool) or not isinstance(value, int)
+                for value in after_cursor
+            )
+            or after_cursor[0] < 0
+            or after_cursor[1] <= 0
+        ):
+            raise ValueError("A valid closed-position cursor is required.")
+        after_closed_at = None if after_cursor is None else after_cursor[0]
+        after_position_id = None if after_cursor is None else after_cursor[1]
         with self._connect() as connection:
             rows = connection.execute(
                 """
@@ -1321,10 +1377,20 @@ class DemoTradeJournal:
                 )
                 SELECT net_pnl
                 FROM position_totals
+                WHERE ? IS NULL
+                   OR closed_at > ?
+                   OR (closed_at = ? AND position_id > ?)
                 ORDER BY closed_at DESC, position_id DESC
                 LIMIT ?
                 """,
-                (account_login, limit),
+                (
+                    account_login,
+                    after_closed_at,
+                    after_closed_at,
+                    after_closed_at,
+                    after_position_id,
+                    limit,
+                ),
             ).fetchall()
         streak = 0
         for (net_pnl,) in rows:

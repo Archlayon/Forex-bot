@@ -185,6 +185,7 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
             digits=5,
             trade_stops_level=1,
             point=0.00001,
+            trade_filling_mode=2,
         )
         position = SimpleNamespace(
             ticket=987,
@@ -230,7 +231,10 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
             ORDER_TYPE_SELL=1,
             POSITION_TYPE_BUY=0,
             ORDER_TIME_GTC=0,
+            ORDER_FILLING_FOK=0,
             ORDER_FILLING_IOC=1,
+            SYMBOL_FILLING_FOK=1,
+            SYMBOL_FILLING_IOC=2,
             TRADE_RETCODE_DONE=10009,
             order_check=mock.Mock(
                 return_value=SimpleNamespace(retcode=0, comment="Done")
@@ -388,6 +392,15 @@ class DemoOrderTestUiTests(unittest.TestCase):
         self.assertIsNone(self.desk.demo_order_test_symbol)
         self.assertIsNone(self.desk.demo_order_test_login)
         self.desk.start_button.configure.assert_called_with(state="normal")
+
+    def test_automation_waits_for_manual_strategy_evaluation_to_finish(self):
+        self.desk.strategy_sweep_busy = True
+
+        with mock.patch("native_desk.messagebox.showinfo") as showinfo:
+            self.desk.start_auto()
+
+        showinfo.assert_called_once()
+        self.assertIn("same MT5 connection", showinfo.call_args.args[1])
 
 
 if __name__ == "__main__":

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import bisect
-import json
 import logging
 import math
 import os
@@ -9,7 +8,6 @@ import queue
 import sqlite3
 import sys
 import threading
-import webbrowser
 
 if sys.platform == "win32":
     import tkinter as tk
@@ -39,7 +37,7 @@ from desk_agents import (
     relevant_high_impact_events,
 )
 from desk_backtest import BacktestCosts, BacktestTrade
-from desk_paths import APP_DATA_DIRECTORY
+from desk_paths import APP_DATA_DIRECTORY, HEARTBEAT_PATH, LOG_DIRECTORY
 from desk_runtime import (
     SYMBOLS,
     DeskAgentCoordinator,
@@ -48,21 +46,11 @@ from desk_runtime import (
     DeskPairQuote,
     StrategyLabResult,
     StrategySweepResult,
-    latest_completed_bar_timestamp,
 )
 from desk_strategy import STRATEGY_CANDIDATES, STRATEGY_LABELS
-from local_llm_advisor import (
-    DEFAULT_LOCAL_LLM_MODEL,
-    DEFAULT_LOCAL_LLM_URL,
-    LocalLLMReviewer,
-)
-from local_llm_trader import LLMTradeDecision, LocalLLMTrader, TraderContext
-from market_tracker_integration import (
-    MarketTrackerSnapshot,
-    fetch_currency_positioning,
-)
+from desk_supervision import CrashReporter, Heartbeat, configure_logging
 from mt5_demo import DESK_MAGIC, AccountSnapshot, PositionSnapshot
-from native_desk_theme import COLORS
+from native_desk_theme import COLORS, apply_ttk_styles, toggle_theme
 from native_desk_views import (
     build_daily_journal_page,
     build_learning_page,
@@ -74,12 +62,18 @@ from native_desk_views import (
 from telegram_alerts import send_telegram_status, validate_telegram_credentials
 
 POLL_SECONDS = 60
-KRONOS_SETTINGS_PATH = APP_DATA_DIRECTORY / "desk_settings.json"
 LOGGER = logging.getLogger(__name__)
 RUNTIME_LOG_PATH = APP_DATA_DIRECTORY.parent / "logs" / "native_desk_runtime.log"
 
 
 def _configure_runtime_logging() -> None:
+    # Structured JSONL logs (heartbeats, crashes, supervision events) live
+    # beside the existing human-readable runtime log. Failure here must never
+    # prevent the desk from starting.
+    try:
+        configure_logging(LOG_DIRECTORY)
+    except Exception as error:  # pragma: no cover - filesystem dependent
+        LOGGER.warning("Structured desk logging unavailable: %s", error)
     if any(isinstance(handler, RotatingFileHandler) for handler in LOGGER.handlers):
         return
     try:
@@ -107,27 +101,43 @@ def _configure_runtime_logging() -> None:
     LOGGER.propagate = False
 
 
+def build_supervision() -> tuple[Heartbeat, CrashReporter]:
+    """Create liveness + crash-reporting helpers for one desktop process."""
+    heartbeat = Heartbeat(
+        HEARTBEAT_PATH, stale_after_seconds=POLL_SECONDS * 3.0
+    )
+    reporter = CrashReporter(
+        bot_token=os.environ.get("FOREX_TELEGRAM_BOT_TOKEN", "").strip() or None,
+        chat_id=os.environ.get("FOREX_TELEGRAM_CHAT_ID", "").strip() or None,
+        enabled=os.environ.get("FOREX_SUPERVISION_ALERTS", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+    )
+    # Structured logging is already installed by _configure_runtime_logging;
+    # this call is idempotent and also covers direct NativeDesk construction.
+    try:
+        configure_logging(LOG_DIRECTORY)
+        reporter.install_excepthook()
+    except Exception as error:  # pragma: no cover - filesystem dependent
+        LOGGER.warning("Desk supervision partially unavailable: %s", error)
+    return heartbeat, reporter
+
+
 class NativeDesk:
-    def __init__(self, root: tk.Tk):
+    def __init__(
+        self,
+        root: tk.Tk,
+        *,
+        heartbeat: Heartbeat | None = None,
+        crash_reporter: CrashReporter | None = None,
+    ):
         self.root = root
+        self.heartbeat = heartbeat
+        self.crash_reporter = crash_reporter
         self.root.title("Trade Smart · Grow Steady")
         self.root.geometry("1220x780")
         self.root.minsize(900, 600)
         self.root.configure(bg=COLORS["background"])
-        self.kronos_enabled_var = tk.BooleanVar(value=False)
-        self.kronos_status = tk.StringVar(value="Kronos is disabled.")
-        kronos_enabled = self._load_kronos_setting()
-        self.kronos_enabled_var.set(kronos_enabled)
-        self.local_llm_enabled_var = tk.BooleanVar(value=False)
-        self.local_llm_url_var = tk.StringVar(value=DEFAULT_LOCAL_LLM_URL)
-        self.local_llm_model_var = tk.StringVar(value=DEFAULT_LOCAL_LLM_MODEL)
-        self.local_llm_status = tk.StringVar(value="Local LLM reviewer is disabled.")
-        self.local_llm_trader_enabled_var = tk.BooleanVar(value=False)
-        self.local_llm_trader_max_pos_var = tk.IntVar(value=3)
-        self.local_llm_trader_risk_var = tk.DoubleVar(value=0.25)
-        self.local_llm_trader_max_loss_var = tk.DoubleVar(value=5.0)
-        self.local_llm_trader_status = tk.StringVar(value="Local LLM trader is disabled.")
-        self.local_llm_trader_decision = tk.StringVar(value="No decision yet.")
+        self.position_action_status = tk.StringVar(value="No position action yet.")
         telegram_enabled, telegram_token, telegram_chat_id = (
             self._load_telegram_settings()
         )
@@ -141,46 +151,42 @@ class NativeDesk:
                 else "Telegram alerts are disabled."
             )
         )
-        local_llm_enabled, local_llm_url, local_llm_model = (
-            self._load_local_llm_settings()
-        )
-        self.local_llm_enabled_var.set(local_llm_enabled)
-        self.local_llm_url_var.set(local_llm_url)
-        self.local_llm_model_var.set(local_llm_model)
-        if not self.local_llm_status.get().startswith(
-            ("Could not", "Saved local LLM")
-        ):
-            self.local_llm_status.set(
-                "Enabled; model reviews run separately and cannot change trade decisions."
-                if local_llm_enabled
-                else "Local LLM reviewer is disabled."
-            )
-        trader_enabled, trader_max_pos, trader_risk, trader_max_loss = (
-            self._load_local_llm_trader_settings()
-        )
-        self.local_llm_trader_enabled_var.set(trader_enabled)
-        self.local_llm_trader_max_pos_var.set(trader_max_pos)
-        self.local_llm_trader_risk_var.set(trader_risk)
-        self.local_llm_trader_max_loss_var.set(trader_max_loss)
-        if kronos_enabled and not self.kronos_status.get().startswith("Could not"):
-            self.kronos_status.set(
-                "Enabled; forecasts run on manual refreshes while automation is stopped."
-            )
         self.coordinator = DeskAgentCoordinator(
-            enable_kronos=kronos_enabled,
-            local_llm_reviewer=LocalLLMReviewer(
-                enabled=local_llm_enabled,
-                base_url=local_llm_url,
-                model=local_llm_model,
-            ),
-            local_llm_trader=LocalLLMTrader(
-                enabled=trader_enabled,
-                base_url=local_llm_url,
-                model=local_llm_model,
-                max_positions=trader_max_pos,
-                risk_percent_per_trade=trader_risk,
-                max_daily_loss_percent=trader_max_loss,
-            ),
+            # The desktop app runs the offline deterministic news gate by
+            # default; the library/API default stays fail-closed "required".
+            news_gate_mode=os.environ.get("FOREX_NEWS_GATE_MODE", "deterministic"),
+            enable_exit_management=os.environ.get(
+                "FOREX_EXIT_MANAGEMENT", "1"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            enforce_demo_forward_gate=os.environ.get(
+                "FOREX_ENFORCE_DEMO_FORWARD", "1"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            # Optional research and sizing capabilities remain deterministic
+            # and subject to the same entry gates.
+            enable_portfolio_sizing=os.environ.get(
+                "FOREX_PORTFOLIO_SIZING", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            enable_multi_source_news=os.environ.get(
+                "FOREX_MULTI_SOURCE_NEWS", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            # Realized-edge monitoring and regime/session wiring. All opt-in;
+            # the edge gate defaults to review-only and never manages
+            # existing positions. See .env.example.
+            enable_edge_decay=os.environ.get(
+                "FOREX_EDGE_DECAY", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            edge_decay_mode=os.environ.get("FOREX_EDGE_DECAY_MODE", "review"),
+            enable_regime_strategy=os.environ.get(
+                "FOREX_REGIME_STRATEGY", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            enforce_session_gate=os.environ.get(
+                "FOREX_SESSION_GATE", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
+            # The shared filter gate blocks NEW ENTRIES only and fails closed
+            # on unreadable state. See .env.example.
+            enforce_shared_filters=os.environ.get(
+                "FOREX_SHARED_FILTERS", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"},
         )
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.worker: threading.Thread | None = None
@@ -217,14 +223,9 @@ class NativeDesk:
         self.strategy_sweep_busy = False
         self.strategy_lab_busy = False
         self.backtest_busy = False
-        self.learning_review_busy = False
-        self.diagnostic_busy = False
         self.background_tasks: dict[str, str] = {}
         self.background_task_issue = ""
         self.background_task_status = tk.StringVar(value="Background tasks idle.")
-        self.learning_llm_review_status = tk.StringVar(
-            value="Local model review has not been run."
-        )
         self.strategy_candidate_ids_by_label = {
             f"{STRATEGY_LABELS[strategy_id]} ({strategy_id})": strategy_id
             for strategy_id in STRATEGY_CANDIDATES
@@ -241,16 +242,17 @@ class NativeDesk:
         self.forward_test_status = tk.StringVar(
             value="Stopped. Forward testing is available on a verified MT5 demo account only."
         )
-        self.market_tracker_snapshot: MarketTrackerSnapshot | None = None
-        self.market_tracker_status = tk.StringVar(
-            value="Public CFTC positioning has not been loaded."
-        )
-        self.market_tracker_busy = False
         self.live_session_approved = False
         self.session_account_login: int | None = None
         self.session_trade_mode: int | None = None
+        self.demo_review_status = tk.StringVar(
+            value="No demo review session recorded for this account today."
+        )
         self.finnhub_key_var = tk.StringVar(value=self._load_finnhub_key())
         self.allow_live_var = tk.BooleanVar(value=False)
+        self.live_orders_allowed_by_config = os.environ.get(
+            "FOREX_ALLOW_LIVE", "0"
+        ).strip().lower() in {"1", "true", "yes", "on"}
         self.finnhub_test_status = tk.StringVar(
             value="Finnhub news and FinanceCalendar event feeds have not been tested."
         )
@@ -292,6 +294,7 @@ class NativeDesk:
         self.root.bind_all("<MouseWheel>", self._on_page_mousewheel, add="+")
         self._start_tray_icon()
         self.root.after(150, self._drain_events)
+        self.root.after(250, self._start_initial_refresh)
         self.root.protocol("WM_DELETE_WINDOW", self._minimize_to_tray)
 
     def _configure_theme(self) -> None:
@@ -309,24 +312,24 @@ class NativeDesk:
         style.configure("Card.TFrame", background=COLORS["panel"], relief="flat")
         style.configure("TLabel", background=COLORS["background"], foreground=COLORS["text"])
         style.configure("Muted.TLabel", foreground=COLORS["muted"])
-        style.configure("Title.TLabel", font=("Segoe UI", 19, "bold"), foreground="#f2f6fa")
+        style.configure("Title.TLabel", font=("Segoe UI", 19, "bold"), foreground=COLORS["title"])
         style.configure("Status.TLabel", font=("Segoe UI", 10, "bold"), foreground=COLORS["green"])
         style.configure("TButton", padding=(8, 5), background=COLORS["panel_alt"])
         style.configure(
             "Primary.TButton",
             padding=(8, 5),
-            background="#0f9f67",
-            foreground="#04140d",
+            background=COLORS["green_active"],
+            foreground=COLORS["background"],
             font=("Segoe UI", 9, "bold"),
         )
         style.map(
             "TButton",
-            background=[("active", "#173228"), ("disabled", COLORS["panel"])],
+            background=[("active", COLORS["panel"]), ("disabled", COLORS["panel_alt"])],
             foreground=[("disabled", COLORS["muted"])],
         )
         style.map(
             "Primary.TButton",
-            background=[("active", COLORS["green"]), ("disabled", COLORS["panel"])],
+            background=[("active", COLORS["green"]), ("disabled", COLORS["panel_alt"])],
         )
         style.configure(
             "Treeview",
@@ -339,10 +342,10 @@ class NativeDesk:
         style.configure(
             "Treeview.Heading",
             background=COLORS["panel_alt"],
-            foreground="#afc2d2",
+            foreground=COLORS["muted"],
             font=("Segoe UI", 9, "bold"),
         )
-        style.map("Treeview", background=[("selected", "#174b3a")])
+        style.map("Treeview", background=[("selected", COLORS["selection_bg"])])
 
     def _build_ui(self) -> None:
         self.root.geometry("1380x860")
@@ -350,33 +353,23 @@ class NativeDesk:
         self.root.grid_rowconfigure(0, weight=1)
         self.root.grid_columnconfigure(1, weight=1)
 
-        sidebar = tk.Frame(self.root, bg=COLORS["sidebar"], width=184)
+        sidebar = tk.Frame(self.root, bg=COLORS["sidebar"], width=56)
         sidebar.grid(row=0, column=0, sticky="ns")
         sidebar.grid_propagate(False)
         tk.Label(
             sidebar,
             text="↗",
-            justify="left",
             bg=COLORS["sidebar"],
             fg=COLORS["green"],
-            font=("Segoe UI", 36, "bold"),
-            padx=14,
-            pady=14,
-        ).pack(anchor="w")
-        tk.Label(
-            sidebar,
-            text="MARKETS · RISK · EXECUTION",
-            bg=COLORS["sidebar"],
-            fg=COLORS["muted"],
-            font=("Segoe UI", 7, "bold"),
-        ).pack(anchor="w", padx=14, pady=(0, 15))
+            font=("Segoe UI", 22, "bold"),
+            width=2,
+        ).pack(pady=(12, 10))
 
         nav_items = (
             ("⌂", "Dashboard", self._nav_dashboard),
             ("◈", "EA Manager", self._nav_agents),
             ("◌", "Simulation", self._nav_simulation),
             ("▣", "Strategy Lab", self._nav_strategy_lab),
-            ("◍", "Market Data", self._nav_market_data),
             ("◎", "Learning", self._nav_learning),
             ("▦", "Journal", self._nav_journal),
             ("▤", "Trade Monitor", self._nav_positions),
@@ -388,35 +381,49 @@ class NativeDesk:
             ("⌘", "Tools", self._nav_tools),
         )
         self.nav_buttons: dict[str, tk.Button] = {}
+        self._nav_tooltips: dict[str, str] = {}
+        self._current_page = "Dashboard"
         for icon, title, command in nav_items:
             button = tk.Button(
                 sidebar,
-                text=f"{icon}   {title}",
+                text=icon,
                 command=lambda name=title, action=command: self._navigate(name, action),
-                anchor="w",
-                padx=13,
-                pady=9,
+                width=2,
+                padx=0,
+                pady=8,
                 relief="flat",
                 bd=0,
                 bg=COLORS["sidebar"],
-                fg="#a6b5c3",
+                fg=COLORS["inactive_text"],
                 activebackground=COLORS["green_dim"],
                 activeforeground=COLORS["green"],
-                font=("Segoe UI", 9),
+                font=("Segoe UI", 16),
                 cursor="hand2",
             )
-            button.pack(fill="x", padx=6, pady=1)
+            button.pack(fill="x", padx=4, pady=2)
             self.nav_buttons[title] = button
-        tk.Label(
+            self._nav_tooltips[title] = title
+            self._bind_nav_tooltip(button, title)
+
+        # Theme toggle button at the bottom of the rail
+        self._theme_button = tk.Button(
             sidebar,
-            text="ORDER SAFEGUARDS\nOrders are checked against\nthe connected account",
-            bg="#0b271e",
-            fg=COLORS["green"],
-            justify="left",
-            font=("Segoe UI", 9, "bold"),
-            padx=12,
-            pady=12,
-        ).pack(side="bottom", fill="x", padx=8, pady=10)
+            text="◑",
+            command=self._toggle_theme,
+            width=2,
+            padx=0,
+            pady=8,
+            relief="flat",
+            bd=0,
+            bg=COLORS["sidebar"],
+            fg=COLORS["muted"],
+            activebackground=COLORS["panel_alt"],
+            activeforeground=COLORS["blue"],
+            font=("Segoe UI", 16),
+            cursor="hand2",
+        )
+        self._theme_button.pack(side="bottom", fill="x", padx=4, pady=4)
+        self._bind_nav_tooltip(self._theme_button, "Toggle light/dark")
 
         content = tk.Frame(self.root, bg=COLORS["background"])
         content.grid(row=0, column=1, sticky="nsew", padx=(0, 8))
@@ -481,6 +488,12 @@ class NativeDesk:
             command=self.toggle_live_ticker,
         )
         self.live_toggle_button.pack(side="left", padx=3)
+        self.settings_button = ttk.Button(
+            header_actions,
+            text="Settings",
+            command=self._nav_settings,
+        )
+        self.settings_button.pack(side="left", padx=3)
         self.live_status_label = tk.Label(
             header_actions,
             textvariable=self.live_ticker_var,
@@ -660,7 +673,7 @@ class NativeDesk:
         ).pack(side="left", padx=(7, 0))
         self.chart = tk.Canvas(
             chart_card,
-            bg="#080f16",
+            bg=COLORS["footer"],
             highlightthickness=0,
             height=270,
         )
@@ -833,6 +846,14 @@ class NativeDesk:
             text="Close All DESK",
             command=self._close_all_desk_positions,
         ).pack(side="left")
+        tk.Label(
+            position_buttons,
+            textvariable=self.position_action_status,
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            anchor="e",
+            justify="right",
+        ).pack(side="right", fill="x", expand=True, padx=(8, 0))
 
         performance_card = self._card(bottom, "PERFORMANCE OVERVIEW · 7D")
         bottom.add(performance_card, weight=2)
@@ -894,13 +915,13 @@ class NativeDesk:
         )
         self.page_container.grid_remove()
 
-        footer = tk.Frame(self.root, bg="#081820", height=28)
+        footer = tk.Frame(self.root, bg=COLORS["footer"], height=28)
         footer.grid(row=1, column=0, columnspan=2, sticky="ew")
         footer.grid_columnconfigure(1, weight=1)
         self.connection_status = tk.Label(
             footer,
             text="●  MT5 not connected",
-            bg="#081820",
+            bg=COLORS["footer"],
             fg=COLORS["muted"],
             font=("Segoe UI", 8, "bold"),
         )
@@ -908,7 +929,7 @@ class NativeDesk:
         self.footer_status = tk.Label(
             footer,
             text="Automation is opt-in  ·  Orders can lose money; risk controls cannot guarantee maximum loss",
-            bg="#081820",
+            bg=COLORS["footer"],
             fg=COLORS["muted"],
             font=("Segoe UI", 8),
         )
@@ -916,7 +937,7 @@ class NativeDesk:
         self.clock_label = tk.Label(
             footer,
             text="",
-            bg="#081820",
+            bg=COLORS["footer"],
             fg=COLORS["muted"],
             font=("Segoe UI", 8),
         )
@@ -943,11 +964,61 @@ class NativeDesk:
             ).pack(fill="x", padx=10, pady=(8, 5))
         return card
 
+    def _bind_nav_tooltip(self, widget: tk.Widget, text: str) -> None:
+        """Bind hover events to show a tooltip label for icon-only nav buttons."""
+        tooltip: list[tk.Label | None] = [None]
+
+        def on_enter(event: tk.Event) -> None:
+            tooltip[0] = tk.Label(
+                self.root,
+                text=text,
+                bg=COLORS["panel_alt"],
+                fg=COLORS["text"],
+                font=("Segoe UI", 9),
+                padx=8,
+                pady=4,
+                relief="solid",
+                bd=0,
+            )
+            x = widget.winfo_rootx() + widget.winfo_width() + 6
+            y = widget.winfo_rooty()
+            tooltip[0].place(x=x - self.root.winfo_rootx(), y=y - self.root.winfo_rooty(), anchor="w")
+
+        def on_leave(event: tk.Event) -> None:
+            if tooltip[0] is not None:
+                tooltip[0].destroy()
+                tooltip[0] = None
+
+        widget.bind("<Enter>", on_enter)
+        widget.bind("<Leave>", on_leave)
+
+    def _toggle_theme(self) -> None:
+        """Toggle between light and dark themes and refresh all widgets."""
+        new_theme = toggle_theme()
+        apply_ttk_styles(ttk.Style())
+        self.root.configure(bg=COLORS["background"])
+        # Refresh sidebar and nav buttons
+        if hasattr(self, "_theme_button"):
+            self._theme_button.configure(
+                text="☀" if new_theme == "light" else "◑",
+                bg=COLORS["sidebar"],
+            )
+        for name, button in self.nav_buttons.items():
+            is_active = getattr(self, "_current_page", "") == name
+            button.configure(
+                bg=COLORS["green_dim"] if is_active else COLORS["sidebar"],
+                fg=COLORS["green"] if is_active else COLORS["inactive_text"],
+                activebackground=COLORS["green_dim"],
+                activeforeground=COLORS["green"],
+            )
+        self.refresh()
+
     def _navigate(self, title: str, action) -> None:
+        self._current_page = title
         for name, button in self.nav_buttons.items():
             button.configure(
                 bg=COLORS["green_dim"] if name == title else COLORS["sidebar"],
-                fg=COLORS["green"] if name == title else "#a6b5c3",
+                fg=COLORS["green"] if name == title else COLORS["inactive_text"],
             )
         action()
 
@@ -962,9 +1033,6 @@ class NativeDesk:
 
     def _nav_strategy_lab(self) -> None:
         self._show_page("Strategy Lab")
-
-    def _nav_market_data(self) -> None:
-        self._show_page("Market Data")
 
     def _nav_learning(self) -> None:
         self._show_page("Learning")
@@ -1029,8 +1097,6 @@ class NativeDesk:
             self._build_simulation_page(page_content)
         elif title == "Strategy Lab":
             self._build_strategy_lab_page(page_content)
-        elif title == "Market Data":
-            self._build_market_data_page(page_content)
         elif title == "Learning":
             build_learning_page(self, page_content)
         elif title == "Journal":
@@ -1178,18 +1244,22 @@ class NativeDesk:
             else:
                 analysis = report.analysis
                 challenge = report.challenge
+                memory_message = (
+                    report.memory_review.message
+                    if report.memory_review is not None
+                    else "Not evaluated for this signal."
+                )
+                agent_message = (
+                    report.agent_verdict.rationale
+                    if report.agent_verdict is not None
+                    else "Not evaluated for this signal."
+                )
                 detail = (
                     f"Signal: {analysis.signal}   |   Review: {challenge.verdict}\n"
                     f"Timeframes: {' · '.join(analysis.timeframe_status) or 'Unavailable'}\n"
                     f"Research: {analysis.reason}\n"
-                    f"Memory critic: {report.memory_review.message}\n"
-                    f"Agent committee: {report.agent_verdict.rationale}\n"
-                    f"Local LLM shadow review: {report.llm_advisory.display_summary or report.llm_advisory.status}"
-                    + (
-                        f" | Cautions: {'; '.join(report.llm_advisory.cautions)}"
-                        if report.llm_advisory.cautions
-                        else ""
-                    )
+                    f"Memory critic: {memory_message}\n"
+                    f"Agent committee: {agent_message}\n"
                     + "\n"
                     f"Challenge: {'; '.join(challenge.reasons) or 'Checks passed.'}\n"
                     f"Action: {report.action}\n"
@@ -1321,11 +1391,9 @@ class NativeDesk:
                 analysis = report.analysis
                 snapshot = report.snapshot
                 tp = report.trade_projection
-                getattr(report, 'trader_decision', None)
                 challenge = report.challenge
                 agent_verdict = getattr(report, 'agent_verdict', None)
                 memory_review = getattr(report, 'memory_review', None)
-                llm_advisory = getattr(report, 'llm_advisory', None)
                 if analysis.signal == "BUY":
                     reference_price = snapshot.ask
                 elif analysis.signal == "SELL":
@@ -1407,12 +1475,6 @@ class NativeDesk:
                     f"Decision rationale: {analysis.reason}\n"
                     f"Memory critic: {getattr(memory_review, 'message', 'N/A')}\n"
                     f"Agent committee: {getattr(agent_verdict, 'rationale', 'N/A')[:80]}\n"
-                    f"Local LLM shadow review: {getattr(llm_advisory, 'display_summary', getattr(llm_advisory, 'status', 'N/A'))}"
-                    + (
-                        f" | Cautions: {'; '.join(getattr(llm_advisory, 'cautions', ()))}"
-                        if getattr(llm_advisory, 'cautions', None)
-                        else ""
-                    )
                     + "\n"
                     f"Timeframes: {' · '.join(analysis.timeframe_status) or 'Unavailable'}\n"
                     f"Decision checks: {'; '.join(challenge.reasons) or 'No blockers reported.'}\n"
@@ -1489,12 +1551,12 @@ class NativeDesk:
         target_y = canvas_height - (tp.reward_risk - min_r) / r_range * (canvas_height - 40) - 20
 
         # Draw horizontal reference lines
-        canvas.create_line(30, zero_y, canvas_width - 10, zero_y, fill="#3a3a3a", dash=(2, 2))
-        canvas.create_text(15, zero_y - 8, text="0R", fill=COLORS["muted"], font=("Segoo UI", 7), anchor="e")
+        canvas.create_line(30, zero_y, canvas_width - 10, zero_y, fill=COLORS["zero_line"], dash=(2, 2))
+        canvas.create_text(15, zero_y - 8, text="0R", fill=COLORS["muted"], font=("Segoe UI", 7), anchor="e")
         canvas.create_line(30, stop_y, canvas_width - 10, stop_y, fill=COLORS["red"], dash=(2, 2))
-        canvas.create_text(15, stop_y - 8, text="-1R (SL)", fill=COLORS["red"], font=("Segoo UI", 7), anchor="e")
+        canvas.create_text(15, stop_y - 8, text="-1R (SL)", fill=COLORS["red"], font=("Segoe UI", 7), anchor="e")
         canvas.create_line(30, target_y, canvas_width - 10, target_y, fill=COLORS["green"], dash=(2, 2))
-        canvas.create_text(15, target_y - 8, text=f"+{tp.reward_risk:g}R (TP)", fill=COLORS["green"], font=("Segoo UI", 7), anchor="e")
+        canvas.create_text(15, target_y - 8, text=f"+{tp.reward_risk:g}R (TP)", fill=COLORS["green"], font=("Segoe UI", 7), anchor="e")
 
         # Draw path
         points = []
@@ -1511,7 +1573,7 @@ class NativeDesk:
             entry_x - 4, zero_y - 4, entry_x + 4, zero_y + 4,
             fill=COLORS["yellow"], outline=COLORS["text"],
         )
-        canvas.create_text(entry_x, zero_y - 12, text="ENTRY", fill=COLORS["yellow"], font=("Segoo UI", 7), anchor="s")
+        canvas.create_text(entry_x, zero_y - 12, text="ENTRY", fill=COLORS["yellow"], font=("Segoe UI", 7), anchor="s")
 
         # Outcome label
         outcome_color = (
@@ -1572,7 +1634,7 @@ class NativeDesk:
                     setup.strategy_label,
                     setup.outcome,
                     f"{setup.actual_net_r:+.2f}R",
-                    f"{setup.projected_net_r:+.2f}R",
+                    "—",
                     (setup.improvement_note[:80] + "…") if len(setup.improvement_note) > 80 else setup.improvement_note,
                 )
             )
@@ -1661,7 +1723,7 @@ class NativeDesk:
                 "", "end", values=(
                     __import__("datetime").datetime.fromtimestamp(block.timestamp).strftime("%Y-%m-%d %H:%M"),
                     block.symbol,
-                    block.side,
+                    block.signal,
                     block.strategy_id,
                     block.blocked_by,
                     confl,
@@ -1836,7 +1898,7 @@ class NativeDesk:
         replay_card.pack(fill="both", expand=True, pady=(0, 6))
         self.strategy_replay = tk.Canvas(
             replay_card,
-            bg="#080f16",
+            bg=COLORS["footer"],
             highlightthickness=0,
             height=190,
         )
@@ -1956,73 +2018,6 @@ class NativeDesk:
         self._render_strategy_lab()
         self._render_strategy_selection()
 
-    def _build_market_data_page(self, parent: tk.Misc) -> None:
-        self._page_title(
-            parent,
-            "Market Data · CFTC positioning",
-            "Read-only weekly currency-futures positioning via LuxAlgo Market Trackers public dumps.",
-        )
-        toolbar = tk.Frame(parent, bg=COLORS["background"])
-        toolbar.pack(fill="x", pady=(0, 7))
-        ttk.Button(
-            toolbar,
-            text="Refresh public data",
-            command=self._load_market_tracker_data,
-        ).pack(side="left")
-        tk.Label(
-            toolbar,
-            textvariable=self.market_tracker_status,
-            bg=COLORS["background"],
-            fg=COLORS["muted"],
-            anchor="e",
-        ).pack(side="right", fill="x", expand=True, padx=(8, 0))
-        warning = self._card(parent, "CONTEXT ONLY · NOT A TRADE SIGNAL")
-        warning.pack(fill="x", pady=(0, 7))
-        tk.Label(
-            warning,
-            text=(
-                "CFTC futures positioning is weekly and may lag spot FX. These figures are "
-                "research context only; they never authorize, size, or block an order."
-            ),
-            bg=COLORS["panel"],
-            fg=COLORS["yellow"],
-            justify="left",
-            anchor="w",
-            wraplength=1050,
-        ).pack(fill="x", padx=10, pady=(3, 8))
-        card = self._card(parent, "LATEST AVAILABLE CURRENCY FUTURES")
-        card.pack(fill="both", expand=True)
-        self.market_tracker_table = ttk.Treeview(
-            card,
-            columns=("date", "currency", "net", "long", "short", "oi_pct", "market"),
-            show="headings",
-            height=14,
-        )
-        for key, title, width in (
-            ("date", "Report date", 105),
-            ("currency", "Currency", 75),
-            ("net", "Non-commercial net", 125),
-            ("long", "Long", 95),
-            ("short", "Short", 95),
-            ("oi_pct", "Net · % OI", 90),
-            ("market", "CFTC market", 400),
-        ):
-            self.market_tracker_table.heading(key, text=title)
-            self.market_tracker_table.column(key, width=width, minwidth=55, anchor="center")
-        self.market_tracker_table.pack(fill="both", expand=True, padx=7, pady=(0, 5))
-        self.market_tracker_table.bind(
-            "<Double-1>", lambda _event: self._open_selected_market_source()
-        )
-        tk.Label(
-            card,
-            text="Double-click a row to open its published CFTC source record.",
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            anchor="w",
-            font=("Segoe UI", 8),
-        ).pack(fill="x", padx=9, pady=(0, 7))
-        self._render_market_tracker_data()
-
     def _strategy_sweep_settings(self) -> tuple[int, float, float, float, BacktestCosts]:
         bars = int(self.backtest_bars.get())
         if not 1_000 <= bars <= 100_000:
@@ -2046,6 +2041,14 @@ class NativeDesk:
         return bars, reward_risk, starting_equity, risk_percent, costs
 
     def _start_strategy_sweep(self) -> None:
+        if not self.stop_event.is_set():
+            messagebox.showinfo(
+                "Stop automation first",
+                "Stop automation before running a historical strategy evaluation. "
+                "It uses the same MT5 connection as trading.",
+                parent=self.root,
+            )
+            return
         if self.strategy_sweep_busy:
             messagebox.showinfo(
                 "Candidate evaluation unavailable",
@@ -2086,7 +2089,6 @@ class NativeDesk:
         *,
         account_login: int | None = None,
         auto_select_demo: bool = False,
-        allow_llm_review: bool = True,
     ) -> None:
         if self.strategy_sweep_busy:
             return
@@ -2104,8 +2106,8 @@ class NativeDesk:
         )
         self.strategy_sweep_status.set(
             f"Comparing {len(STRATEGY_CANDIDATES)} fixed candidates for "
-            f"{', '.join(symbols)} alongside other desk tasks. {selection_note} "
-            "This read-only process sends no orders."
+            f"{', '.join(symbols)} in the background. {selection_note} "
+            "This read-only process sends no orders. Wait for it to finish before starting automation."
         )
 
         def work() -> None:
@@ -2123,7 +2125,6 @@ class NativeDesk:
                             risk_percent=risk_percent,
                             account_login=account_login,
                             auto_select_demo=auto_select_demo,
-                            allow_llm_review=allow_llm_review,
                         )
                     )
                 except Exception as error:
@@ -2777,82 +2778,6 @@ class NativeDesk:
         else:
             self.start_auto(demo_forward_test=True)
 
-    def _load_market_tracker_data(self) -> None:
-        if self.market_tracker_busy:
-            return
-        self.market_tracker_busy = True
-        self._mark_background_task_started("market_data", "Market-data research")
-        self.market_tracker_status.set("Fetching the public manifest and latest CFTC delta…")
-
-        def work() -> None:
-            try:
-                snapshot = fetch_currency_positioning()
-            except Exception as error:
-                self.events.put(("market_tracker_error", error))
-            else:
-                self.events.put(("market_tracker", snapshot))
-
-        try:
-            threading.Thread(
-                target=work,
-                name="market-trackers-read",
-                daemon=True,
-            ).start()
-        except RuntimeError as error:
-            self.market_tracker_busy = False
-            self._mark_background_task_finished("market_data", error)
-            self.market_tracker_status.set(f"Market data task could not start: {error}")
-
-    def _render_market_tracker_data(self) -> None:
-        if not hasattr(self, "market_tracker_table"):
-            return
-        for item in self.market_tracker_table.get_children():
-            self.market_tracker_table.delete(item)
-        snapshot = self.market_tracker_snapshot
-        if snapshot is None:
-            return
-        self.market_tracker_sources: dict[str, str] = {}
-        for index, row in enumerate(snapshot.positions):
-            item_id = f"cot-{index}"
-            self.market_tracker_sources[item_id] = row.source_url
-            self.market_tracker_table.insert(
-                "",
-                "end",
-                iid=item_id,
-                values=(
-                    row.report_date,
-                    row.currency,
-                    f"{row.net_position:+,}",
-                    f"{row.noncommercial_long:,}",
-                    f"{row.noncommercial_short:,}",
-                    f"{row.net_percent_open_interest:+.2f}%",
-                    row.market_name,
-                ),
-            )
-        date = max((row.report_date for row in snapshot.positions), default="unknown")
-        freshness = " · marked stale by publisher" if snapshot.stale else ""
-        if snapshot.positions:
-            self.market_tracker_status.set(
-                f"{len(snapshot.positions)} currency contracts · latest report {date} · "
-                f"{snapshot.dataset_rows:,} dataset rows{freshness} · generated {snapshot.generated_at}"
-            )
-        else:
-            freshness = "stale" if snapshot.stale else "current"
-            self.market_tracker_status.set(
-                f"Publisher reports no COT rows ({freshness}) · "
-                f"generated {snapshot.generated_at}."
-            )
-
-    def _open_selected_market_source(self) -> None:
-        if not hasattr(self, "market_tracker_table"):
-            return
-        selected = self.market_tracker_table.selection()
-        if not selected:
-            return
-        source_url = getattr(self, "market_tracker_sources", {}).get(selected[0], "")
-        if source_url:
-            webbrowser.open(source_url)
-
     def _build_account_page(self, parent: tk.Misc) -> None:
         self._page_title(parent, "Account Info", "Live account metrics from the connected MetaTrader 5 terminal.")
         ttk.Button(parent, text="Refresh account", command=self.refresh).pack(anchor="w", pady=(0, 8))
@@ -2892,179 +2817,8 @@ class NativeDesk:
         self._page_title(
             parent,
             "Settings",
-            "Research options, local news access, shadow AI review, and order authorization.",
+            "News access, alerts, and order authorization.",
         )
-        kronos_card = self._card(parent, "KRONOS · RESEARCH-ONLY FORECAST")
-        kronos_card.pack(fill="x", pady=(0, 10))
-        ttk.Checkbutton(
-            kronos_card,
-            text="Enable experimental next-hour close forecast",
-            variable=self.kronos_enabled_var,
-            command=self._on_kronos_setting_change,
-        ).pack(anchor="w", padx=12, pady=(5, 6))
-        tk.Label(
-            kronos_card,
-            text=(
-                "When enabled, Kronos adds an estimate to BUY/SELL research notes after refresh. "
-                "Forecasts are skipped while automation is running so model loading cannot delay "
-                "orders. It does not change signals, order approval, or risk controls. Install "
-                "requirements-kronos.txt first; initial use downloads model files from Hugging Face."
-            ),
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            justify="left",
-            wraplength=850,
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=12, pady=(0, 6))
-        tk.Label(
-            kronos_card,
-            textvariable=self.kronos_status,
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            justify="left",
-            anchor="w",
-            wraplength=850,
-            font=("Segoe UI", 9),
-        ).pack(fill="x", padx=12, pady=(0, 9))
-
-        local_llm_card = self._card(parent, "LOCAL LLM · SHADOW REVIEW ONLY")
-        local_llm_card.pack(fill="x", pady=(0, 10))
-        ttk.Checkbutton(
-            local_llm_card,
-            text="Enable optional Ollama review for directional setups",
-            variable=self.local_llm_enabled_var,
-        ).pack(anchor="w", padx=12, pady=(5, 6))
-        tk.Label(
-            local_llm_card,
-            text=(
-                "Install Ollama and pull the selected model first (default: "
-                "`ollama pull qwen2.5:3b`). Only a whitelisted setup summary is sent "
-                "to this computer's loopback endpoint. The model cannot approve trades "
-                "or affect orders. Setup reviews stay off during active automation; "
-                "learning reviews and issue diagnostics use separate background tasks. "
-                "The model cannot edit code or settings, and deterministic rules remain authoritative."
-            ),
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            justify="left",
-            wraplength=850,
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=12, pady=(0, 6))
-        local_llm_row = tk.Frame(local_llm_card, bg=COLORS["panel"])
-        local_llm_row.pack(fill="x", padx=12, pady=(0, 6))
-        ttk.Label(local_llm_row, text="Loopback URL").pack(side="left")
-        ttk.Entry(
-            local_llm_row,
-            textvariable=self.local_llm_url_var,
-            width=34,
-        ).pack(side="left", padx=(5, 14))
-        ttk.Label(local_llm_row, text="Model").pack(side="left")
-        ttk.Entry(
-            local_llm_row,
-            textvariable=self.local_llm_model_var,
-            width=24,
-        ).pack(side="left", padx=5)
-        ttk.Button(
-            local_llm_card,
-            text="Save local LLM settings",
-            command=self._save_local_llm_settings,
-        ).pack(anchor="w", padx=12, pady=(0, 6))
-        tk.Label(
-            local_llm_card,
-            textvariable=self.local_llm_status,
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            justify="left",
-            anchor="w",
-            wraplength=850,
-            font=("Segoe UI", 9),
-        ).pack(fill="x", padx=12, pady=(0, 9))
-
-        trader_card = self._card(parent, "LOCAL LLM TRADER · ACTIVE TRADE MANAGEMENT")
-        trader_card.pack(fill="x", pady=(0, 10))
-        ttk.Checkbutton(
-            trader_card,
-            text="Enable local Ollama trader (can suggest or auto-execute trades)",
-            variable=self.local_llm_trader_enabled_var,
-        ).pack(anchor="w", padx=12, pady=(5, 3))
-        tk.Label(
-            trader_card,
-            text=(
-                "The local model reads multi-timeframe candles, open positions, "
-                "account equity, spread, and recent news, then returns a decision: "
-                "BUY, SELL, WAIT, FLATTEN, or REDUCE. Advisory-only: the model "
-                "suggests; deterministic rules own sizing and execution. "
-                "Deterministic spread, calendar, and news checks still gate every order."
-            ),
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            justify="left",
-            wraplength=850,
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=12, pady=(0, 6))
-        trader_row1 = tk.Frame(trader_card, bg=COLORS["panel"])
-        trader_row1.pack(fill="x", padx=12, pady=(0, 3))
-        ttk.Label(trader_row1, text="Max positions").pack(side="left")
-        ttk.Spinbox(
-            trader_row1,
-            from_=1,
-            to=10,
-            width=5,
-            textvariable=self.local_llm_trader_max_pos_var,
-        ).pack(side="left", padx=(5, 14))
-        ttk.Label(trader_row1, text="Risk per trade %").pack(side="left")
-        ttk.Spinbox(
-            trader_row1,
-            from_=0.01,
-            to=2.0,
-            increment=0.01,
-            width=6,
-            textvariable=self.local_llm_trader_risk_var,
-            format="%.2f",
-        ).pack(side="left", padx=(5, 14))
-        ttk.Label(trader_row1, text="Max daily loss %").pack(side="left")
-        ttk.Spinbox(
-            trader_row1,
-            from_=1.0,
-            to=50.0,
-            increment=0.5,
-            width=6,
-            textvariable=self.local_llm_trader_max_loss_var,
-            format="%.1f",
-        ).pack(side="left", padx=5)
-        trader_row2 = tk.Frame(trader_card, bg=COLORS["panel"])
-        trader_row2.pack(fill="x", padx=12, pady=(3, 6))
-        ttk.Button(
-            trader_row2,
-            text="Save local LLM trader settings",
-            command=self._save_local_llm_trader_settings,
-        ).pack(side="left")
-        ttk.Button(
-            trader_row2,
-            text="Request decision now",
-            command=self._request_trader_decision,
-        ).pack(side="left", padx=8)
-        tk.Label(
-            trader_card,
-            textvariable=self.local_llm_trader_status,
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            justify="left",
-            anchor="w",
-            wraplength=850,
-            font=("Segoe UI", 9),
-        ).pack(fill="x", padx=12, pady=(0, 3))
-        tk.Label(
-            trader_card,
-            textvariable=self.local_llm_trader_decision,
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            justify="left",
-            anchor="w",
-            wraplength=850,
-            font=("Segoe UI", 9, "bold"),
-        ).pack(fill="x", padx=12, pady=(0, 9))
-
         card = self._card(parent, "FINNHUB NEWS · FINANCECALENDAR EVENTS")
         card.pack(fill="x", pady=(0, 10))
         tk.Label(
@@ -3159,6 +2913,37 @@ class NativeDesk:
         )
         self.telegram_status_label.pack(fill="x", padx=12, pady=(0, 9))
 
+        review_card = self._card(parent, "DEMO FORWARD REVIEW")
+        review_card.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            review_card,
+            text=(
+                "The demo gate requires five review sessions, each recorded on a "
+                "different UTC day, before automatic demo entries are enabled. "
+                "Complete a review with automation stopped and MT5 connected to "
+                "the demo account you intend to use."
+            ),
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            justify="left",
+            wraplength=850,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", padx=12, pady=(6, 4))
+        tk.Label(
+            review_card,
+            textvariable=self.demo_review_status,
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            anchor="w",
+            wraplength=850,
+            font=("Segoe UI", 9),
+        ).pack(fill="x", padx=12, pady=(0, 5))
+        ttk.Button(
+            review_card,
+            text="Record today's demo review",
+            command=self._record_demo_review_session,
+        ).pack(anchor="w", padx=12, pady=(0, 9))
+
         live_card = self._card(parent, "ORDER AUTHORIZATION")
         live_card.pack(fill="x")
         ttk.Checkbutton(
@@ -3178,395 +2963,54 @@ class NativeDesk:
             font=("Segoe UI", 9),
         ).pack(anchor="w", padx=12, pady=(0, 10))
 
-    def _load_kronos_setting(self) -> bool:
-        try:
-            settings = json.loads(KRONOS_SETTINGS_PATH.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return False
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            self.kronos_status.set(f"Could not load saved Kronos setting; it remains off: {error}")
-            return False
-        if not isinstance(settings, dict):
-            self.kronos_status.set("Saved settings have an invalid format; Kronos remains off.")
-            return False
-        return settings.get("kronos_enabled") is True
-
-    def _on_kronos_setting_change(self) -> None:
-        enabled = self.kronos_enabled_var.get()
-        try:
-            settings: dict[str, object] = {}
-            try:
-                loaded = json.loads(KRONOS_SETTINGS_PATH.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                loaded = {}
-            if not isinstance(loaded, dict):
-                raise ValueError("Saved settings have an invalid format.")
-            settings.update(loaded)
-            settings["kronos_enabled"] = enabled
-            KRONOS_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            temporary_path = KRONOS_SETTINGS_PATH.with_suffix(".tmp")
-            temporary_path.write_text(
-                json.dumps(settings, indent=2),
-                encoding="utf-8",
-            )
-            temporary_path.replace(KRONOS_SETTINGS_PATH)
-        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
-            self.kronos_enabled_var.set(not enabled)
-            self.kronos_status.set(f"Could not save Kronos setting: {error}")
-            return
-
-        self.coordinator.kronos_enabled = enabled
-        self.kronos_status.set(
-            "Enabled; forecasts run on manual refreshes while automation is stopped."
-            if enabled
-            else "Disabled. This preference is saved on this computer."
-        )
-
-    def _load_local_llm_settings(self) -> tuple[bool, str, str]:
-        try:
-            settings = json.loads(KRONOS_SETTINGS_PATH.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return False, DEFAULT_LOCAL_LLM_URL, DEFAULT_LOCAL_LLM_MODEL
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            self.local_llm_status.set(
-                f"Could not load local LLM settings; reviewer remains off: {error}"
-            )
-            return False, DEFAULT_LOCAL_LLM_URL, DEFAULT_LOCAL_LLM_MODEL
-        if not isinstance(settings, dict):
-            self.local_llm_status.set(
-                "Saved settings have an invalid format; local LLM remains off."
-            )
-            return False, DEFAULT_LOCAL_LLM_URL, DEFAULT_LOCAL_LLM_MODEL
-        enabled = settings.get("local_llm_enabled") is True
-        endpoint = settings.get("local_llm_url", DEFAULT_LOCAL_LLM_URL)
-        model = settings.get("local_llm_model", DEFAULT_LOCAL_LLM_MODEL)
-        if (
-            not isinstance(endpoint, str)
-            or not LocalLLMReviewer._is_loopback_url(endpoint)
-            or not isinstance(model, str)
-            or not model.strip()
-            or len(model) > 120
-        ):
-            self.local_llm_status.set(
-                "Saved local LLM configuration is invalid; reviewer remains off."
-            )
-            return False, DEFAULT_LOCAL_LLM_URL, DEFAULT_LOCAL_LLM_MODEL
-        return enabled, endpoint, model
-
-    def _save_local_llm_settings(self) -> None:
-        enabled = self.local_llm_enabled_var.get()
-        endpoint = self.local_llm_url_var.get().strip()
-        model = self.local_llm_model_var.get().strip()
-        if not LocalLLMReviewer._is_loopback_url(endpoint):
-            self.local_llm_status.set(
-                "Settings not saved: endpoint must use HTTP on localhost or a loopback IP."
-            )
-            return
-        if not model or len(model) > 120:
-            self.local_llm_status.set(
-                "Settings not saved: model name must be 1-120 characters."
-            )
-            return
-        try:
-            try:
-                loaded = json.loads(KRONOS_SETTINGS_PATH.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                loaded = {}
-            if not isinstance(loaded, dict):
-                raise ValueError("Saved settings have an invalid format.")
-            settings = dict(loaded)
-            settings.update(
-                {
-                    "local_llm_enabled": enabled,
-                    "local_llm_url": endpoint,
-                    "local_llm_model": model,
-                }
-            )
-            KRONOS_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            temporary_path = KRONOS_SETTINGS_PATH.with_suffix(".tmp")
-            temporary_path.write_text(
-                json.dumps(settings, indent=2),
-                encoding="utf-8",
-            )
-            temporary_path.replace(KRONOS_SETTINGS_PATH)
-        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
-            self.local_llm_status.set(f"Could not save local LLM settings: {error}")
-            return
-
-        self.coordinator.local_llm_reviewer = LocalLLMReviewer(
-            enabled=enabled,
-            base_url=endpoint,
-            model=model,
-        )
-        self.local_llm_status.set(
-            f"{'Enabled' if enabled else 'Disabled'}; model commentary is advisory only "
-            "and runs in a separate background task. It cannot change code, risk settings, "
-            "or trade decisions."
-        )
-
-    def _load_local_llm_trader_settings(
-        self,
-    ) -> tuple[bool, bool, int, float, float]:
-        try:
-            settings = json.loads(KRONOS_SETTINGS_PATH.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return False, False, 3, 0.25, 5.0
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            self.local_llm_trader_status.set(
-                f"Could not load local LLM trader settings; trader remains off: {error}"
-            )
-            return False, False, 3, 0.25, 5.0
-        if not isinstance(settings, dict):
-            self.local_llm_trader_status.set(
-                "Saved settings have an invalid format; local LLM trader remains off."
-            )
-            return False, False, 3, 0.25, 5.0
-        enabled = settings.get("local_llm_trader_enabled") is True
-        max_pos = settings.get("local_llm_trader_max_positions", 3)
-        risk = settings.get("local_llm_trader_risk_percent", 0.25)
-        max_loss = settings.get("local_llm_trader_max_daily_loss", 5.0)
-        if not isinstance(max_pos, int) or not (1 <= max_pos <= 10):
-            max_pos = 3
-        if not isinstance(risk, (int, float)) or not (0.01 <= float(risk) <= 2.0):
-            risk = 0.25
-        if not isinstance(max_loss, (int, float)) or not (1.0 <= float(max_loss) <= 50.0):
-            max_loss = 5.0
-        return enabled, max_pos, float(risk), float(max_loss)
-
-    def _save_local_llm_trader_settings(self) -> None:
-        enabled = self.local_llm_trader_enabled_var.get()
-        max_pos = self.local_llm_trader_max_pos_var.get()
-        risk = self.local_llm_trader_risk_var.get()
-        max_loss = self.local_llm_trader_max_loss_var.get()
-        if not (1 <= max_pos <= 10):
-            self.local_llm_trader_status.set(
-                "Settings not saved: max positions must be between 1 and 10."
-            )
-            return
-        if not (0.01 <= risk <= 2.0):
-            self.local_llm_trader_status.set(
-                "Settings not saved: risk per trade must be between 0.01% and 2.0%."
-            )
-            return
-        if not (1.0 <= max_loss <= 50.0):
-            self.local_llm_trader_status.set(
-                "Settings not saved: max daily loss must be between 1.0% and 50.0%."
-            )
-            return
-        try:
-            try:
-                loaded = json.loads(KRONOS_SETTINGS_PATH.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                loaded = {}
-            if not isinstance(loaded, dict):
-                raise ValueError("Saved settings have an invalid format.")
-            settings = dict(loaded)
-            settings.update(
-                {
-                    "local_llm_trader_enabled": enabled,
-                    "local_llm_trader_max_positions": max_pos,
-                    "local_llm_trader_risk_percent": risk,
-                    "local_llm_trader_max_daily_loss": max_loss,
-                }
-            )
-            KRONOS_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            temporary_path = KRONOS_SETTINGS_PATH.with_suffix(".tmp")
-            temporary_path.write_text(
-                json.dumps(settings, indent=2),
-                encoding="utf-8",
-            )
-            temporary_path.replace(KRONOS_SETTINGS_PATH)
-        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
-            self.local_llm_trader_status.set(
-                f"Could not save local LLM trader settings: {error}"
-            )
-            return
-
-        self.coordinator.local_llm_trader = LocalLLMTrader(
-            enabled=enabled,
-            base_url=self.local_llm_url_var.get().strip(),
-            model=self.local_llm_model_var.get().strip(),
-            auto_execute=enabled,
-            max_positions=max_pos,
-            risk_percent_per_trade=risk,
-            max_daily_loss_percent=max_loss,
-        )
-        self.local_llm_trader_status.set(
-            f"{'Enabled' if enabled else 'Disabled'}; "
-            f"{'Auto-execute' if enabled else 'Advisory-only'} mode. "
-            "The local model can suggest or execute trades within your risk limits. "
-            "Deterministic spread, calendar, and news checks still gate every order."
-        )
-
-    def _request_trader_decision(self) -> None:
-        if self.cycle_busy:
-            self.local_llm_trader_decision.set(
-                "Desk is busy running a cycle; please wait and try again."
-            )
-            return
-        trader = self.coordinator.local_llm_trader
-        if not trader.enabled:
-            self.local_llm_trader_decision.set(
-                "Local LLM trader is disabled. Enable it in Settings first."
-            )
-            return
-        self.cycle_busy = True
-        self.local_llm_trader_decision.set("Requesting local LLM trader decision…")
-        self._mark_background_task_started("trader_decision", "Local LLM trader decision")
-
-        def work() -> None:
-            try:
-                broker = self.coordinator.gateway.read_snapshot((self.selected_symbol,))
-                pair = broker.pairs[0] if broker.pairs else None
-                if pair is None or pair.error is not None:
-                    self.events.put(
-                        (
-                            "trader_decision",
-                            f"Could not load market data for {self.selected_symbol}: "
-                            f"{pair.error if pair else 'no data'}",
-                        )
-                    )
-                    return
-                h1_candles = pair.candles_by_timeframe.get("H1", ())
-                m15_candles = pair.candles_by_timeframe.get("M15", ())
-                m5_candles = pair.candles_by_timeframe.get("M5", ())
-                h1_closes = trader._extract_closes(h1_candles)
-                m15_closes = trader._extract_closes(m15_candles)
-                m5_closes = trader._extract_closes(m5_candles)
-                from desk_strategy import crossover_direction, trend_direction
-
-                h1_bias = (
-                    trend_direction(h1_closes, len(h1_closes) - 1) if h1_closes else "FLAT"
-                )
-                m15_bias = (
-                    trend_direction(m15_closes, len(m15_closes) - 1)
-                    if m15_closes
-                    else "FLAT"
-                )
-                m5_cross = (
-                    crossover_direction(m5_closes, len(m5_closes) - 1)
-                    if m5_closes
-                    else "NONE"
-                )
-                atr_points = trader._atr_from_candles(m5_candles)
-                positions = tuple(p for p in pair.positions if p.magic == DESK_MAGIC)
-                context = TraderContext(
-                    symbol=pair.requested_symbol,
-                    candles_by_timeframe=pair.candles_by_timeframe,
-                    positions=positions,
-                    account_equity=broker.account.equity,
-                    account_balance=broker.account.balance,
-                    spread_points=pair.spread,
-                    atr_points=atr_points,
-                    h1_bias=h1_bias,
-                    m15_bias=m15_bias,
-                    m5_crossover=m5_cross,
-                    confluence_score=None,
-                    news_headlines=tuple(
-                        item.headline for item in self.coordinator.news_agent.fetch()[0]
-                    ),
-                )
-                decision = trader.decide(context)
-                self.events.put(("trader_decision", decision))
-            except Exception as error:
-                self.events.put(("trader_decision", f"Trader request failed: {error}"))
-            finally:
-                self.cycle_busy = False
-                self._mark_background_task_finished("trader_decision")
-
-        threading.Thread(target=work, name="desk-llm-trader-decision", daemon=True).start()
-
-    def review_learning_memory(self) -> None:
-        if self.learning_review_busy:
-            self.learning_llm_review_status.set(
-                "Wait for the protected account operation or current local-model review to finish."
-            )
-            return
-        reviewer = self.coordinator.local_llm_reviewer
-        if not reviewer.enabled:
-            self.learning_llm_review_status.set(
-                "Enable and save the local model in Settings before requesting a review."
-            )
-            return
-        account_login = (
-            self.last_cycle.account.login if self.last_cycle is not None else None
-        )
-        if not isinstance(account_login, int) or account_login <= 0:
-            self.learning_llm_review_status.set(
-                "Refresh the desk with a verified MT5 account before reviewing its trades."
-            )
-            return
-        self.learning_review_busy = True
-        self._mark_background_task_started(
-            "learning_review",
-            "Local LLM trade review",
-        )
-        self.learning_llm_review_status.set(
-            "Reviewing recent completed outcomes in the background; automation continues…"
-        )
-
-        def work() -> None:
-            try:
-                reflections = self.coordinator.journal.recent_trade_reflections(
-                    limit=10,
-                    account_login=account_login,
-                )
-                if not reflections:
-                    self.events.put(
-                        (
-                            "llm_learning_review",
-                            "No reflected completed trades were found for the current account.",
-                        )
-                    )
-                    return
-                advisory = reviewer.review_trade_outcomes(
-                    tuple(
-                        {
-                            "symbol": item.symbol,
-                            "side": item.side,
-                            "strategy": item.strategy_id,
-                            "session": item.session,
-                            "regime": item.market_regime,
-                            "high_impact_event": item.high_impact_event,
-                            "net_pnl": item.net_pnl,
-                            "net_r": item.actual_net_r,
-                        }
-                        for item in reflections
-                    )
-                )
-                if advisory.available:
-                    text = (
-                        "Local model reflection (verify against journal metrics): "
-                        f"{advisory.summary}\n"
-                        + "\n".join(
-                            f"Caution: {caution}" for caution in advisory.cautions
-                        )
-                    )
-                else:
-                    text = f"Local model review unavailable: {advisory.status}"
-                self.events.put(("llm_learning_review", text))
-            except (OSError, sqlite3.Error, RuntimeError, ValueError) as error:
-                self.events.put(
-                    ("llm_learning_review_error", error)
-                )
-
-        try:
-            threading.Thread(
-                target=work,
-                name="desk-local-llm-learning-review",
-                daemon=True,
-            ).start()
-        except RuntimeError as error:
-            self.learning_review_busy = False
-            self._mark_background_task_finished("learning_review", error)
-            self.learning_llm_review_status.set(f"Trade review could not start: {error}")
-
     def _on_live_authorization_change(self) -> None:
+        if self.allow_live_var.get() and not self.live_orders_allowed_by_config:
+            self.allow_live_var.set(False)
+            self.live_session_approved = False
+            if not self.stop_event.is_set():
+                self.stop_auto()
+            messagebox.showwarning(
+                "Live trading disabled",
+                "Live order submission is disabled by FOREX_ALLOW_LIVE. "
+                "The app remains demo-only.",
+                parent=self.root,
+            )
+            return
         if self.allow_live_var.get():
             return
         self.live_session_approved = False
         if not self.stop_event.is_set():
             self.stop_auto()
+
+    def _record_demo_review_session(self) -> None:
+        account = self.last_cycle.account if self.last_cycle else None
+        if not self.stop_event.is_set() or self.busy:
+            messagebox.showwarning(
+                "Stop automation first",
+                "Stop automation and wait for current MT5 work to finish before recording a review.",
+                parent=self.root,
+            )
+            return
+        if account is None or not account.is_demo or account.login is None:
+            messagebox.showerror(
+                "Verified demo account required",
+                "Refresh MT5 and connect to the intended demo account. No review was recorded.",
+                parent=self.root,
+            )
+            return
+        try:
+            count = self.coordinator.note_demo_review_session(account.login)
+        except (OSError, ValueError, RuntimeError) as error:
+            self.demo_review_status.set(f"Review not recorded: {error}")
+            messagebox.showerror(
+                "Demo review not recorded",
+                str(error),
+                parent=self.root,
+            )
+            return
+        self.demo_review_status.set(
+            f"Recorded {count}/5 review sessions for demo account {account.login}."
+        )
 
     @staticmethod
     def _load_telegram_settings() -> tuple[bool, str, str]:
@@ -3881,7 +3325,7 @@ class NativeDesk:
 
         for index in range(5):
             y = top + index * plot_height / 4
-            self.chart.create_line(left, y, right, y, fill="#192630", dash=(2, 4))
+            self.chart.create_line(left, y, right, y, fill=COLORS["grid_line"], dash=(2, 4))
             level = high - index * (high - low) / 4
             self.chart.create_text(
                 right + 31,
@@ -3916,7 +3360,7 @@ class NativeDesk:
                 width=2,
                 smooth=True,
             )
-        self.chart.create_line(left, bottom, right, bottom, fill="#45535f")
+        self.chart.create_line(left, bottom, right, bottom, fill=COLORS["axis_line"])
         self.chart.create_text(
             left + 2,
             height - 9,
@@ -3958,7 +3402,7 @@ class NativeDesk:
             right + 28,
             y_at(latest),
             text=f"{latest:g}",
-            fill="#04080c",
+            fill=COLORS["chart_bg"],
             font=("Segoe UI", 7, "bold"),
         )
         if live_bid is not None:
@@ -3983,7 +3427,7 @@ class NativeDesk:
                 right + 28,
                 live_y,
                 text=f"{live_bid:g}",
-                fill="#04080c",
+                fill=COLORS["chart_bg"],
                 font=("Segoe UI", 7, "bold"),
             )
         signal = report.analysis.signal if report else "WAIT"
@@ -4112,10 +3556,10 @@ class NativeDesk:
         price = high - (y - top) / (bottom - top) * (high - low)
         crosshair_x = left + (index + 0.5) * spacing
         self.chart.create_line(
-            crosshair_x, top, crosshair_x, bottom, fill="#7b8995", dash=(3, 3)
+            crosshair_x, top, crosshair_x, bottom, fill=COLORS["crosshair"], dash=(3, 3)
         )
         self.chart.create_line(
-            left, y, right, y, fill="#7b8995", dash=(3, 3)
+            left, y, right, y, fill=COLORS["crosshair"], dash=(3, 3)
         )
         self.chart.create_rectangle(
             right + 1, y - 8, right + 56, y + 8, fill=COLORS["panel_alt"], outline=""
@@ -4196,7 +3640,7 @@ class NativeDesk:
                 y,
                 right,
                 y,
-                fill="#16262d",
+                fill=COLORS["chart_bg"],
                 dash=(2, 4),
             )
             value = high - (high - low) * fraction
@@ -4216,7 +3660,7 @@ class NativeDesk:
             )
             for index, value in enumerate(cumulative)
         ]
-        fill_color = "#103321" if cumulative[-1] >= 0 else "#35191d"
+        fill_color = COLORS["cumulative_positive"] if cumulative[-1] >= 0 else COLORS["cumulative_negative"]
         canvas.create_polygon(
             *(coordinate for point in points for coordinate in point),
             right,
@@ -4269,12 +3713,21 @@ class NativeDesk:
         if report is None:
             return
         challenge = "; ".join(report.challenge.reasons) or "All challenger checks passed."
+        memory_message = (
+            report.memory_review.message
+            if report.memory_review is not None
+            else "Not evaluated for this signal."
+        )
+        agent_message = (
+            report.agent_verdict.rationale
+            if report.agent_verdict is not None
+            else "Not evaluated for this signal."
+        )
         self.market_context.configure(
             text=(
                 f"{report.analysis.reason}  ·  "
-                f"Memory critic: {report.memory_review.message}  ·  "
-                f"Agent committee: {report.agent_verdict.rationale}  ·  "
-                f"Local LLM: {report.llm_advisory.display_summary or report.llm_advisory.status}  ·  "
+                f"Memory critic: {memory_message}  ·  "
+                f"Agent committee: {agent_message}  ·  "
                 f"Challenge: {challenge}  ·  "
                 f"Volume: {report.lot_note}  ·  "
                 f"Scenario: {report.simulation.message}"
@@ -4297,7 +3750,7 @@ class NativeDesk:
     def _create_tray_image() -> Image.Image:
         image = Image.new("RGBA", (64, 64), COLORS["sidebar"])
         draw = ImageDraw.Draw(image)
-        draw.rounded_rectangle((5, 5, 59, 59), radius=13, fill="#0b1c16", outline=COLORS["green"], width=2)
+        draw.rounded_rectangle((5, 5, 59, 59), radius=13, fill=COLORS["tray_bg"], outline=COLORS["green"], width=2)
         draw.line((15, 44, 26, 33, 34, 39, 49, 19), fill=COLORS["green"], width=5, joint="curve")
         draw.polygon(((43, 18), (51, 15), (50, 24)), fill=COLORS["green"])
         return image
@@ -4380,6 +3833,14 @@ class NativeDesk:
         self._finish_exit()
 
     def _finish_exit(self) -> None:
+        heartbeat = getattr(self, "heartbeat", None)
+        if heartbeat is not None:
+            try:
+                # A clean "stopped" record distinguishes a deliberate exit
+                # from a crash / wedged process on the next launch.
+                heartbeat.beat(status="stopped", detail="user exit")
+            except Exception:
+                LOGGER.exception("Could not record shutdown heartbeat")
         if self.tray_icon is not None:
             self.tray_icon.stop()
         self.root.destroy()
@@ -4391,8 +3852,8 @@ class NativeDesk:
             wrap="word",
             height=height,
             bg=COLORS["panel"],
-            fg="#dce6ef",
-            insertbackground="#ffffff",
+            fg=COLORS["text"],
+            insertbackground=COLORS["insert_bg"],
             relief="flat",
             padx=8,
             pady=8,
@@ -4443,61 +3904,9 @@ class NativeDesk:
         if error is not None:
             LOGGER.error("Background task %s failed: %s", task_id, error)
             self.background_task_issue = f"{label} failed: {error}"
-            self._schedule_local_diagnostic(label, error)
         else:
             LOGGER.info("Background task finished: %s.", task_id)
         self._refresh_task_supervisor_status()
-
-    def _schedule_local_diagnostic(self, task: str, error: Exception) -> None:
-        reviewer = getattr(
-            getattr(self, "coordinator", None),
-            "local_llm_reviewer",
-            None,
-        )
-        if (
-            reviewer is None
-            or not reviewer.enabled
-            or getattr(self, "diagnostic_busy", False)
-        ):
-            return
-        self.diagnostic_busy = True
-        self._mark_background_task_started("local_diagnostic", "Local LLM issue review")
-
-        def work() -> None:
-            try:
-                context = json.dumps(
-                    {
-                        "task": task[:120],
-                        "error_type": type(error).__name__[:120],
-                        "error": str(error)[:800],
-                    },
-                    ensure_ascii=True,
-                )
-                advisory = reviewer.review(
-                    {"operational_issue": context},
-                    purpose="operations",
-                )
-                result = (
-                    advisory.summary
-                    if advisory.available
-                    else advisory.status
-                )
-                if advisory.cautions:
-                    result += " Cautions: " + " · ".join(advisory.cautions)
-            except Exception as diagnostic_error:
-                LOGGER.exception("Local LLM issue review failed for %s.", task)
-                result = f"Local LLM issue review failed: {diagnostic_error}"
-            self.events.put(("task_diagnostic", (task, result)))
-
-        try:
-            threading.Thread(
-                target=work,
-                name="desk-local-llm-diagnostic",
-                daemon=True,
-            ).start()
-        except RuntimeError as thread_error:
-            self.diagnostic_busy = False
-            self._mark_background_task_finished("local_diagnostic", thread_error)
 
     def _start_worker(self, automatic: bool) -> None:
         if self.busy or self.cycle_busy:
@@ -4508,6 +3917,16 @@ class NativeDesk:
         expected_trade_mode = self.session_trade_mode if automatic else None
         self.busy = True
         self.cycle_busy = True
+        if not automatic:
+            account_status = getattr(self, "account_status", None)
+            if account_status is not None:
+                account_status.set("MT5: checking account and market data")
+            bot_status = getattr(self, "bot_status", None)
+            if bot_status is not None:
+                bot_status.set(
+                    "Checking MT5 account, positions, and market data. "
+                    "No orders will be sent."
+                )
 
         def work() -> None:
             try:
@@ -4522,8 +3941,49 @@ class NativeDesk:
                     max_overall_loss_percent=overall,
                     continue_check=lambda: not self.stop_event.is_set(),
                 )
+                # Active exit management runs after the entry cycle so
+                # breakeven / trailing / partial / time exits are applied
+                # even when new entries are disabled by a risk gate.
+                if automatic and getattr(
+                    self.coordinator, "exit_management_enabled", False
+                ):
+                    try:
+                        exit_actions = self.coordinator.manage_open_positions(
+                            allow_live_orders=live_authorized,
+                        )
+                        self.last_exit_actions = exit_actions
+                        for message in exit_actions:
+                            LOGGER.info("Exit management: %s", message)
+                    except Exception as exit_error:
+                        LOGGER.exception("Exit management failed: %s", exit_error)
                 self.events.put(("cycle", cycle))
+                # A successful poll is the liveness signal. A stale heartbeat
+                # lets the launcher detect a wedged or crashed desk process.
+                heartbeat = getattr(self, "heartbeat", None)
+                if heartbeat is not None:
+                    try:
+                        heartbeat.beat(
+                            status="ok",
+                            detail=(
+                                "automatic" if automatic else "manual"
+                            ) + f"; {len(getattr(cycle, 'reports', ()))} pair reports",
+                        )
+                    except Exception:
+                        LOGGER.exception("Could not record heartbeat")
             except Exception as error:
+                reporter = getattr(self, "crash_reporter", None)
+                if reporter is not None:
+                    try:
+                        reporter.report(
+                            title="Desk cycle failure",
+                            error=error,
+                            context={
+                                "automatic": automatic,
+                                "live_authorized": live_authorized,
+                            },
+                        )
+                    except Exception:
+                        pass  # reporting must never mask the original failure
                 self.events.put(("cycle_error", (automatic, error)))
 
         try:
@@ -4544,6 +4004,11 @@ class NativeDesk:
             self._start_worker(automatic=False)
         except ValueError as error:
             messagebox.showerror("Invalid risk settings", str(error), parent=self.root)
+
+    def _start_initial_refresh(self) -> None:
+        if self.exit_pending or self.last_cycle is not None:
+            return
+        self.refresh()
 
     def open_demo_order_test(self) -> None:
         if not self.stop_event.is_set():
@@ -4760,6 +4225,14 @@ class NativeDesk:
                 parent=self.root,
             )
             return
+        if getattr(self, "strategy_sweep_busy", False):
+            messagebox.showinfo(
+                "Strategy Lab evaluation in progress",
+                "Wait for the historical evaluation to finish before starting automation. "
+                "It uses the same MT5 connection.",
+                parent=self.root,
+            )
+            return
         if not self.stop_event.is_set():
             messagebox.showinfo(
                 "Automation already running",
@@ -4783,7 +4256,7 @@ class NativeDesk:
             self.refresh()
             return
         try:
-            self._settings()
+            _, _, daily_loss_percent, overall_loss_percent = self._settings()
         except ValueError as error:
             messagebox.showerror("Invalid risk settings", str(error), parent=self.root)
             return
@@ -4810,11 +4283,40 @@ class NativeDesk:
                 parent=self.root,
             )
             return
+        risk_status = self.coordinator.daily_guard.evaluate(
+            account.equity,
+            daily_loss_percent,
+            overall_loss_percent,
+            account.login,
+        )
+        if risk_status.account_mismatch:
+            next_step = (
+                "The connected account is LIVE. For testing, switch MT5 to a DEMO "
+                "account and refresh. Do not reset the baseline or authorize live "
+                "trading unless you intend to trade real money."
+                if account.is_real
+                else "If this is the intended account, keep automation stopped and use "
+                "Reset overall baseline only after confirming the connected account."
+            )
+            messagebox.showerror(
+                "Risk baseline account mismatch",
+                f"{risk_status.message}\n\nThe EA was not started; no orders were sent. "
+                f"{next_step}",
+                parent=self.root,
+            )
+            return
         is_live = account.is_real
-        if is_live and not self.allow_live_var.get():
+        if is_live and (
+            not self.live_orders_allowed_by_config or not self.allow_live_var.get()
+        ):
             messagebox.showwarning(
-                "Order authorization required",
-                "Open Settings and enable order authorization before starting.",
+                "Live order authorization unavailable",
+                (
+                    "This app is demo-only because FOREX_ALLOW_LIVE is not enabled. "
+                    "Switch MT5 to a verified demo account."
+                    if not self.live_orders_allowed_by_config
+                    else "Open Settings and enable session-only order authorization."
+                ),
                 parent=self.root,
             )
             self._show_page("Settings")
@@ -4883,7 +4385,6 @@ class NativeDesk:
         )
         self.background_task_issue = f"EA refresh failed: {error}"
         self._refresh_task_supervisor_status()
-        self._schedule_local_diagnostic("EA refresh", error)
         if self.stop_event.is_set():
             self.bot_status.set(f"Refresh failed: {error}")
             self.header_status.set("●  EA STATUS: ERROR")
@@ -5100,61 +4601,79 @@ class NativeDesk:
     def _close_position_by_ticket(self, ticket: int) -> None:
         position = self._get_position_by_ticket(ticket)
         if position is None:
-            self.local_llm_trader_status.set(
+            self.position_action_status.set(
                 f"Position {ticket} not found."
             )
             return
         broker = self.coordinator.gateway.read_snapshot((position.symbol,))
         if broker.account is None:
-            self.local_llm_trader_status.set(
+            self.position_action_status.set(
                 f"Cannot close position {ticket}: no account data."
             )
             return
-        allow_live = (
-            broker.account.is_demo
-            or (broker.account.is_real and self.coordinator.gateway.allow_live_orders)
+        allow_live = broker.account.is_demo or (
+            broker.account.is_real and self.allow_live_var.get()
         )
-        action = self._close_position(
+        action = self.coordinator._close_position(
             ticket, position.symbol, broker.account, allow_live_orders=allow_live
         )
-        self.local_llm_trader_status.set(action)
+        self.position_action_status.set(action)
 
     def _close_selected_position(self) -> None:
         ticket = self._get_selected_position_ticket()
         if ticket is None:
-            self.local_llm_trader_status.set("No position selected.")
+            self.position_action_status.set("No position selected.")
             return
         self._close_position_by_ticket(ticket)
 
     def _partial_close_selected_position(self) -> None:
         ticket = self._get_selected_position_ticket()
         if ticket is None:
-            self.local_llm_trader_status.set("No position selected.")
+            self.position_action_status.set("No position selected.")
             return
         position = self._get_position_by_ticket(ticket)
         if position is None:
-            self.local_llm_trader_status.set(
+            self.position_action_status.set(
                 f"Position {ticket} not found."
             )
             return
         broker = self.coordinator.gateway.read_snapshot((position.symbol,))
         if broker.account is None:
-            self.local_llm_trader_status.set(
+            self.position_action_status.set(
                 f"Cannot partial close position {ticket}: no account data."
             )
             return
-        allow_live = (
-            broker.account.is_demo
-            or (broker.account.is_real and self.coordinator.gateway.allow_live_orders)
+        half = round(float(position.volume) / 2.0, 2)
+        if half <= 0:
+            self.position_action_status.set(
+                f"Cannot partial close position {ticket}: computed volume is zero."
+            )
+            return
+        allow_live = broker.account.is_demo or (
+            broker.account.is_real and self.allow_live_var.get()
         )
-        # Partial close: close half the volume by reducing the position
-        # Use the existing close_position with a modified volume approach
-        action = self._close_position(
-            ticket, position.symbol, broker.account, allow_live_orders=allow_live
-        )
-        self.local_llm_trader_status.set(
-            f"Partial close 50% requested for ticket {ticket}: {action}"
-        )
+        try:
+            if broker.account.is_demo:
+                action = self.coordinator.gateway.close_demo_position(
+                    ticket, position.symbol, volume=half
+                )
+            elif allow_live and broker.account.login is not None:
+                action = self.coordinator.gateway.close_live_position(
+                    ticket,
+                    position.symbol,
+                    volume=half,
+                    live_authorized=True,
+                    expected_account_login=broker.account.login,
+                )
+            else:
+                self.position_action_status.set(
+                    f"BLOCKED: live partial close for ticket {ticket} requires "
+                    "the armed live-orders checkbox and a verified account login."
+                )
+                return
+        except Exception as error:
+            action = f"Partial close failed for ticket {ticket}: {error}"
+        self.position_action_status.set(action)
 
     def _close_all_desk_positions(self) -> None:
         closed = 0
@@ -5172,14 +4691,10 @@ class NativeDesk:
                             f"ticket {position.ticket}: no account data"
                         )
                         continue
-                    allow_live = (
-                        broker.account.is_demo
-                        or (
-                            broker.account.is_real
-                            and self.coordinator.gateway.allow_live_orders
-                        )
+                    allow_live = broker.account.is_demo or (
+                        broker.account.is_real and self.allow_live_var.get()
                     )
-                    action = self._close_position(
+                    action = self.coordinator._close_position(
                         position.ticket,
                         position.symbol,
                         broker.account,
@@ -5192,11 +4707,11 @@ class NativeDesk:
                             f"ticket {position.ticket}: {action}"
                         )
         if errors:
-            self.local_llm_trader_status.set(
+            self.position_action_status.set(
                 f"Closed {closed} positions. Errors: {'; '.join(errors[:3])}"
             )
         else:
-            self.local_llm_trader_status.set(
+            self.position_action_status.set(
                 f"Closed {closed} DESK positions."
             )
 
@@ -5208,7 +4723,6 @@ class NativeDesk:
             if hasattr(self, "background_task_status"):
                 self.background_task_issue = f"Desktop UI update failed: {error}"
                 self._refresh_task_supervisor_status()
-                self._schedule_local_diagnostic("Desktop UI update", error)
             try:
                 self.bot_status.set(
                     f"Desktop update failed: {error}. "
@@ -5251,7 +4765,6 @@ class NativeDesk:
                     self._render(value)
                     self._queue_telegram_trade_alerts(value)
                     self._render_strategy_selection()
-                    self._maybe_schedule_daily_strategy_sweep(value)
                 elif kind == "cycle_error" and isinstance(value, tuple):
                     automatic, error = value
                     if isinstance(error, Exception):
@@ -5262,7 +4775,6 @@ class NativeDesk:
                             self.bot_status.set(f"Refresh failed: {error}")
                             self.background_task_issue = f"MT5 refresh failed: {error}"
                             self._refresh_task_supervisor_status()
-                            self._schedule_local_diagnostic("MT5 refresh", error)
                 elif kind == "demo_order_test" and isinstance(value, str):
                     self.demo_order_test_requires_close = value.startswith(
                         ("TEST ORDER OPEN:", "TEST ORDER STATUS UNKNOWN:")
@@ -5350,31 +4862,6 @@ class NativeDesk:
                         f"Candidate evaluation failed: {value}"
                     )
                     self._mark_background_task_finished("strategy_sweep", value)
-                elif kind == "llm_learning_review" and isinstance(value, str):
-                    self.learning_review_busy = False
-                    self._mark_background_task_finished("learning_review")
-                    self.learning_llm_review_status.set(value)
-                elif kind == "llm_learning_review_error" and isinstance(value, Exception):
-                    self.learning_review_busy = False
-                    self._mark_background_task_finished("learning_review", value)
-                    self.learning_llm_review_status.set(f"Trade review failed: {value}")
-                elif kind == "trader_decision":
-                    self.cycle_busy = False
-                    self._mark_background_task_finished("trader_decision")
-                    if isinstance(value, LLMTradeDecision):
-                        self.local_llm_trader_decision.set(
-                            f"{value.action} {value.symbol} · confidence {value.confidence}% · "
-                            f"{value.reasoning}"
-                        )
-                        self.local_llm_trader_status.set(value.status)
-                    elif isinstance(value, str):
-                        self.local_llm_trader_decision.set(value)
-                elif kind == "task_diagnostic" and isinstance(value, tuple):
-                    task, result = value
-                    self.diagnostic_busy = False
-                    self.background_task_issue = f"Local LLM diagnostic for {task}: {result}"
-                    self._mark_background_task_finished("local_diagnostic")
-                    self._refresh_task_supervisor_status()
                 elif kind in {"telegram_test", "telegram_alert"} and isinstance(
                     value, tuple
                 ):
@@ -5402,18 +4889,6 @@ class NativeDesk:
                         messagebox.showerror(
                             "Strategy Lab failed", str(value), parent=self.root
                         )
-                elif kind == "market_tracker" and isinstance(
-                    value, MarketTrackerSnapshot
-                ):
-                    self.market_tracker_busy = False
-                    self._mark_background_task_finished("market_data")
-                    self.market_tracker_snapshot = value
-                    if self.current_page == "Market Data":
-                        self._render_market_tracker_data()
-                elif kind == "market_tracker_error" and isinstance(value, Exception):
-                    self.market_tracker_busy = False
-                    self._mark_background_task_finished("market_data", value)
-                    self.market_tracker_status.set(f"Market data unavailable: {value}")
                 elif kind == "validation" and isinstance(value, str):
                     self.backtest_busy = False
                     self._mark_background_task_finished("backtest")
@@ -5440,7 +4915,7 @@ class NativeDesk:
                     )
                     self._refresh_task_supervisor_status()
                     self._set_baseline_buttons("normal")
-                    self._schedule_local_diagnostic("Account risk reset", value)
+                    LOGGER.error("Account risk reset failed: %s", value)
                 elif kind == "finnhub_test" and isinstance(value, tuple):
                     success, news_status, calendar_status = value
                     self.finnhub_test_status.set(
@@ -5456,7 +4931,6 @@ class NativeDesk:
                         f"Worker task failed: {value}"
                     )
                     self._refresh_task_supervisor_status()
-                    self._schedule_local_diagnostic("Unclassified worker task", value)
                 elif kind == "live_tick_start":
                     self.live_ticker_busy = True
                 elif kind == "live_tick_done" and isinstance(value, DeskLiveQuote):
@@ -5477,48 +4951,6 @@ class NativeDesk:
                     self._refresh_task_supervisor_status()
         except queue.Empty:
             pass
-
-    def _maybe_schedule_daily_strategy_sweep(self, cycle: DeskCycle) -> None:
-        if (
-            self.busy
-            or self.strategy_sweep_busy
-            or not hasattr(self.coordinator.gateway, "read_backtest_pair")
-        ):
-            return
-        now = int(datetime.now(timezone.utc).timestamp())
-        due_symbols = []
-        try:
-            for report in cycle.reports:
-                m5 = report.snapshot.candles_by_timeframe.get("M5", ())
-                latest_bar = latest_completed_bar_timestamp(m5, now=now)
-                if latest_bar is not None and self.coordinator.strategy_selection.should_evaluate(
-                    report.snapshot.requested_symbol,
-                    latest_bar,
-                    account_login=cycle.account.login,
-                    now=datetime.now(timezone.utc),
-                ):
-                    due_symbols.append(report.snapshot.requested_symbol)
-        except (RuntimeError, ValueError) as error:
-            self.strategy_sweep_status.set(
-                f"Daily candidate evaluation could not read saved schedule state: {error}"
-            )
-            return
-        if not due_symbols:
-            return
-        try:
-            settings = self._strategy_sweep_settings()
-        except (TypeError, ValueError) as error:
-            self.strategy_sweep_status.set(
-                f"Daily candidate evaluation skipped because its settings are invalid: {error}"
-            )
-            return
-        self._launch_strategy_sweep(
-            tuple(due_symbols),
-            settings,
-            account_login=cycle.account.login,
-            auto_select_demo=cycle.account.is_demo,
-            allow_llm_review=False,
-        )
 
     def reset_overall_baseline(self) -> None:
         if not self.stop_event.is_set() or self.auto_after_id is not None:
@@ -5602,9 +5034,8 @@ class NativeDesk:
             "Reset portfolio kill-switch?",
             (
                 "This clears the connected account's persistent consecutive-loss pause "
-                "and current event-spread pauses. If an event-related spread spike is "
-                "still present, automation may pause entries again after the fresh "
-                "spread baseline is collected. Existing positions are not changed. "
+                "after acknowledging its existing journal streak. Five new consecutive "
+                "losing positions will pause entries again. Existing positions are not changed. "
                 "You must manually start automation again. Continue?"
             ),
             parent=self.root,
@@ -6199,8 +5630,20 @@ class NativeDesk:
 
 def main() -> None:
     _configure_runtime_logging()
+    heartbeat, crash_reporter = build_supervision()
+    last = heartbeat.last()
+    if last is not None and last.status == "ok" and heartbeat.is_stale():
+        # The previous process never wrote a clean "stopped" heartbeat.
+        crash_reporter.report(
+            title="Previous desk session ended unexpectedly",
+            error=(
+                f"Last heartbeat cycle {last.cycle} was status='{last.status}' "
+                "and became stale without a clean shutdown record."
+            ),
+            context={"last_cycle": last.cycle, "last_status": last.status},
+        )
     root = tk.Tk()
-    NativeDesk(root)
+    NativeDesk(root, heartbeat=heartbeat, crash_reporter=crash_reporter)
     root.mainloop()
 
 

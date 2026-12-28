@@ -33,7 +33,6 @@ from desk_strategy import (
     MEAN_REVERSION_STRATEGY,
     STRATEGY_CANDIDATES,
 )
-from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
 from mt5_demo import (
     DESK_MAGIC,
     AccountSnapshot,
@@ -121,6 +120,88 @@ class DeskAgentTests(unittest.TestCase):
             self.assertTrue(switch.is_stopped())
             switch.reset()
             self.assertFalse(switch.is_stopped())
+
+    def test_portfolio_kill_switch_reset_uses_only_losses_after_cursor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "kill-switch.json"
+            switch = PortfolioKillSwitch(path)
+            cursor = (1_700_000_000, 105)
+            switch.reset(journal_loss_cursor=cursor, account_login=77)
+            switch = PortfolioKillSwitch(path)
+            journal = mock.MagicMock()
+            journal.consecutive_losses.return_value = 5
+            self.assertTrue(switch.is_stopped(journal, 77))
+            journal.consecutive_losses.assert_called_once_with(
+                77, limit=5, after_cursor=cursor
+            )
+
+    def test_kill_switch_reset_cursor_does_not_apply_to_another_account(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            switch = PortfolioKillSwitch(Path(temporary) / "kill-switch.json")
+            switch.reset(
+                journal_loss_cursor=(1_700_000_000, 105), account_login=77
+            )
+            journal = mock.MagicMock()
+            journal.consecutive_losses.return_value = 5
+            self.assertTrue(switch.is_stopped(journal, 88))
+            journal.consecutive_losses.assert_called_once_with(
+                88, limit=5, after_cursor=None
+            )
+
+    def test_journal_loss_cursor_excludes_old_streak_and_counts_later_losses(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            journal = DemoTradeJournal(Path(temporary) / "journal.sqlite3")
+
+            def record_position(position_id: int, close_time: int, pnl: float) -> None:
+                journal.record_deals((
+                    DemoDeal(
+                        ticket=position_id * 2,
+                        timestamp=(close_time - 10) * 1000,
+                        symbol="EURUSD",
+                        side="BUY",
+                        entry="IN",
+                        volume=0.1,
+                        price=1.1,
+                        profit=0,
+                        commission=0,
+                        swap=0,
+                        fee=0,
+                        reason="EXPERT",
+                        position_id=position_id,
+                        account_login=77,
+                    ),
+                    DemoDeal(
+                        ticket=position_id * 2 + 1,
+                        timestamp=close_time * 1000,
+                        symbol="EURUSD",
+                        side="SELL",
+                        entry="OUT",
+                        volume=0.1,
+                        price=1.09,
+                        profit=pnl,
+                        commission=0,
+                        swap=0,
+                        fee=0,
+                        reason="EXPERT",
+                        position_id=position_id,
+                        account_login=77,
+                    ),
+                ))
+
+            for position_id in range(100, 105):
+                record_position(position_id, 1_700_000_000 + position_id, -1.0)
+            cursor = journal.latest_closed_position_cursor(77)
+            self.assertEqual(cursor, (1_700_000_104, 104))
+            self.assertEqual(
+                journal.consecutive_losses(77, limit=5, after_cursor=cursor), 0
+            )
+
+            record_position(105, 1_700_000_105, 2.0)
+            for position_id in range(106, 111):
+                record_position(position_id, 1_700_000_000 + position_id, -1.0)
+            self.assertEqual(
+                journal.consecutive_losses(77, limit=5, after_cursor=cursor), 5
+            )
 
     def test_pair_agent_waits_for_enough_completed_candles(self):
         report = PairResearchAgent().analyze("EURUSD", [])
@@ -220,7 +301,7 @@ class DeskAgentTests(unittest.TestCase):
         news = [
             NewsItem(now, "Source", "EUR central bank rate outlook", "", "https://example.test")
         ]
-        result = ChallengeAgent(local_llm_reviewer=LocalLLMReviewer(enabled=True)).review(
+        result = ChallengeAgent().review(
             analysis,
             0.002,
             news,
@@ -246,7 +327,7 @@ class DeskAgentTests(unittest.TestCase):
             "RSI reversal",
             strategy_id=MEAN_REVERSION_STRATEGY,
         )
-        challenger = ChallengeAgent(local_llm_reviewer=LocalLLMReviewer(enabled=True))
+        challenger = ChallengeAgent()
         result = challenger.review(
             mean_reversion,
             0.0001,
@@ -504,7 +585,6 @@ class DeskAgentTests(unittest.TestCase):
                 state_path=Path(temporary) / "risk.json",
                 strategy_selection_path=Path(temporary) / "strategies.json",
                 news_gate_mode="off",
-                local_llm_trader=None,
             )
             scores = tuple(
                 StrategyCandidateScore(
@@ -581,6 +661,7 @@ class DeskAgentTests(unittest.TestCase):
             digits=2,
             trade_stops_level=1,
             point=0.01,
+            trade_filling_mode=1,
         )
         order_request = {}
         mt5 = SimpleNamespace(
@@ -601,7 +682,10 @@ class DeskAgentTests(unittest.TestCase):
             ORDER_TYPE_BUY=0,
             ORDER_TYPE_SELL=1,
             ORDER_TIME_GTC=0,
+            ORDER_FILLING_FOK=0,
             ORDER_FILLING_IOC=1,
+            SYMBOL_FILLING_FOK=1,
+            SYMBOL_FILLING_IOC=2,
             TRADE_RETCODE_DONE=10009,
             order_check=mock.Mock(return_value=SimpleNamespace(retcode=0, comment="Done")),
             order_send=mock.Mock(
@@ -631,7 +715,17 @@ class DeskAgentTests(unittest.TestCase):
         self.assertEqual(order_request["volume"], 0.12)
         self.assertEqual(order_request["sl"], 99.9)
         self.assertEqual(order_request["tp"], 100.2)
+        self.assertEqual(order_request["type_filling"], mt5.ORDER_FILLING_FOK)
         mt5.order_check.assert_called_once()
+        prior_send_calls = mt5.order_send.call_count
+        mt5.order_check.return_value = None
+        with mock.patch.object(gateway, "_module", return_value=mt5):
+            rejected_result = gateway.place_demo_buy(
+                pair, analysis, risk_percent=0.25, reward_risk=2
+            )
+        self.assertIn("BLOCKED: MT5 pre-trade check failed", rejected_result)
+        self.assertEqual(mt5.order_send.call_count, prior_send_calls)
+        mt5.order_check.return_value = SimpleNamespace(retcode=0, comment="Done")
         mt5.account_info.return_value = SimpleNamespace(
             trade_mode=2,
             equity=5_000,
@@ -661,7 +755,7 @@ class DeskAgentTests(unittest.TestCase):
             )
         self.assertIn("account changed", changed_account_result)
         self.assertEqual(mt5.order_send.call_count, 2)
-        self.assertEqual(mt5.shutdown.call_count, 3)
+        self.assertEqual(mt5.shutdown.call_count, 4)
 
     def test_demo_sell_uses_bid_and_places_inverse_atr_stop_and_target(self):
         symbol_info = SimpleNamespace(
@@ -674,6 +768,7 @@ class DeskAgentTests(unittest.TestCase):
             digits=2,
             trade_stops_level=1,
             point=0.01,
+            trade_filling_mode=2,
         )
         order_request = {}
         mt5 = SimpleNamespace(
@@ -690,7 +785,10 @@ class DeskAgentTests(unittest.TestCase):
             ORDER_TYPE_BUY=0,
             ORDER_TYPE_SELL=1,
             ORDER_TIME_GTC=0,
+            ORDER_FILLING_FOK=0,
             ORDER_FILLING_IOC=1,
+            SYMBOL_FILLING_FOK=1,
+            SYMBOL_FILLING_IOC=2,
             TRADE_RETCODE_DONE=10009,
             order_check=mock.Mock(return_value=SimpleNamespace(retcode=0, comment="Done")),
             order_send=mock.Mock(
@@ -730,6 +828,7 @@ class DeskAgentTests(unittest.TestCase):
         self.assertEqual(order_request["price"], 100.0)
         self.assertEqual(order_request["sl"], 100.1)
         self.assertEqual(order_request["tp"], 99.8)
+        self.assertEqual(order_request["type_filling"], mt5.ORDER_FILLING_IOC)
 
     def test_demo_close_gate_does_not_close_manual_positions(self):
         mt5 = SimpleNamespace(
@@ -813,7 +912,7 @@ class DeskAgentTests(unittest.TestCase):
     def test_mt5_snapshot_reads_closed_bars_for_h1_m15_and_m5(self):
         symbol_info = SimpleNamespace(
             trade_tick_size=0.01,
-            trade_tick_value_loss=10.0,
+            trade_tick_value_loss=0.1,
             volume_min=0.01,
             volume_max=10.0,
             volume_step=0.01,
@@ -833,6 +932,8 @@ class DeskAgentTests(unittest.TestCase):
             TIMEFRAME_M15=15,
             TIMEFRAME_M5=5,
             POSITION_TYPE_BUY=0,
+            ORDER_TYPE_BUY=0,
+            ORDER_TYPE_SELL=1,
             symbol_info=mock.Mock(return_value=symbol_info),
             symbol_select=mock.Mock(return_value=True),
             symbol_info_tick=mock.Mock(
@@ -840,6 +941,9 @@ class DeskAgentTests(unittest.TestCase):
             ),
             copy_rates_from_pos=mock.Mock(return_value=history),
             positions_get=mock.Mock(return_value=()),
+            order_calc_profit=mock.Mock(
+                side_effect=lambda order_type, *_args: -10.0 if order_type == 0 else -11.0
+            ),
         )
         pair = MT5DemoGateway()._read_pair(mt5, "EURUSD")
         self.assertEqual(
@@ -847,6 +951,7 @@ class DeskAgentTests(unittest.TestCase):
             {"D1", "H4", "H1", "M30", "M15", "M5"},
         )
         self.assertIsNone(pair.error)
+        self.assertEqual(pair.tick_value, 11.0)
         self.assertEqual(
             {
                 (call.args[1], call.args[2])
@@ -854,6 +959,11 @@ class DeskAgentTests(unittest.TestCase):
             },
             {(240, 1), (1440, 1), (60, 1), (30, 1), (15, 1), (5, 1)},
         )
+        mt5.order_calc_profit.side_effect = None
+        mt5.order_calc_profit.return_value = None
+        pair_without_broker_risk = MT5DemoGateway()._read_pair(mt5, "EURUSD")
+        self.assertIsNone(pair_without_broker_risk.tick_value)
+        self.assertIn("new entries are blocked", pair_without_broker_risk.error)
 
     def test_mt5_tick_history_is_bounded_and_checks_account_identity(self):
         opened_at = 1_800_000_000
@@ -1412,63 +1522,7 @@ class DeskAgentTests(unittest.TestCase):
                 debate.call_args.kwargs["strategy_id"],
                 BASELINE_STRATEGY,
             )
-            coordinator.local_llm_reviewer.enabled = True
-            with mock.patch.object(
-                coordinator.local_llm_reviewer,
-                "review",
-                return_value=LocalLLMAdvisory(
-                    True,
-                    True,
-                    "Model sees a continuation pattern.",
-                    ("There are two conflicting timeframes.",),
-                    "Local LLM advisory only; it has no approval or execution authority.",
-                ),
-            ):
-                result = coordinator.run_cycle(
-                    auto_demo_enabled=True,
-                    risk_percent=0.25,
-                    reward_risk=2,
-                    max_daily_loss_percent=2,
-                )
-            self.assertIn("filled; ticket 345", result.reports[0].action)
-            self.assertTrue(result.reports[0].agent_verdict.approved)
-            self.assertIn(
-                "no approval or execution authority",
-                result.reports[0].llm_advisory.status,
-            )
-
             gateway.orders.clear()
-            with mock.patch.object(
-                coordinator.local_llm_reviewer,
-                "review",
-                return_value=LocalLLMAdvisory(
-                    True,
-                    True,
-                    "Model sees a continuation pattern.",
-                    ("There are two conflicting timeframes.",),
-                    "Local LLM advisory only; it has no approval or execution authority.",
-                ),
-            ) as llm_review:
-                shadow_only = coordinator.run_cycle(
-                    auto_demo_enabled=False,
-                    risk_percent=0.25,
-                    reward_risk=2,
-                    max_daily_loss_percent=2,
-                )
-            self.assertEqual(len(gateway.orders), 0)
-            llm_review.assert_called_once()
-            self.assertEqual(
-                shadow_only.reports[0].llm_advisory.summary,
-                "Model sees a continuation pattern.",
-            )
-            self.assertEqual(
-                shadow_only.reports[0].llm_advisory.cautions,
-                ("There are two conflicting timeframes.",),
-            )
-            self.assertEqual(
-                shadow_only.reports[0].agent_verdict.opinions[-1].role,
-                "Coordinator",
-            )
             with mock.patch.object(
                 journal,
                 "review_trade_memory",
@@ -1488,10 +1542,40 @@ class DeskAgentTests(unittest.TestCase):
                     reward_risk=2,
                     max_daily_loss_percent=2,
                 )
-            self.assertEqual(len(gateway.orders), 1)
-            self.assertIn("filled; ticket 345", memory_blocked.reports[0].action)
+            # The episodic memory critic is a documented veto (README):
+            # 5+ scored comparable outcomes, >=80% losses and negative total R
+            # must halt new entries. This used to be a no-op because the
+            # runtime hardcoded memory_review=None.
+            self.assertEqual(len(gateway.orders), 0)
+            self.assertIn("BLOCKED: trade memory", memory_blocked.reports[0].action)
+            self.assertIn(
+                "Memory critic veto", memory_blocked.reports[0].action
+            )
             self.assertTrue(memory_blocked.reports[0].agent_verdict.approved)
             self.assertTrue(memory_blocked.reports[0].agent_verdict.opinions[2].approved)
+            # A non-blocking memory review must NOT halt the deterministic
+            # order path; the critic can veto but never approve or size trades.
+            with mock.patch.object(
+                journal,
+                "review_trade_memory",
+                return_value=TradeMemoryReview(
+                    similar_positions=5,
+                    scored_positions=5,
+                    losses=1,
+                    net_r=4.0,
+                    average_net_r=0.8,
+                    blocks_entry=False,
+                    message="Comparable setups are profitable.",
+                ),
+            ):
+                memory_allowed = coordinator.run_cycle(
+                    auto_demo_enabled=True,
+                    risk_percent=0.25,
+                    reward_risk=2,
+                    max_daily_loss_percent=2,
+                )
+            self.assertEqual(len(gateway.orders), 1)
+            self.assertIn("filled; ticket 345", memory_allowed.reports[0].action)
             gateway.orders.clear()
             now = int(time.time()) * 1000
             journal.record_deals(
@@ -1997,10 +2081,11 @@ class DeskAgentTests(unittest.TestCase):
             gateway = FakeGateway()
             coordinator = DeskAgentCoordinator(
                 gateway=gateway,
-                news_agent=AvailableNews(),
+                news_agent=FailedNews(),
                 calendar_agent=AvailableCalendar(),
                 journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
                 state_path=Path(temporary) / "risk.json",
+                news_gate_mode="required",
             )
             result = coordinator.run_cycle(
                 auto_demo_enabled=True,

@@ -33,7 +33,6 @@ from desk_strategy import (
     MEAN_REVERSION_STRATEGY,
     STRATEGY_CANDIDATES,
 )
-from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
 from mt5_demo import (
     DESK_MAGIC,
     AccountSnapshot,
@@ -220,7 +219,7 @@ class DeskAgentTests(unittest.TestCase):
         news = [
             NewsItem(now, "Source", "EUR central bank rate outlook", "", "https://example.test")
         ]
-        result = ChallengeAgent(local_llm_reviewer=LocalLLMReviewer(enabled=True)).review(
+        result = ChallengeAgent().review(
             analysis,
             0.002,
             news,
@@ -246,7 +245,7 @@ class DeskAgentTests(unittest.TestCase):
             "RSI reversal",
             strategy_id=MEAN_REVERSION_STRATEGY,
         )
-        challenger = ChallengeAgent(local_llm_reviewer=LocalLLMReviewer(enabled=True))
+        challenger = ChallengeAgent()
         result = challenger.review(
             mean_reversion,
             0.0001,
@@ -504,7 +503,6 @@ class DeskAgentTests(unittest.TestCase):
                 state_path=Path(temporary) / "risk.json",
                 strategy_selection_path=Path(temporary) / "strategies.json",
                 news_gate_mode="off",
-                local_llm_trader=None,
             )
             scores = tuple(
                 StrategyCandidateScore(
@@ -581,6 +579,7 @@ class DeskAgentTests(unittest.TestCase):
             digits=2,
             trade_stops_level=1,
             point=0.01,
+            trade_filling_mode=2,
         )
         order_request = {}
         mt5 = SimpleNamespace(
@@ -601,7 +600,10 @@ class DeskAgentTests(unittest.TestCase):
             ORDER_TYPE_BUY=0,
             ORDER_TYPE_SELL=1,
             ORDER_TIME_GTC=0,
+            ORDER_FILLING_FOK=0,
             ORDER_FILLING_IOC=1,
+            SYMBOL_FILLING_FOK=1,
+            SYMBOL_FILLING_IOC=2,
             TRADE_RETCODE_DONE=10009,
             order_check=mock.Mock(return_value=SimpleNamespace(retcode=0, comment="Done")),
             order_send=mock.Mock(
@@ -674,6 +676,7 @@ class DeskAgentTests(unittest.TestCase):
             digits=2,
             trade_stops_level=1,
             point=0.01,
+            trade_filling_mode=2,
         )
         order_request = {}
         mt5 = SimpleNamespace(
@@ -690,7 +693,10 @@ class DeskAgentTests(unittest.TestCase):
             ORDER_TYPE_BUY=0,
             ORDER_TYPE_SELL=1,
             ORDER_TIME_GTC=0,
+            ORDER_FILLING_FOK=0,
             ORDER_FILLING_IOC=1,
+            SYMBOL_FILLING_FOK=1,
+            SYMBOL_FILLING_IOC=2,
             TRADE_RETCODE_DONE=10009,
             order_check=mock.Mock(return_value=SimpleNamespace(retcode=0, comment="Done")),
             order_send=mock.Mock(
@@ -833,6 +839,8 @@ class DeskAgentTests(unittest.TestCase):
             TIMEFRAME_M15=15,
             TIMEFRAME_M5=5,
             POSITION_TYPE_BUY=0,
+            ORDER_TYPE_BUY=0,
+            ORDER_TYPE_SELL=1,
             symbol_info=mock.Mock(return_value=symbol_info),
             symbol_select=mock.Mock(return_value=True),
             symbol_info_tick=mock.Mock(
@@ -840,6 +848,9 @@ class DeskAgentTests(unittest.TestCase):
             ),
             copy_rates_from_pos=mock.Mock(return_value=history),
             positions_get=mock.Mock(return_value=()),
+            order_calc_profit=mock.Mock(
+                side_effect=lambda order_type, *_args: -10.0 if order_type == 0 else -11.0
+            ),
         )
         pair = MT5DemoGateway()._read_pair(mt5, "EURUSD")
         self.assertEqual(
@@ -1412,63 +1423,7 @@ class DeskAgentTests(unittest.TestCase):
                 debate.call_args.kwargs["strategy_id"],
                 BASELINE_STRATEGY,
             )
-            coordinator.local_llm_reviewer.enabled = True
-            with mock.patch.object(
-                coordinator.local_llm_reviewer,
-                "review",
-                return_value=LocalLLMAdvisory(
-                    True,
-                    True,
-                    "Model sees a continuation pattern.",
-                    ("There are two conflicting timeframes.",),
-                    "Local LLM advisory only; it has no approval or execution authority.",
-                ),
-            ):
-                result = coordinator.run_cycle(
-                    auto_demo_enabled=True,
-                    risk_percent=0.25,
-                    reward_risk=2,
-                    max_daily_loss_percent=2,
-                )
-            self.assertIn("filled; ticket 345", result.reports[0].action)
-            self.assertTrue(result.reports[0].agent_verdict.approved)
-            self.assertIn(
-                "no approval or execution authority",
-                result.reports[0].llm_advisory.status,
-            )
-
             gateway.orders.clear()
-            with mock.patch.object(
-                coordinator.local_llm_reviewer,
-                "review",
-                return_value=LocalLLMAdvisory(
-                    True,
-                    True,
-                    "Model sees a continuation pattern.",
-                    ("There are two conflicting timeframes.",),
-                    "Local LLM advisory only; it has no approval or execution authority.",
-                ),
-            ) as llm_review:
-                shadow_only = coordinator.run_cycle(
-                    auto_demo_enabled=False,
-                    risk_percent=0.25,
-                    reward_risk=2,
-                    max_daily_loss_percent=2,
-                )
-            self.assertEqual(len(gateway.orders), 0)
-            llm_review.assert_called_once()
-            self.assertEqual(
-                shadow_only.reports[0].llm_advisory.summary,
-                "Model sees a continuation pattern.",
-            )
-            self.assertEqual(
-                shadow_only.reports[0].llm_advisory.cautions,
-                ("There are two conflicting timeframes.",),
-            )
-            self.assertEqual(
-                shadow_only.reports[0].agent_verdict.opinions[-1].role,
-                "Coordinator",
-            )
             with mock.patch.object(
                 journal,
                 "review_trade_memory",
@@ -1488,8 +1443,9 @@ class DeskAgentTests(unittest.TestCase):
                     reward_risk=2,
                     max_daily_loss_percent=2,
                 )
-            self.assertEqual(len(gateway.orders), 1)
-            self.assertIn("filled; ticket 345", memory_blocked.reports[0].action)
+            self.assertEqual(len(gateway.orders), 0)
+            self.assertIn("BLOCKED: trade memory", memory_blocked.reports[0].action)
+            self.assertIn("Memory critic veto", memory_blocked.reports[0].action)
             self.assertTrue(memory_blocked.reports[0].agent_verdict.approved)
             self.assertTrue(memory_blocked.reports[0].agent_verdict.opinions[2].approved)
             gateway.orders.clear()
@@ -1997,10 +1953,11 @@ class DeskAgentTests(unittest.TestCase):
             gateway = FakeGateway()
             coordinator = DeskAgentCoordinator(
                 gateway=gateway,
-                news_agent=AvailableNews(),
+                news_agent=FailedNews(),
                 calendar_agent=AvailableCalendar(),
                 journal=DemoTradeJournal(Path(temporary) / "journal.sqlite3"),
                 state_path=Path(temporary) / "risk.json",
+                news_gate_mode="required",
             )
             result = coordinator.run_cycle(
                 auto_demo_enabled=True,

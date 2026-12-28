@@ -1,31 +1,14 @@
-"""LLM-based news headline interpretation for trade gating.
-
-Replaces the crude keyword-matching news filter with actual semantic understanding
-via the local Ollama model. Each headline is classified as:
-- BULLISH / BEARISH / NEUTRAL for the specific currency pair
-- IMPACT_LEVEL: high / medium / low
-- CONFIDENCE: 0-100
-
-The ChallengeAgent then uses this to decide whether a headline should block an entry,
-instead of blocking everything that contains words like "rate", "inflation", etc.
-
-SAFETY: The news gate FAILS CLOSED. If the LLM errors, times out, or the feed is
-down, entries are blocked until news can be manually reviewed. A safety check that
-switches off whenever its input is uncertain is not a safety check.
-"""
+"""Deterministic, offline news classification for trade-entry filtering."""
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import Sequence
-
-from local_llm_advisor import LocalLLMReviewer
 
 
 @dataclass(frozen=True)
 class NewsInterpretation:
-    """Result of LLM news interpretation for a single headline."""
+    """Deterministic classification of a headline for one currency pair."""
 
     headline: str
     symbol: str
@@ -37,151 +20,11 @@ class NewsInterpretation:
 
 
 def _split_symbol(symbol: str) -> tuple[str, str]:
-    """Split a symbol like EURUSD into (base="EUR", quote="USD").
-
-    The base currency is bought/sold; the quote currency is the pricing currency.
-    Getting this backwards means the LLM reads the wrong currencies and makes
-    the wrong risk assessment.
-    """
+    """Split a symbol like EURUSD into its base and quote currencies."""
     symbol = symbol.upper().strip()
     if len(symbol) == 6:
         return symbol[:3], symbol[3:]
     raise ValueError(f"Cannot split symbol {symbol!r} into base and quote currencies")
-
-
-def interpret_news_headlines(
-    reviewer: LocalLLMReviewer,
-    symbol: str,
-    headlines: Sequence[str],
-) -> tuple[NewsInterpretation, ...]:
-    """Interpret a list of headlines using the local LLM.
-
-    Returns interpretations sorted by impact (high first).
-
-    FAILS CLOSED: if the LLM is disabled, unavailable, errors, or times out,
-    every headline is treated as a BLOCK with high impact and full confidence.
-    This prevents trading through uncertain news conditions.
-    """
-    base_currency, quote_currency = _split_symbol(symbol)
-
-    if not reviewer.enabled:
-        # LLM disabled: fail closed — block all headlines until manually reviewed.
-        return tuple(
-            NewsInterpretation(
-                headline=h[:200],
-                symbol=symbol,
-                direction="NEUTRAL",
-                impact="high",
-                confidence=100,
-                reasoning="Local LLM reviewer is disabled; news gate fails closed.",
-                should_block=True,
-            )
-            for h in headlines
-            if h.strip()
-        )
-
-    interpretations: list[NewsInterpretation] = []
-
-    for headline in headlines:
-        if not headline.strip():
-            continue
-        interp = _interpret_single(reviewer, symbol, headline, base_currency, quote_currency)
-        if interp is not None:
-            interpretations.append(interp)
-
-    # Sort by impact then confidence
-    impact_order = {"high": 0, "medium": 1, "low": 2}
-    interpretations.sort(
-        key=lambda i: (impact_order.get(i.impact, 99), -i.confidence)
-    )
-    return tuple(interpretations)
-
-
-def _interpret_single(
-    reviewer: LocalLLMReviewer,
-    symbol: str,
-    headline: str,
-    base_currency: str,
-    quote_currency: str,
-) -> NewsInterpretation | None:
-    """Interpret a single headline via the LLM.
-
-    Returns None only if the LLM call itself fails; the caller treats None as
-    a BLOCK (fail closed).
-    """
-    setup = {
-        "symbol": symbol,
-        "headline": headline,
-        "base_currency": base_currency,
-        "quote_currency": quote_currency,
-        "task": "Classify this Forex news headline as BULLISH/BEARISH/NEUTRAL for "
-        f"{base_currency}/{quote_currency}. Assess impact level (high/medium/low). "
-        "Determine if it should BLOCK new entries (only block if high impact AND "
-        "clearly directional against the pair). Return JSON with: direction, impact, "
-        "confidence (0-100), reasoning, should_block (bool).",
-    }
-    try:
-        advisory = reviewer.review(setup, purpose="news_interpretation")
-    except Exception:
-        # LLM call failed (timeout, connection refused, etc.): fail closed.
-        return NewsInterpretation(
-            headline=headline[:200],
-            symbol=symbol,
-            direction="NEUTRAL",
-            impact="high",
-            confidence=100,
-            reasoning=f"LLM call failed for headline: {headline[:100]}; news gate fails closed.",
-            should_block=True,
-        )
-
-    if not advisory.available or not advisory.summary:
-        # LLM not available: fail closed.
-        return NewsInterpretation(
-            headline=headline[:200],
-            symbol=symbol,
-            direction="NEUTRAL",
-            impact="high",
-            confidence=100,
-            reasoning="LLM reviewer unavailable; news gate fails closed.",
-            should_block=True,
-        )
-
-    # Parse the LLM's JSON response if it's embedded, otherwise derive from summary
-    try:
-        import re
-
-        json_match = re.search(r"\{.*\}", advisory.summary, re.DOTALL)
-        if json_match:
-            data = json.loads(json_match.group())
-            direction = str(data.get("direction", "NEUTRAL")).upper()
-            impact = str(data.get("impact", "low")).lower()
-            confidence = int(data.get("confidence", 50))
-            should_block = bool(data.get("should_block", False))
-            reasoning = str(data.get("reasoning", advisory.summary))
-        else:
-            # No parseable JSON: treat as a hard block with full confidence
-            # until the LLM output format is fixed.
-            direction = "NEUTRAL"
-            impact = "medium"
-            confidence = 100
-            should_block = True
-            reasoning = f"Unparseable LLM response: {advisory.summary[:100]}; failing closed."
-    except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-        direction = "NEUTRAL"
-        impact = "medium"
-        confidence = 100
-        should_block = True
-        reasoning = "LLM response parse error; news gate fails closed."
-
-    return NewsInterpretation(
-        headline=headline[:200],
-        symbol=symbol,
-        direction=direction,
-        impact=impact,
-        confidence=max(0, min(100, confidence)),
-        reasoning=reasoning[:300],
-        should_block=should_block,
-    )
 
 
 def blocking_interpretations(
@@ -195,3 +38,85 @@ def blocking_interpretations(
         for i in interpretations
         if i.should_block and i.confidence >= min_confidence
     )
+
+
+CURRENCY_TERMS = {
+    "USD": ("usd", "dollar", "fed", "fomc", "federal reserve", "united states", "u.s."),
+    "EUR": ("eur", "euro", "ecb", "eurozone", "european central bank"),
+    "GBP": ("gbp", "sterling", "pound", "boe", "bank of england", "british"),
+    "JPY": ("jpy", "yen", "boj", "bank of japan", "japan"),
+    "XAU": ("gold", "xau", "bullion", "precious metal"),
+}
+
+HIGH_IMPACT_NEWS_TERMS = (
+    "rate decision",
+    "interest rate",
+    "fomc",
+    "fed decision",
+    "ecb decision",
+    "boe decision",
+    "boj decision",
+    "central bank",
+    "nonfarm",
+    "non-farm",
+    "nfp",
+    "cpi",
+    "inflation report",
+    "gdp",
+    "unemployment",
+    "emergency",
+    "surprise",
+    "intervention",
+    "referendum",
+    "snap election",
+    "war",
+    "devaluation",
+)
+
+
+def deterministic_interpretation(
+    symbol: str,
+    headlines: Sequence[str],
+) -> tuple[NewsInterpretation, ...]:
+    """Offline keyword gate for high-impact headlines affecting a traded pair.
+
+    It blocks headlines that mention a currency in the pair and match a
+    high-impact event term. Missing required feeds are handled by the caller.
+    """
+    try:
+        base_currency, quote_currency = _split_symbol(symbol)
+    except ValueError:
+        return ()
+    currencies = (base_currency, quote_currency)
+    interpretations: list[NewsInterpretation] = []
+    for headline in headlines:
+        if not headline.strip():
+            continue
+        text = headline.lower()
+        terms = tuple(
+            term
+            for currency in currencies
+            for term in CURRENCY_TERMS.get(currency, ())
+        )
+        relevant = any(term in text for term in terms)
+        high_impact = relevant and any(
+            keyword in text for keyword in HIGH_IMPACT_NEWS_TERMS
+        )
+        interpretations.append(
+            NewsInterpretation(
+                headline=headline[:200],
+                symbol=symbol,
+                direction="NEUTRAL",
+                impact="high" if high_impact else "low",
+                confidence=90 if high_impact else 40,
+                reasoning=(
+                    "High-impact event headline mentions a traded currency; "
+                    "deterministic gate blocks new entries."
+                    if high_impact
+                    else "No high-impact event matching the traded currencies; "
+                    "deterministic gate allows the entry."
+                ),
+                should_block=high_impact,
+            )
+        )
+    return tuple(interpretations)
