@@ -144,6 +144,7 @@ class DemoOrderStateStore:
                 "FROM daily_risk_state LIMIT 1"
             ).fetchone()
         for item in rows:
+            record = OrderStateRecord(
                 symbol=item[0],
                 side=item[1],
                 closed_bar_timestamp=item[2],
@@ -180,7 +181,6 @@ class DemoOrderStateStore:
         take_profit: float | None,
         order_type: str = "BUY",
     ) -> OrderStateRecord:
-        self._open_connection()
         """Record that an order attempt was made for this bar.
 
         Call this BEFORE placing the order. If the process crashes after
@@ -240,7 +240,6 @@ class DemoOrderStateStore:
         magic_number: int | None = None,
         comment: str | None = None,
     ) -> None:
-        self._open_connection()
         """Mark an order attempt as filled by the broker."""
         now = int(time.time())
         self._write(
@@ -371,7 +370,6 @@ class DemoOrderStateStore:
         daily_realized_loss: float,
         equity_including_floating_low: float | None,
     ) -> None:
-        self._open_connection()
         """Persist daily risk state."""
         now = int(time.time())
         state = DailyRiskState(

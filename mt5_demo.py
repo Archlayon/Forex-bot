@@ -519,6 +519,21 @@ class MT5DemoGateway:
                 + ", ".join(missing_timeframes)
                 + " (at least 31 required per timeframe)."
             )
+        tick_size = (
+            float(info.trade_tick_size)
+            if info and info.trade_tick_size
+            else None
+        )
+        tick_value, risk_error = self._account_currency_tick_value(
+            mt5,
+            actual,
+            info,
+            bid,
+            ask,
+            tick_size,
+        )
+        if risk_error:
+            quote_error = f"{quote_error}; {risk_error}" if quote_error else risk_error
         return PairSnapshot(
             requested_symbol=requested,
             symbol=actual,
@@ -526,12 +541,8 @@ class MT5DemoGateway:
             bid=bid,
             ask=ask,
             spread=ask - bid if bid is not None and ask is not None else None,
-            tick_size=float(info.trade_tick_size) if info and info.trade_tick_size else None,
-            tick_value=float(
-                getattr(info, "trade_tick_value_loss", 0)
-                or getattr(info, "trade_tick_value", 0)
-                or 0
-            ) if info else None,
+            tick_size=tick_size,
+            tick_value=tick_value,
             volume_min=float(info.volume_min) if info else None,
             volume_max=float(info.volume_max) if info else None,
             volume_step=float(info.volume_step) if info else None,
@@ -543,6 +554,82 @@ class MT5DemoGateway:
             point=float(info.point or 0),
             server_time=int(tick.time_msc // 1000) if tick and tick.time_msc else None,
         )
+
+    @staticmethod
+    def _account_currency_tick_value(
+        mt5: Any,
+        symbol: str,
+        info: Any,
+        bid: float | None,
+        ask: float | None,
+        tick_size: float | None,
+    ) -> tuple[float | None, str | None]:
+        if (
+            info is None
+            or tick_size is None
+            or not math.isfinite(tick_size)
+            or tick_size <= 0
+            or bid is None
+            or ask is None
+            or not math.isfinite(bid)
+            or not math.isfinite(ask)
+            or bid <= 0
+            or ask < bid
+            or ask <= tick_size
+        ):
+            return None, "MT5 tick size or quote is invalid for risk sizing."
+
+        order_calc_profit = getattr(mt5, "order_calc_profit", None)
+        if not callable(order_calc_profit):
+            return None, "MT5 account-currency risk calculation is unavailable."
+
+        try:
+            buy_loss = order_calc_profit(
+                mt5.ORDER_TYPE_BUY,
+                symbol,
+                1.0,
+                ask,
+                ask - tick_size,
+            )
+            sell_loss = order_calc_profit(
+                mt5.ORDER_TYPE_SELL,
+                symbol,
+                1.0,
+                bid,
+                bid + tick_size,
+            )
+            if not isinstance(buy_loss, (int, float)) or not isinstance(
+                sell_loss, (int, float)
+            ):
+                return None, (
+                    "MT5 did not return numeric account-currency loss "
+                    "calculations for both trade directions; new entries are blocked."
+                )
+            calculated_losses = (float(buy_loss), float(sell_loss))
+        except (AttributeError, TypeError, ValueError, OverflowError) as error:
+            return None, f"MT5 account-currency risk calculation failed: {error}"
+
+        if any(
+            not math.isfinite(loss) or loss >= 0
+            for loss in calculated_losses
+        ):
+            return None, (
+                "MT5 did not return valid account-currency losses for both "
+                "trade directions; new entries are blocked."
+            )
+
+        reported_values: list[float] = []
+        for attribute in ("trade_tick_value_loss", "trade_tick_value"):
+            try:
+                value = float(getattr(info, attribute, 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(value) and value > 0:
+                reported_values.append(value)
+
+        tick_values = [abs(loss) for loss in calculated_losses]
+        tick_values.extend(reported_values)
+        return max(tick_values), None
 
     def calculate_demo_volume(
         self,
@@ -822,34 +909,54 @@ class MT5DemoGateway:
                 "magic": DESK_MAGIC,
                 "comment": (order_comment or f"ForexDesk {side.lower()}")[:32],
                 "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": mt5.ORDER_FILLING_IOC,
             }
             filling_modes = []
             fill_mode_flag = int(getattr(info, "trade_filling_mode", 0) or 0)
-            for mode_name, mode_value in (
-                ("ORDER_FILLING_FOK", getattr(mt5, "ORDER_FILLING_FOK", 1)),
-                ("ORDER_FILLING_IOC", getattr(mt5, "ORDER_FILLING_IOC", 2)),
-                ("ORDER_FILLING_RETURN", getattr(mt5, "ORDER_FILLING_RETURN", 4)),
+            for flag_name, mode_name, default_flag, default_mode in (
+                ("SYMBOL_FILLING_FOK", "ORDER_FILLING_FOK", 1, 0),
+                ("SYMBOL_FILLING_IOC", "ORDER_FILLING_IOC", 2, 1),
             ):
-                if fill_mode_flag & mode_value:
-                    filling_modes.append(mode_value)
+                symbol_flag = int(getattr(mt5, flag_name, default_flag))
+                if fill_mode_flag & symbol_flag:
+                    order_mode = int(getattr(mt5, mode_name, default_mode))
+                    if order_mode not in filling_modes:
+                        filling_modes.append(order_mode)
+            trade_execution = getattr(info, "trade_exemode", None)
+            market_execution = getattr(
+                mt5, "SYMBOL_TRADE_EXECUTION_MARKET", None
+            )
+            if (
+                trade_execution is not None
+                and market_execution is not None
+                and trade_execution != market_execution
+            ):
+                return_mode = int(getattr(mt5, "ORDER_FILLING_RETURN", 2))
+                if return_mode not in filling_modes:
+                    filling_modes.append(return_mode)
             if not filling_modes:
-                filling_modes = [mt5.ORDER_FILLING_IOC]
+                return "BLOCKED: broker reported no supported market-order filling mode."
             last_check_error = None
-            checked = None
+            precheck_passed = False
             for fill_mode in filling_modes:
                 trial_request = dict(request)
                 trial_request["type_filling"] = fill_mode
                 checked = mt5.order_check(trial_request)
-                if checked is not None and checked.retcode == 0:
+                if checked is not None and getattr(checked, "retcode", None) == 0:
                     request = trial_request
+                    precheck_passed = True
                     break
-                last_check_error = (
-                    f"filling mode {fill_mode}: "
-                    f"{getattr(checked, 'comment', 'no result')} "
-                    f"(retcode {getattr(checked, 'retcode', 'unknown')})"
+                detail = (
+                    "no result"
+                    if checked is None
+                    else (
+                        f"{getattr(checked, 'comment', 'no comment')} "
+                        f"(retcode {getattr(checked, 'retcode', 'unknown')})"
+                    )
                 )
-            if checked is not None and checked.retcode != 0:
+                last_check_error = (
+                    f"filling mode {fill_mode}: {detail}"
+                )
+            if not precheck_passed:
                 error_detail = last_check_error or (
                     f"MT5 order_check returned no result: {mt5.last_error()}"
                 )
@@ -930,6 +1037,7 @@ class MT5DemoGateway:
         volume: float | None = None,
     ) -> str:
         mt5 = self._module()
+        requested_volume = None
         if volume is not None:
             try:
                 requested_volume = float(volume)
@@ -971,7 +1079,7 @@ class MT5DemoGateway:
             is_buy = int(position.type) == mt5.POSITION_TYPE_BUY
             position_volume = float(position.volume)
             comment = "ForexDesk crossover exit"
-            if volume is None or requested_volume >= position_volume - 1e-9:
+            if requested_volume is None or requested_volume >= position_volume - 1e-9:
                 closed_volume = position_volume
                 is_partial = False
             else:

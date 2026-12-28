@@ -6,8 +6,8 @@ Stores:
 - Strategy performance over time
 - Alternative exit recommendations that worked well
 
-Used by the LLM + agents to inform future trade decisions and by the UI to
-show "what worked before" in the Simulation tab.
+Used by deterministic strategy tools to inspect historical setups and by the
+UI to show "what worked before" in the Simulation tab.
 """
 
 from __future__ import annotations

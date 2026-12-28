@@ -12,6 +12,21 @@ import sqlite3
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Protocol
+
+
+class LossStreakJournal(Protocol):
+    def consecutive_losses(
+        self,
+        account_login: int,
+        limit: int = 3,
+        *,
+        after_cursor: tuple[int, int] | None = None,
+    ) -> int: ...
+
+    def latest_closed_position_cursor(
+        self, account_login: int
+    ) -> tuple[int, int] | None: ...
 
 
 @dataclass
@@ -24,6 +39,8 @@ class KillSwitchStatus:
     last_updated: int = field(default_factory=lambda: int(time.time()))
     total_losses: int = 0
     total_wins: int = 0
+    journal_loss_reset_cursor: tuple[int, int] | None = None
+    journal_loss_reset_account: int | None = None
 
 
 class PortfolioKillSwitch:
@@ -33,6 +50,22 @@ class PortfolioKillSwitch:
         if path and path.exists():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
+                reset_cursor = data.get("journal_loss_reset_cursor")
+                if reset_cursor is not None:
+                    if (
+                        not isinstance(reset_cursor, list)
+                        or len(reset_cursor) != 2
+                        or any(
+                            isinstance(value, bool) or not isinstance(value, int)
+                            for value in reset_cursor
+                        )
+                        or reset_cursor[0] < 0
+                        or reset_cursor[1] <= 0
+                    ):
+                        self.status.loss_stopped = True
+                        reset_cursor = None
+                    else:
+                        reset_cursor = tuple(reset_cursor)
                 self.status = KillSwitchStatus(
                     loss_stopped=data.get("loss_stopped", False),
                     loss_threshold=data.get("loss_threshold", 5),
@@ -42,7 +75,13 @@ class PortfolioKillSwitch:
                     last_updated=data.get("last_updated", int(time.time())),
                     total_losses=data.get("total_losses", 0),
                     total_wins=data.get("total_wins", 0),
+                    journal_loss_reset_cursor=reset_cursor,
+                    journal_loss_reset_account=data.get(
+                        "journal_loss_reset_account"
+                    ),
                 )
+                if reset_cursor is None and data.get("journal_loss_reset_cursor") is not None:
+                    self.status.loss_stopped = True
             except (OSError, json.JSONDecodeError):
                 # Fail closed: an unreadable or corrupt state file blocks entries.
                 self.status.loss_stopped = True
@@ -63,6 +102,14 @@ class PortfolioKillSwitch:
                         "last_updated": self.status.last_updated,
                         "total_losses": self.status.total_losses,
                         "total_wins": self.status.total_wins,
+                        "journal_loss_reset_cursor": (
+                            list(self.status.journal_loss_reset_cursor)
+                            if self.status.journal_loss_reset_cursor is not None
+                            else None
+                        ),
+                        "journal_loss_reset_account": (
+                            self.status.journal_loss_reset_account
+                        ),
                     },
                     indent=2,
                 ),
@@ -72,7 +119,7 @@ class PortfolioKillSwitch:
 
     def is_stopped(
         self,
-        journal: object | None = None,
+        journal: LossStreakJournal | None = None,
         account_login: int | None = None,
     ) -> bool:
         """Return True if new entries should be blocked.
@@ -84,14 +131,46 @@ class PortfolioKillSwitch:
         if self.status.loss_stopped:
             return True
         if journal is not None and account_login is not None:
+            threshold = self.status.loss_threshold
+            if (
+                isinstance(threshold, bool)
+                or not isinstance(threshold, int)
+                or not 1 <= threshold <= 100
+            ):
+                return True
+            reset_account = self.status.journal_loss_reset_account
+            if reset_account is not None and (
+                isinstance(reset_account, bool)
+                or not isinstance(reset_account, int)
+                or reset_account <= 0
+            ):
+                return True
+            after_cursor = None
+            if reset_account == account_login:
+                stored_cursor = self.status.journal_loss_reset_cursor
+                if stored_cursor is not None:
+                    if (
+                        not isinstance(stored_cursor, tuple)
+                        or len(stored_cursor) != 2
+                        or any(
+                            isinstance(value, bool) or not isinstance(value, int)
+                            for value in stored_cursor
+                        )
+                        or stored_cursor[0] < 0
+                        or stored_cursor[1] <= 0
+                    ):
+                        return True
+                    after_cursor = stored_cursor
             try:
                 journal_losses = journal.consecutive_losses(
-                    account_login, limit=self.status.loss_threshold
+                    account_login,
+                    limit=threshold,
+                    after_cursor=after_cursor,
                 )
             except (ValueError, sqlite3.Error):
                 return True
-            if journal_losses >= self.status.loss_threshold:
-                self.status.consecutive_losses = journal_losses
+            self.status.consecutive_losses = journal_losses
+            if journal_losses >= threshold:
                 self.status.loss_stopped = True
                 # Do not treat a failed persistence operation as a journal
                 # failure: callers need the write error to reach the runtime
@@ -119,12 +198,37 @@ class PortfolioKillSwitch:
         self.status.last_updated = int(time.time())
         self.save()
 
-    def reset(self) -> None:
+    def reset(
+        self,
+        *,
+        journal_loss_cursor: tuple[int, int] | None = None,
+        account_login: int | None = None,
+    ) -> None:
         """Manually reset the kill switch (e.g., after review)."""
+        if account_login is not None and (
+            isinstance(account_login, bool)
+            or not isinstance(account_login, int)
+            or account_login <= 0
+        ):
+            raise ValueError("A valid account login is required.")
+        if journal_loss_cursor is not None and (
+            account_login is None
+            or not isinstance(journal_loss_cursor, tuple)
+            or len(journal_loss_cursor) != 2
+            or any(
+                isinstance(value, bool) or not isinstance(value, int)
+                for value in journal_loss_cursor
+            )
+            or journal_loss_cursor[0] < 0
+            or journal_loss_cursor[1] <= 0
+        ):
+            raise ValueError("A valid journal cursor and account login are required.")
         previous_status = replace(self.status)
         self.status.loss_stopped = False
         self.status.consecutive_losses = 0
         self.status.consecutive_wins = 0
+        self.status.journal_loss_reset_cursor = journal_loss_cursor
+        self.status.journal_loss_reset_account = account_login
         self.status.last_updated = int(time.time())
         try:
             self.save()

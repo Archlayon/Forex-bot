@@ -1,11 +1,8 @@
-"""Multi-source Forex news aggregation with pluggable adapters and sentiment analysis.
+"""Multi-source Forex news aggregation with deterministic sentiment analysis.
 
 Each news source implements the ``NewsSource`` protocol and fails gracefully
 (returning an empty list on any error). The ``NewsAggregator`` deduplicates
-headlines across sources, and the ``SentimentAnalyzer`` classifies each article
-using either the local LLM (batched, up to 5 headlines per call) or a
-deterministic keyword fallback reusing the existing HIGH_IMPACT_NEWS_TERMS
-pattern from ``desk_news_interpretation``.
+headlines, and the ``SentimentAnalyzer`` uses fixed keyword rules.
 """
 
 from __future__ import annotations
@@ -610,15 +607,13 @@ class NewsAggregator:
         self,
         sources: Sequence[NewsSource] | None = None,
         *,
-        llm_reviewer: Any | None = None,
         timeout: float = 10,
     ) -> None:
         if sources is None:
             sources = self._default_sources()
         self._sources = tuple(sources)
-        self._llm_reviewer = llm_reviewer
         self._timeout = timeout
-        self._sentiment_analyzer = SentimentAnalyzer(llm_reviewer=llm_reviewer)
+        self._sentiment_analyzer = SentimentAnalyzer()
 
     @staticmethod
     def _default_sources() -> tuple[NewsSource, ...]:
@@ -712,201 +707,12 @@ class NewsAggregator:
 
 
 class SentimentAnalyzer:
-    """Classifies news headlines using LLM (batched) or deterministic fallback."""
-
-    _BATCH_SIZE = 5
-    _VALID_SENTIMENTS = frozenset({"BULLISH", "BEARISH", "NEUTRAL"})
-    _VALID_IMPACTS = frozenset({"high", "medium", "low"})
-
-    def __init__(self, llm_reviewer: Any | None = None) -> None:
-        self._llm_reviewer = llm_reviewer
+    """Classifies news headlines using deterministic keyword rules."""
 
     def analyze(
         self, articles: Sequence[NewsArticle]
     ) -> tuple[SentimentResult, ...]:
-        if not articles:
-            return ()
-
-        # Check if LLM is available and enabled.
-        if self._llm_reviewer is not None and getattr(
-            self._llm_reviewer, "enabled", False
-        ):
-            return self._analyze_with_llm(articles)
-        return tuple(self._analyze_deterministic(articles))
-
-    # -- LLM path --
-
-    def _analyze_with_llm(
-        self, articles: Sequence[NewsArticle]
-    ) -> tuple[SentimentResult, ...]:
-        results: list[SentimentResult] = []
-        for batch in self._batches(articles, self._BATCH_SIZE):
-            batch_results = self._classify_batch(batch)
-            results.extend(batch_results)
-        return tuple(results)
-
-    def _batches(
-        self, articles: Sequence[NewsArticle], size: int
-    ) -> list[list[NewsArticle]]:
-        return [list(articles[i : i + size]) for i in range(0, len(articles), size)]
-
-    def _classify_batch(
-        self, batch: list[NewsArticle]
-    ) -> list[SentimentResult]:
-        """Send up to 5 headlines in one LLM call."""
-        if not batch:
-            return []
-
-        # Build a combined prompt for batch classification.
-        headlines_json = json.dumps(
-            [
-                {"index": i, "headline": a.headline[:200], "source": a.source}
-                for i, a in enumerate(batch)
-            ],
-            ensure_ascii=False,
-        )
-        setup = {
-            "symbol": "ALL",
-            "headline": headlines_json,
-            "base_currency": "ALL",
-            "quote_currency": "ALL",
-            "task": (
-                "Classify each of the following Forex news headlines. "
-                "Return a JSON array where each element has: "
-                '"index" (integer matching input), "direction" '
-                '("BULLISH"/"BEARISH"/"NEUTRAL"), "impact" '
-                '("high"/"medium"/"low"), "confidence" (0-100), '
-                '"should_block" (boolean), and "reasoning" (brief string). '
-                "Set should_block to true ONLY when impact is high AND the "
-                "headline is clearly directional against fresh entries."
-            ),
-        }
-
-        try:
-            advisory = self._llm_reviewer.review(
-                setup, purpose="news_interpretation"
-            )
-        except Exception as exc:
-            logger.warning(
-                "LLM batch classification failed: %s; falling back", exc
-            )
-            return self._analyze_deterministic(batch)
-
-        if not advisory.available or not advisory.summary:
-            return self._analyze_deterministic(batch)
-
-        # Parse the batch response. The summary field should contain a JSON
-        # array (or an object with an array) of classifications.
-        parsed = self._parse_batch_response(advisory.summary)
-        if parsed is None:
-            return self._analyze_deterministic(batch)
-
-        results: list[SentimentResult] = []
-        index_map: dict[int, NewsArticle] = {
-            i: article for i, article in enumerate(batch)
-        }
-        for item in parsed:
-            idx = item.get("index")
-            if not isinstance(idx, int) or idx not in index_map:
-                continue
-            article = index_map[idx]
-            results.append(self._build_result_from_llm(article, item))
-
-        # If the LLM didn't return all items, fill the gaps deterministically.
-        if len(results) < len(batch):
-            covered_indices = {
-                item.get("index")
-                for item in parsed
-                if isinstance(item.get("index"), int)
-            }
-            for i, article in enumerate(batch):
-                if i not in covered_indices:
-                    results.append(self._deterministic_single(article))
-
-        return results
-
-    @staticmethod
-    def _parse_batch_response(summary: str) -> list[dict] | None:
-        """Parse the LLM batch response into a list of classification dicts."""
-        # Try direct JSON parse first.
-        try:
-            parsed = json.loads(summary)
-            if isinstance(parsed, list):
-                return [item for item in parsed if isinstance(item, dict)]
-            if isinstance(parsed, dict) and "results" in parsed:
-                if isinstance(parsed["results"], list):
-                    return [
-                        item
-                        for item in parsed["results"]
-                        if isinstance(item, dict)
-                    ]
-        except json.JSONDecodeError:
-            pass
-
-        # Try to extract a JSON array from the text.
-        match = re.search(r"\[.*\]", summary, re.DOTALL)
-        if match:
-            try:
-                candidate = json.loads(match.group())
-                if isinstance(candidate, list):
-                    return [item for item in candidate if isinstance(item, dict)]
-            except json.JSONDecodeError:
-                pass
-
-        # Try to extract a JSON object with a "results" key.
-        match = re.search(r"\{.*\}", summary, re.DOTALL)
-        if match:
-            try:
-                candidate = json.loads(match.group())
-                if isinstance(candidate, dict) and "results" in candidate:
-                    if isinstance(candidate["results"], list):
-                        return [
-                            item
-                            for item in candidate["results"]
-                            if isinstance(item, dict)
-                        ]
-            except json.JSONDecodeError:
-                pass
-
-        return None
-
-    def _build_result_from_llm(
-        self, article: NewsArticle, data: dict
-    ) -> SentimentResult:
-        direction = str(data.get("direction", "NEUTRAL")).upper()
-        if direction not in self._VALID_SENTIMENTS:
-            direction = "NEUTRAL"
-
-        impact = str(data.get("impact", "low")).lower()
-        if impact not in self._VALID_IMPACTS:
-            impact = "low"
-
-        confidence_raw = data.get("confidence", 50)
-        try:
-            confidence_val = float(confidence_raw)
-        except (TypeError, ValueError):
-            confidence_val = 50.0
-        confidence = max(0.0, min(1.0, confidence_val / 100.0))
-
-        should_block = bool(data.get("should_block", False)) and impact == "high"
-        reasoning = str(data.get("reasoning", ""))[:300]
-
-        return SentimentResult(
-            headline=article.headline[:200],
-            source=article.source,
-            sentiment=direction,
-            impact=impact,
-            confidence=confidence,
-            reasoning=reasoning,
-            should_block=should_block,
-        )
-
-    # -- Deterministic fallback --
-
-    def _analyze_deterministic(
-        self, articles: Sequence[NewsArticle]
-    ) -> list[SentimentResult]:
-        return [self._deterministic_single(a) for a in articles]
+        return tuple(self._deterministic_single(article) for article in articles)
 
     @staticmethod
     def _deterministic_single(article: NewsArticle) -> SentimentResult:

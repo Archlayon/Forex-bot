@@ -105,7 +105,14 @@ def parse_gateway_result(text: str) -> "TradeProjectionRequestResult":
     lowered = raw.lower()
     if lowered.startswith("blocked") or "no close sent" in lowered:
         return result_from_rejected(None, raw, gateway_error=raw)
-    if "rejected" in lowered or "failed" in lowered or "returned no result" in lowered:
+    if "order_send returned no result" in lowered:
+        return result_from_unknown(raw, gateway_error=raw)
+    if (
+        "no order sent" in lowered
+        or "order_check returned no result" in lowered
+        or "rejected" in lowered
+        or "failed" in lowered
+    ):
         retcode_match = re.search(r"retcode\s+(-?\d+)", raw, re.IGNORECASE)
         retcode = int(retcode_match.group(1)) if retcode_match else None
         return result_from_rejected(retcode, raw, gateway_error=raw)

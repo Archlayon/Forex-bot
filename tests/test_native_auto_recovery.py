@@ -101,41 +101,50 @@ class NativeAutoRecoveryTests(unittest.TestCase):
 
         desk.strategy_candidate_table.get_children.assert_not_called()
 
-    def test_daily_strategy_sweep_runs_as_a_background_task_during_automation(self):
+    def test_initial_account_refresh_runs_after_the_window_is_ready(self):
+        desk = NativeDesk.__new__(NativeDesk)
+        desk.exit_pending = False
+        desk.last_cycle = None
+        desk.refresh = Mock()
+
+        desk._start_initial_refresh()
+
+        desk.refresh.assert_called_once_with()
+
+    def test_market_cycle_does_not_start_a_strategy_sweep_automatically(self):
+        class CycleStub:
+            pass
+
         desk = NativeDesk.__new__(NativeDesk)
         desk.stop_event = threading.Event()
         desk.stop_event.clear()
-        desk.strategy_sweep_status = Mock()
-        desk.busy = False
-        desk.strategy_sweep_busy = False
-        desk.coordinator = SimpleNamespace(
-            gateway=SimpleNamespace(read_backtest_pair=Mock()),
-            strategy_selection=SimpleNamespace(should_evaluate=Mock(return_value=True)),
-        )
+        desk.events = queue.Queue()
+        desk.events.put(("cycle", CycleStub()))
+        desk.busy = True
+        desk.cycle_busy = True
+        desk.demo_order_test_busy = False
+        desk._render = Mock()
+        desk._queue_telegram_trade_alerts = Mock()
+        desk._render_strategy_selection = Mock()
         desk._launch_strategy_sweep = Mock()
-        desk._strategy_sweep_settings = Mock(return_value=(1_000, 2, 10_000, 0.25, object()))
-        desk.background_tasks = {}
-        desk.background_task_issue = ""
-        desk.background_task_status = Mock()
-        cycle = SimpleNamespace(
-            account=SimpleNamespace(login=77, is_demo=True),
-            reports=(
-                SimpleNamespace(
-                    analysis=SimpleNamespace(symbol="EURUSD"),
-                    snapshot=SimpleNamespace(
-                        requested_symbol="EURUSD",
-                        candles_by_timeframe={"M5": (SimpleNamespace(timestamp=1_000),)},
-                    ),
-                ),
-            ),
-        )
 
-        with patch("native_desk.latest_completed_bar_timestamp", return_value=1_000):
-            desk._maybe_schedule_daily_strategy_sweep(cycle)
+        with patch("native_desk.DeskCycle", CycleStub):
+            desk._process_events()
 
-        desk._launch_strategy_sweep.assert_called_once()
-        self.assertEqual(desk._launch_strategy_sweep.call_args.args[0], ("EURUSD",))
-        self.assertTrue(desk._launch_strategy_sweep.call_args.kwargs["auto_select_demo"])
+        desk._launch_strategy_sweep.assert_not_called()
+
+    def test_strategy_sweep_requires_automation_to_be_stopped(self):
+        desk = NativeDesk.__new__(NativeDesk)
+        desk.stop_event = threading.Event()
+        desk.stop_event.clear()
+        desk.root = Mock()
+        desk.strategy_sweep_busy = False
+
+        with patch("native_desk.messagebox.showinfo") as showinfo:
+            desk._start_strategy_sweep()
+
+        showinfo.assert_called_once()
+        self.assertIn("Stop automation", showinfo.call_args.args[1])
 
     def test_candidate_sweep_does_not_change_live_demo_selection_mid_automation(self):
         desk = NativeDesk.__new__(NativeDesk)

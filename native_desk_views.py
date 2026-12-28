@@ -44,7 +44,6 @@ class DailyJournalCoordinator(Protocol):
 class LearningPageHost(Protocol):
     coordinator: LearningCoordinator
     last_cycle: DeskCycle | None
-    learning_llm_review_status: tk.StringVar
     risk_percent: tk.StringVar
     reward_risk: tk.StringVar
     daily_loss_limit: tk.StringVar
@@ -52,8 +51,6 @@ class LearningPageHost(Protocol):
     baseline_buttons: list[ttk.Button]
 
     def refresh(self) -> None: ...
-
-    def review_learning_memory(self) -> None: ...
 
     def reset_overall_baseline(self) -> None: ...
 
@@ -277,23 +274,6 @@ def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
         text="Refresh trade history",
         command=desk.refresh,
     ).pack(anchor="w", pady=(0, 8))
-    llm_review_row = ttk.Frame(parent)
-    llm_review_row.pack(fill="x", pady=(0, 8))
-    ttk.Button(
-        llm_review_row,
-        text="Review recent trades with local model",
-        command=desk.review_learning_memory,
-    ).pack(side="left")
-    tk.Label(
-        llm_review_row,
-        textvariable=desk.learning_llm_review_status,
-        bg=COLORS["panel"],
-        fg=COLORS["muted"],
-        anchor="w",
-        justify="left",
-        wraplength=760,
-        padx=10,
-    ).pack(side="left", fill="x", expand=True)
     try:
         report = desk.coordinator.journal.learning_report()
     except (OSError, sqlite3.Error, ValueError) as error:
@@ -390,21 +370,6 @@ def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
         padx=12,
         pady=8,
     ).pack(fill="x")
-    tk.Label(
-        parent,
-        text=(
-            "Optional local-model review uses only the current account's recent numeric "
-            "trade outcomes and market tags. It is separate from deterministic memory "
-            "and cannot change rankings, strategy rules, approvals, or orders."
-        ),
-        bg=COLORS["panel_alt"],
-        fg=COLORS["muted"],
-        anchor="w",
-        justify="left",
-        wraplength=950,
-        padx=12,
-        pady=8,
-    ).pack(fill="x", pady=(0, 8))
     tk.Label(
         parent,
         text=(

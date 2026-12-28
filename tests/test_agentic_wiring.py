@@ -1,7 +1,7 @@
-"""Integration tests for the agentic coordinator wiring.
+"""Integration tests for deterministic coordinator wiring.
 
-The pure modules (LLM debate, portfolio optimiser, news aggregation, research
-worker) have their own unit tests. This file covers the *seams*: what the
+The portfolio optimiser, news aggregation, and research worker have their own
+unit tests. This file covers the *seams*: what the
 coordinator actually constructs, what it passes into ``run_cycle``, what it
 attaches to ``PairAgentReport``, and — most importantly — that every advisory
 layer stays downstream of the deterministic safety floor.
@@ -29,12 +29,11 @@ from desk_agents import (
     PairResearchAgent,
 )
 from desk_journal import DemoTradeJournal
-from desk_llm_debate import DebateContext, LLMAgentOpinion, LLMDebateResult
 from desk_news_sources import AggregatedNews, NewsAggregator, NewsArticle
 from desk_order_result import parse_gateway_result
 from desk_portfolio import PositionSizingResult
 from desk_research_worker import ResearchWorker
-from desk_runtime import DeskAgentCoordinator, PairAgentReport
+from desk_runtime import DeskAgentCoordinator
 from desk_strategy import BASELINE_STRATEGY
 from mt5_demo import (
     DESK_MAGIC,
@@ -165,19 +164,6 @@ def _analysis(signal: str = "BUY") -> PairAnalysis:
     )
 
 
-def _debate_result(verdict: str = "APPROVE") -> LLMDebateResult:
-    return LLMDebateResult(
-        verdict=verdict,
-        confidence=0.75,
-        rationale="Advisory written reasoning.",
-        agent_opinions=(
-            LLMAgentOpinion("Market Analyst", "APPROVE", 0.7, "trend aligned"),
-        ),
-        llm_available=True,
-        fallback_used=False,
-    )
-
-
 def _sizing_result(adjusted: float = 0.1) -> PositionSizingResult:
     return PositionSizingResult(
         symbol="EURUSD",
@@ -245,25 +231,23 @@ class WiringTestBase(unittest.TestCase):
 class CapabilityWiringTests(WiringTestBase):
     def test_all_agentic_capabilities_are_opt_in(self):
         coordinator = self._coordinator()
-        self.assertFalse(coordinator.llm_debate_enabled)
         self.assertFalse(coordinator.portfolio_sizing_enabled)
         self.assertFalse(coordinator.multi_source_news_enabled)
         self.assertFalse(coordinator.research_worker_enabled)
-        self.assertIsNone(coordinator.llm_debate_engine)
         self.assertIsNone(coordinator._news_aggregator)
         self.assertIsNone(coordinator._research_worker)
         self.assertIsNone(coordinator._last_portfolio_metrics)
+        self.assertFalse(hasattr(coordinator, "local_llm_reviewer"))
+        self.assertFalse(hasattr(coordinator, "local_llm_trader"))
 
     def test_enabled_capabilities_construct_real_components(self):
         proposals = self.root / "proposals"
         coordinator = self._coordinator(
-            enable_llm_debate=True,
             enable_portfolio_sizing=True,
             enable_multi_source_news=True,
             enable_research_worker=True,
             research_proposals_dir=proposals,
         )
-        self.assertTrue(coordinator.llm_debate_enabled)
         self.assertTrue(coordinator.portfolio_sizing_enabled)
         self.assertTrue(coordinator.multi_source_news_enabled)
         self.assertTrue(coordinator.research_worker_enabled)
@@ -271,139 +255,25 @@ class CapabilityWiringTests(WiringTestBase):
         self.assertIsInstance(coordinator._research_worker, ResearchWorker)
         self.assertEqual(coordinator._research_worker.proposals_dir, proposals)
         self.assertEqual(coordinator._research_min_new_trades, 10)
-        # The debate engine requires a configured local LLM; an unconfigured
-        # reviewer still yields an engine (disabled) rather than a crash.
-        self.assertIsNotNone(coordinator.llm_debate_engine)
-        self.assertFalse(coordinator.llm_debate_engine.enabled)
-
-    def test_report_carries_new_advisory_fields_with_safe_defaults(self):
-        fields = {f.name: f for f in dataclasses.fields(PairAgentReport)}
-        self.assertIn("llm_debate", fields)
-        self.assertIn("portfolio_sizing", fields)
-        self.assertIsNone(fields["llm_debate"].default)
-        self.assertIsNone(fields["portfolio_sizing"].default)
 
     def test_component_construction_failure_never_breaks_coordinator(self):
         with mock.patch.object(
             desk_runtime, "NewsAggregator", side_effect=RuntimeError("no feeds")
         ), mock.patch.object(
             desk_runtime, "ResearchWorker", side_effect=RuntimeError("no dir")
-        ), mock.patch.object(
-            desk_runtime, "LLMDebateEngine", side_effect=RuntimeError("no model")
         ):
             coordinator = self._coordinator(
-                enable_llm_debate=True,
                 enable_multi_source_news=True,
                 enable_research_worker=True,
                 research_proposals_dir=self.root / "proposals",
             )
-        self.assertIsNone(coordinator.llm_debate_engine)
         self.assertIsNone(coordinator._news_aggregator)
         self.assertIsNone(coordinator._research_worker)
 
 
 # --------------------------------------------------------------------------- #
-# LLM debate seam
+# Removed local-model integration seam
 # --------------------------------------------------------------------------- #
-
-class LLMDebateWiringTests(WiringTestBase):
-    def _debate_kwargs(self, **overrides):
-        options = dict(
-            pair=SimpleNamespace(
-                requested_symbol="EURUSD", candles_by_timeframe={}
-            ),
-            analysis=SimpleNamespace(
-                signal="BUY", strategy_id=BASELINE_STRATEGY,
-                confluence_score=0.85, stop_distance=0.002,
-            ),
-            challenge=SimpleNamespace(approved=True, reasons=("spread ok",)),
-            regime=SimpleNamespace(regime="trend", bias="bullish", confidence=70.0),
-            thesis=SimpleNamespace(thesis="Continuation", invalidation=("1.09",)),
-            session=SimpleNamespace(session="London", is_liquid=True),
-            exposure=SimpleNamespace(largest_bucket="USD", largest_bucket_value=0.5),
-            memory_review=SimpleNamespace(message="No comparable setups"),
-            matched_news=(_news_item("ECB holds rates"),),
-            risk_check=SimpleNamespace(blocked=False),
-            recent_win_rate=0.6,
-            recent_drawdown_r=1.0,
-            reward_risk=2.0,
-        )
-        options.update(overrides)
-        return options
-
-    def test_debate_builds_structured_context_and_returns_result(self):
-        coordinator = self._coordinator(enable_llm_debate=True)
-        result = _debate_result()
-        coordinator.llm_debate_engine = mock.Mock()
-        coordinator.llm_debate_engine.debate.return_value = result
-        self.assertIs(coordinator._run_llm_debate(**self._debate_kwargs()), result)
-        context = coordinator.llm_debate_engine.debate.call_args.args[0]
-        self.assertIsInstance(context, DebateContext)
-        self.assertEqual(context.symbol, "EURUSD")
-        self.assertEqual(context.signal, "BUY")
-        self.assertTrue(context.risk_ok)
-        self.assertEqual(context.news_headlines, ("ECB holds rates",))
-        self.assertIn("trend", context.regime)
-        self.assertEqual(context.recent_win_rate, 0.6)
-
-    def test_debate_context_marks_deterministic_veto_as_not_risk_ok(self):
-        coordinator = self._coordinator(enable_llm_debate=True)
-        coordinator.llm_debate_engine = mock.Mock()
-        coordinator.llm_debate_engine.debate.return_value = _debate_result("REJECT")
-        kwargs = self._debate_kwargs(
-            challenge=SimpleNamespace(approved=False, reasons=("risk veto",)),
-        )
-        coordinator._run_llm_debate(**kwargs)
-        context = coordinator.llm_debate_engine.debate.call_args.args[0]
-        self.assertFalse(context.risk_ok)
-        self.assertIn("risk veto", context.risk_reason)
-
-    def test_debate_is_skipped_for_wait_signals_and_without_engine(self):
-        coordinator = self._coordinator(enable_llm_debate=True)
-        self.assertIsNone(
-            coordinator._run_llm_debate(**self._debate_kwargs(
-                analysis=SimpleNamespace(
-                    signal="WAIT", strategy_id=BASELINE_STRATEGY,
-                    confluence_score=0.0, stop_distance=None,
-                ),
-            ))
-        )
-        coordinator.llm_debate_engine = None
-        self.assertIsNone(coordinator._run_llm_debate(**self._debate_kwargs()))
-
-    def test_debate_failure_degrades_to_none(self):
-        coordinator = self._coordinator(enable_llm_debate=True)
-        coordinator.llm_debate_engine = mock.Mock()
-        coordinator.llm_debate_engine.debate.side_effect = RuntimeError("Ollama down")
-        self.assertIsNone(coordinator._run_llm_debate(**self._debate_kwargs()))
-
-    def test_llm_approval_cannot_override_a_deterministic_veto(self):
-        coordinator = self._coordinator(enable_llm_debate=True)
-        result = _debate_result("APPROVE")
-        coordinator.llm_debate_engine = mock.Mock()
-        coordinator.llm_debate_engine.debate.return_value = result
-        with contextlib.ExitStack() as stack:
-            self._force_signal(stack, coordinator, challenge_approved=False)
-            cycle = self._run(coordinator)
-        self.assertEqual(coordinator.gateway.orders, [])
-        self.assertIs(cycle.reports[0].llm_debate, result)
-        self.assertIn("BLOCKED", cycle.reports[0].action)
-        # The advisory result said APPROVE but the deterministic floor won.
-        self.assertEqual(result.verdict, "APPROVE")
-
-    def test_debate_result_is_attached_to_report_on_an_approved_cycle(self):
-        coordinator = self._coordinator(enable_llm_debate=True)
-        result = _debate_result("REJECT")
-        coordinator.llm_debate_engine = mock.Mock()
-        coordinator.llm_debate_engine.debate.return_value = result
-        with contextlib.ExitStack() as stack:
-            self._force_signal(stack, coordinator)
-            cycle = self._run(coordinator)
-        self.assertIs(cycle.reports[0].llm_debate, result)
-        # A REJECT advisory still does not veto a deterministically approved
-        # trade: the LLM layer is advisory in BOTH directions.
-        self.assertEqual(coordinator.gateway.orders, ["buy"])
-
 
 # --------------------------------------------------------------------------- #
 # Portfolio sizing seam
@@ -719,6 +589,23 @@ class OrderResultParsingTests(unittest.TestCase):
         ).is_blocked)
         self.assertTrue(parse_gateway_result("").is_unknown)
 
+    def test_gateway_no_send_is_rejected_but_ambiguous_send_stays_unknown(self):
+        self.assertTrue(
+            parse_gateway_result(
+                "MT5 initialize failed; no order sent."
+            ).is_blocked
+        )
+        self.assertTrue(
+            parse_gateway_result(
+                "MT5 order_check returned no result; no order sent."
+            ).is_blocked
+        )
+        self.assertTrue(
+            parse_gateway_result(
+                "MT5 order_send returned no result."
+            ).is_unknown
+        )
+
 
 # --------------------------------------------------------------------------- #
 # Config / safety-floor seams
@@ -726,7 +613,6 @@ class OrderResultParsingTests(unittest.TestCase):
 
 class ConfigAndSafetyTests(WiringTestBase):
     AGENTIC_FLAGS = (
-        "FOREX_LLM_DEBATE",
         "FOREX_PORTFOLIO_SIZING",
         "FOREX_MULTI_SOURCE_NEWS",
         "FOREX_RESEARCH_WORKER",
@@ -753,7 +639,6 @@ class ConfigAndSafetyTests(WiringTestBase):
 
     def test_every_advisory_layer_still_respects_the_demo_forward_gate(self):
         coordinator = self._coordinator(
-            enable_llm_debate=True,
             enable_portfolio_sizing=True,
             enable_multi_source_news=True,
             enable_research_worker=True,
@@ -773,7 +658,6 @@ class ConfigAndSafetyTests(WiringTestBase):
         coordinator = self._coordinator()
         cycle = self._run(coordinator)
         report = cycle.reports[0]
-        self.assertIsNone(report.llm_debate)
         self.assertIsNone(report.portfolio_sizing)
         self.assertEqual(coordinator.gateway.orders, [])
 

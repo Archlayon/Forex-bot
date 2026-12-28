@@ -24,11 +24,9 @@ Environment variables (all optional):
     FOREX_NEWS_GATE_MODE        News gate mode (default "deterministic")
     FOREX_EXIT_MANAGEMENT       "1" to enable exit management (default "1")
     FOREX_ENFORCE_DEMO_FORWARD  "1" to enforce demo-forward gate (default "0")
-    FOREX_LOCAL_LLM_ENABLED     "1" to enable local LLM advisory
     FOREX_SUPERVISION_ALERTS    "1" to enable Telegram crash alerts
     FOREX_TELEGRAM_BOT_TOKEN    Telegram bot token for crash alerts
     FOREX_TELEGRAM_CHAT_ID      Telegram chat ID for crash alerts
-    FOREX_LLM_DEBATE            "1" for advisory LLM multi-agent debate
     FOREX_PORTFOLIO_SIZING      "1" for downward-only portfolio risk sizing
     FOREX_MULTI_SOURCE_NEWS     "1" for RSS/central-bank news enrichment
     FOREX_RESEARCH_WORKER       "1" for human-gated offline proposals
@@ -40,7 +38,8 @@ Environment variables (all optional):
     FOREX_PLAYBOOK_SIGNALS      "1" for advisory research detector annotations
 
 SAFETY: The headless service preserves every safety boundary:
-  - LLM is advisory-only; deterministic RiskGuard is the hard floor.
+  - Trade signals and entry decisions use the configured deterministic strategy
+    and the same account, news/calendar, and risk gates as the desktop app.
   - Live orders require both --live flag AND FOREX_ALLOW_LIVE=1 env.
   - Demo-forward gate is enforced when enabled.
   - Kill switch is checked every cycle.
@@ -73,8 +72,6 @@ from desk_supervision import (
     SupervisorConfig,
     configure_logging,
 )
-from local_llm_advisor import LocalLLMReviewer
-from local_llm_trader import LocalLLMTrader
 
 __all__ = ["HeadlessService", "main"]
 
@@ -157,18 +154,10 @@ class HeadlessService:
 
     def _build_coordinator(self) -> DeskAgentCoordinator:
         """Construct the coordinator with env-controlled capability flags."""
-        reviewer = LocalLLMReviewer()
-        trader = LocalLLMTrader()
         return DeskAgentCoordinator(
-            local_llm_reviewer=reviewer,
-            local_llm_trader=trader,
             news_gate_mode=os.environ.get("FOREX_NEWS_GATE_MODE", "deterministic"),
             enable_exit_management=_env_flag("FOREX_EXIT_MANAGEMENT", "1"),
             enforce_demo_forward_gate=_env_flag("FOREX_ENFORCE_DEMO_FORWARD"),
-            # The headless service and the GUI desk honour the same opt-in
-            # agentic capabilities. Without these the service would silently
-            # ignore documented .env settings.
-            enable_llm_debate=_env_flag("FOREX_LLM_DEBATE"),
             enable_portfolio_sizing=_env_flag("FOREX_PORTFOLIO_SIZING"),
             enable_multi_source_news=_env_flag("FOREX_MULTI_SOURCE_NEWS"),
             enable_research_worker=_env_flag("FOREX_RESEARCH_WORKER"),

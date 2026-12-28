@@ -135,7 +135,6 @@ class ConfigurationTests(HeadlessTestBase):
 
     def test_build_coordinator_wires_all_opt_in_agentic_flags(self):
         with mock.patch.dict(os.environ, {
-            "FOREX_LLM_DEBATE": "1",
             "FOREX_PORTFOLIO_SIZING": "true",
             "FOREX_MULTI_SOURCE_NEWS": "yes",
             "FOREX_RESEARCH_WORKER": "on",
@@ -149,7 +148,7 @@ class ConfigurationTests(HeadlessTestBase):
                 HeadlessService()._build_coordinator()
         kwargs = factory.call_args.kwargs
         for name in (
-            "enable_llm_debate", "enable_portfolio_sizing",
+            "enable_portfolio_sizing",
             "enable_multi_source_news", "enable_research_worker",
             "enforce_shared_filters", "enable_playbook_signals",
         ):
@@ -157,15 +156,13 @@ class ConfigurationTests(HeadlessTestBase):
         self.assertEqual(kwargs["news_gate_mode"], "deterministic")
         self.assertTrue(kwargs["enable_exit_management"])  # default "1"
         self.assertFalse(kwargs["enforce_demo_forward_gate"])
-        self.assertIsNotNone(kwargs["local_llm_reviewer"])
-        self.assertIsNotNone(kwargs["local_llm_trader"])
 
     def test_build_coordinator_leaves_agentic_flags_off_by_default(self):
         with mock.patch.object(desk_headless, "DeskAgentCoordinator") as factory:
             HeadlessService()._build_coordinator()
         kwargs = factory.call_args.kwargs
         for name in (
-            "enable_llm_debate", "enable_portfolio_sizing",
+            "enable_portfolio_sizing",
             "enable_multi_source_news", "enable_research_worker",
             "enable_edge_decay", "enable_regime_strategy",
             "enforce_session_gate", "enforce_demo_forward_gate",

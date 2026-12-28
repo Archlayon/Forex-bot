@@ -750,9 +750,9 @@ class TestNewsAggregator(unittest.TestCase):
 class TestSentimentAnalyzer(unittest.TestCase):
     """Tests for SentimentAnalyzer."""
 
-    def test_llm_disabled_uses_deterministic(self):
-        """When LLM is None, the deterministic fallback should be used."""
-        analyzer = SentimentAnalyzer(llm_reviewer=None)
+    def test_deterministic_direction_classification(self):
+        """Sentiment classification remains deterministic."""
+        analyzer = SentimentAnalyzer()
         articles = [
             NewsArticle(
                 source="Test",
@@ -768,33 +768,13 @@ class TestSentimentAnalyzer(unittest.TestCase):
         # "surges" is bullish keyword.
         self.assertEqual(results[0].sentiment, "BULLISH")
 
-    def test_llm_not_enabled_uses_deterministic(self):
-        """When LLM reviewer exists but .enabled is False, use deterministic."""
-        reviewer = mock.MagicMock()
-        reviewer.enabled = False
-        analyzer = SentimentAnalyzer(llm_reviewer=reviewer)
-        articles = [
-            NewsArticle(
-                source="Test",
-                headline="USD plunges on weak GDP data",
-                summary="",
-                url="",
-                published_at="",
-                currencies_mentioned=("USD",),
-            ),
-        ]
-        results = analyzer.analyze(articles)
-        self.assertEqual(len(results), 1)
-        # "plunges" is bearish.
-        self.assertEqual(results[0].sentiment, "BEARISH")
-
     def test_empty_articles_returns_empty(self):
-        analyzer = SentimentAnalyzer(llm_reviewer=None)
+        analyzer = SentimentAnalyzer()
         results = analyzer.analyze([])
         self.assertEqual(results, ())
 
     def test_high_impact_keyword_sets_should_block(self):
-        analyzer = SentimentAnalyzer(llm_reviewer=None)
+        analyzer = SentimentAnalyzer()
         articles = [
             NewsArticle(
                 source="Test",
@@ -810,7 +790,7 @@ class TestSentimentAnalyzer(unittest.TestCase):
         self.assertEqual(results[0].impact, "high")
 
     def test_low_impact_no_block(self):
-        analyzer = SentimentAnalyzer(llm_reviewer=None)
+        analyzer = SentimentAnalyzer()
         articles = [
             NewsArticle(
                 source="Test",
@@ -826,7 +806,7 @@ class TestSentimentAnalyzer(unittest.TestCase):
         self.assertEqual(results[0].impact, "low")
 
     def test_bullish_detection(self):
-        analyzer = SentimentAnalyzer(llm_reviewer=None)
+        analyzer = SentimentAnalyzer()
         articles = [
             NewsArticle(
                 source="Test",
@@ -841,7 +821,7 @@ class TestSentimentAnalyzer(unittest.TestCase):
         self.assertEqual(results[0].sentiment, "BULLISH")
 
     def test_bearish_detection(self):
-        analyzer = SentimentAnalyzer(llm_reviewer=None)
+        analyzer = SentimentAnalyzer()
         articles = [
             NewsArticle(
                 source="Test",
@@ -856,7 +836,7 @@ class TestSentimentAnalyzer(unittest.TestCase):
         self.assertEqual(results[0].sentiment, "BEARISH")
 
     def test_neutral_when_no_direction(self):
-        analyzer = SentimentAnalyzer(llm_reviewer=None)
+        analyzer = SentimentAnalyzer()
         articles = [
             NewsArticle(
                 source="Test",
@@ -871,7 +851,7 @@ class TestSentimentAnalyzer(unittest.TestCase):
         self.assertEqual(results[0].sentiment, "NEUTRAL")
 
     def test_confidence_values(self):
-        analyzer = SentimentAnalyzer(llm_reviewer=None)
+        analyzer = SentimentAnalyzer()
         high_impact = [
             NewsArticle("T", "Fed rate decision sparks volatility", "", "", "", (), None),
         ]
@@ -882,63 +862,6 @@ class TestSentimentAnalyzer(unittest.TestCase):
         low_results = analyzer.analyze(low_impact)
         self.assertAlmostEqual(high_results[0].confidence, 0.9)
         self.assertAlmostEqual(low_results[0].confidence, 0.4)
-
-    def test_batching_with_llm(self):
-        """Test that LLM path batches articles correctly."""
-        reviewer = mock.MagicMock()
-        reviewer.enabled = True
-        reviewer.review.return_value = mock.MagicMock(
-            available=True,
-            summary=json.dumps([
-                {"index": i, "direction": "NEUTRAL", "impact": "low",
-                 "confidence": 50, "should_block": False, "reasoning": "test"}
-                for i in range(5)
-            ]),
-        )
-        analyzer = SentimentAnalyzer(llm_reviewer=reviewer)
-        articles = [
-            NewsArticle("T", f"Headline {i}", "", "", "", (), None)
-            for i in range(12)
-        ]
-        results = analyzer.analyze(articles)
-        self.assertEqual(len(results), 12)
-        # Should have been called 3 times (5 + 5 + 2).
-        self.assertGreaterEqual(reviewer.review.call_count, 2)
-
-    def test_llm_failure_falls_back_to_deterministic(self):
-        """When LLM raises, fall back to deterministic."""
-        reviewer = mock.MagicMock()
-        reviewer.enabled = True
-        reviewer.review.side_effect = Exception("LLM unavailable")
-        analyzer = SentimentAnalyzer(llm_reviewer=reviewer)
-        articles = [
-            NewsArticle("T", "USD surges on Fed rate decision", "", "", "", ("USD",), None),
-        ]
-        results = analyzer.analyze(articles)
-        self.assertEqual(len(results), 1)
-        # Deterministic should still classify.
-        self.assertIn(results[0].sentiment, ("BULLISH", "BEARISH", "NEUTRAL"))
-
-    def test_llm_returns_no_summary_falls_back(self):
-        """When LLM returns no summary, fall back to deterministic."""
-        reviewer = mock.MagicMock()
-        reviewer.enabled = True
-        reviewer.review.return_value = mock.MagicMock(
-            available=True,
-            summary="",
-        )
-        analyzer = SentimentAnalyzer(llm_reviewer=reviewer)
-        articles = [
-            NewsArticle("T", "USD surges on Fed rate decision", "", "", "", ("USD",), None),
-        ]
-        results = analyzer.analyze(articles)
-        self.assertEqual(len(results), 1)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# aggregate_sentiment tests
-# ─────────────────────────────────────────────────────────────────────────────
-
 
 class TestAggregateSentiment(unittest.TestCase):
     """Tests for aggregate_sentiment."""

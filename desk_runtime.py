@@ -64,7 +64,6 @@ from desk_kill_switch import PortfolioKillSwitch
 from desk_kronos import KronosAdapter
 from desk_learned_setups import LearnedSetupsStore, record_trade_as_learned_setup
 from desk_learning import TradePathMetrics, TradeTick, analyze_trade_path
-from desk_llm_debate import DebateContext, LLMDebateEngine, LLMDebateResult
 from desk_market_state import (
     build_thesis,
     classify_regime,
@@ -109,8 +108,6 @@ from desk_strategy_playbook import (
     playbook_fields,
     symbol_playbook,
 )
-from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
-from local_llm_trader import LLMTradeDecision, LocalLLMTrader, TraderContext
 from mt5_demo import (
     DESK_MAGIC,
     AccountSnapshot,
@@ -161,10 +158,9 @@ def resolve_news_gate_mode(value: str | None = None) -> str:
     """Resolve the news gate mode, failing closed on unknown configuration.
 
     The library default is ``required`` (fail closed). The desktop app opts
-    into ``deterministic`` — which needs no LLM or API key but still blocks
-    high-impact event headlines — via ``FOREX_NEWS_GATE_MODE``. ``required``
-    remains the governed demo-forward mode (LLM semantic gate + fail-closed
-    feeds).
+    into ``deterministic`` via ``FOREX_NEWS_GATE_MODE``. Both modes use the
+    fixed high-impact keyword filter; ``required`` also blocks when the news
+    feed is unavailable.
     """
     raw = (
         value
@@ -364,11 +360,8 @@ class PairAgentReport:
     lot_note: str
     action: str
     memory_review: TradeMemoryReview | None = None
-    trader_decision: LLMTradeDecision | None = None
     trade_projection: TradeProjection | None = None
-    llm_advisory: LocalLLMAdvisory | None = None
     agent_verdict: DebateVerdict | None = None
-    llm_debate: LLMDebateResult | None = None
     portfolio_sizing: object = None  # PositionSizingResult or None
     edge_decay: EdgeAssessment | None = None
     # Research-only catalog annotations; never runtime strategy ids.
@@ -604,13 +597,10 @@ class DeskAgentCoordinator:
         enable_kronos: bool | None = None,
         kronos_adapter: KronosAdapter | None = None,
         strategy_selection_path: Path | None = None,
-        local_llm_reviewer: LocalLLMReviewer | None = None,
-        local_llm_trader: LocalLLMTrader | None = None,
         news_gate_mode: str | None = None,
         enable_exit_management: bool = False,
         enforce_demo_forward_gate: bool = False,
         demo_forward_config: Mapping[str, object] | None = None,
-        enable_llm_debate: bool = False,
         enable_portfolio_sizing: bool = False,
         enable_multi_source_news: bool = False,
         enable_research_worker: bool = False,
@@ -657,7 +647,6 @@ class DeskAgentCoordinator:
         }
         self.news_gate_mode = resolve_news_gate_mode(news_gate_mode)
         self.challenge_agent = ChallengeAgent(
-            local_llm_reviewer=local_llm_reviewer,
             blocked_trades_store=BlockedTradeStore.load(),
             news_gate_mode=self.news_gate_mode,
         )
@@ -666,8 +655,6 @@ class DeskAgentCoordinator:
         if kill_switch_path is None and state_path is not None:
             kill_switch_path = state_path.with_name("portfolio_kill_switch.json")
         self.portfolio_kill_switch = PortfolioKillSwitch(kill_switch_path)
-        self.local_llm_reviewer = local_llm_reviewer or LocalLLMReviewer()
-        self.local_llm_trader = local_llm_trader
         self.learned_setups = LearnedSetupsStore.load()
         self.blocked_trades = self.challenge_agent.blocked_trades_store
         self._risk_guard = RiskGuard(
@@ -726,21 +713,7 @@ class DeskAgentCoordinator:
             frozen_config=self.demo_forward_config,
         )
 
-        # --- Agentic capability layer (LLM debate, portfolio, news, research) #
-        # LLM multi-agent debate: real language-based reasoning with four
-        # specialist agents (analyst, risk manager, strategist, coordinator).
-        # Advisory-only — deterministic RiskGuard remains the hard floor.
-        self.llm_debate_enabled = bool(enable_llm_debate)
-        self.llm_debate_engine: LLMDebateEngine | None = None
-        if self.llm_debate_enabled:
-            try:
-                self.llm_debate_engine = LLMDebateEngine(
-                    reviewer=self.local_llm_reviewer,
-                    enabled=self.local_llm_reviewer.enabled,
-                )
-            except Exception:
-                self.llm_debate_engine = None
-
+        # --- Agentic capability layer (portfolio, news, research) ---------- #
         # Portfolio-level risk optimization: VaR, Kelly, correlation-aware sizing.
         # Reduces per-trade risk when portfolio risk is elevated; never increases
         # above the base risk_percent.
@@ -753,9 +726,7 @@ class DeskAgentCoordinator:
         self._news_aggregator: NewsAggregator | None = None
         if self.multi_source_news_enabled:
             try:
-                self._news_aggregator = NewsAggregator(
-                    llm_reviewer=self.local_llm_reviewer,
-                )
+                self._news_aggregator = NewsAggregator()
             except Exception:
                 self._news_aggregator = None
 
@@ -989,7 +960,13 @@ class DeskAgentCoordinator:
             raise RuntimeError(
                 "Kill-switch reset refused: unresolved order attempts require broker reconciliation first."
             )
-        self.portfolio_kill_switch.reset()
+        journal_loss_cursor = self.journal.latest_closed_position_cursor(
+            account.login
+        )
+        self.portfolio_kill_switch.reset(
+            journal_loss_cursor=journal_loss_cursor,
+            account_login=account.login,
+        )
         return "Portfolio kill-switch reset for the verified account. Start automation manually when ready."
     # -- Strategy selection ------------------------------------------------ #
 
@@ -1155,7 +1132,6 @@ class DeskAgentCoordinator:
         risk_percent: float = 0.25,
         account_login: int | None = None,
         auto_select_demo: bool = False,
-        allow_llm_review: bool = True,
     ) -> StrategySweepResult:
         """Compare every fixed candidate, persist the evaluation, and rank them."""
         if not isinstance(self.gateway, HistoricalDataGateway):
@@ -1213,39 +1189,6 @@ class DeskAgentCoordinator:
             f"Recommendation: {recommendation.strategy_id or 'none'} "
             f"— {recommendation.reason}"
         )
-
-        if allow_llm_review and getattr(self.local_llm_reviewer, "enabled", False):
-            try:
-                candidates = [
-                    {
-                        "strategy_id": score.strategy_id,
-                        "trades": score.trades,
-                        "positive_folds": score.positive_folds,
-                        "nonempty_folds": score.nonempty_folds,
-                        "expectancy_r": score.expectancy_r,
-                        "max_drawdown_r": score.max_drawdown_r,
-                        "holdout_trades": score.holdout_trades,
-                        "holdout_net_r": score.holdout_net_r,
-                        "realized_trades": score.realized_trades,
-                        "realized_net_r": score.realized_net_r,
-                    }
-                    for score in recommendation.scores
-                ]
-                advisory = self.local_llm_reviewer.review_strategy_evaluation(
-                    symbol, candidates
-                )
-                if advisory is not None and advisory.available and advisory.summary:
-                    lines.extend(
-                        [
-                            "",
-                            "Local model shadow review (advisory only — it cannot change "
-                            "the fixed ranking):",
-                            advisory.summary,
-                        ]
-                    )
-                    lines.append("Commentary is separate from the fixed ranking.")
-            except Exception as error:
-                lines.append(f"Local model shadow review unavailable: {type(error).__name__}.")
 
         if latest_bar is not None and latest_bar > 0:
             try:
@@ -1516,68 +1459,6 @@ class DeskAgentCoordinator:
             if any(news_mentions_currency(searchable, currency) for currency in currencies):
                 matches.append(item)
         return tuple(matches[:8])
-
-    # -- LLM multi-agent debate (advisory layer) --------------------------- #
-
-    def _run_llm_debate(
-        self,
-        *,
-        pair: PairSnapshot,
-        analysis: PairAnalysis,
-        challenge: Challenge,
-        regime: object,
-        thesis: object,
-        session: object,
-        exposure: object,
-        memory_review: TradeMemoryReview | None,
-        matched_news: Sequence[NewsItem],
-        risk_check: object | None,
-        recent_win_rate: float | None,
-        recent_drawdown_r: float | None,
-        reward_risk: float,
-    ) -> LLMDebateResult | None:
-        """Run the LLM multi-agent debate for advisory written reasoning.
-
-        This is purely advisory: the deterministic RiskGuard, challenger, and
-        agent debate remain the hard floor for execution. The LLM debate adds
-        professional-quality written reasoning that is logged and displayed.
-        """
-        if self.llm_debate_engine is None:
-            return None
-        if analysis.signal not in {"BUY", "SELL"}:
-            return None
-        try:
-            context = DebateContext(
-                symbol=pair.requested_symbol,
-                signal=analysis.signal,
-                strategy_id=analysis.strategy_id,
-                regime=f"{regime.regime} bias={regime.bias} conf={regime.confidence:.0f}%",
-                session=f"{session.session} ({'liquid' if session.is_liquid else 'thin'})",
-                confluence=analysis.confluence_score or 0.0,
-                risk_ok=bool(challenge.approved and risk_check is not None and not risk_check.blocked),
-                risk_reason="; ".join(challenge.reasons) if challenge.reasons else "",
-                stop_distance=analysis.stop_distance,
-                reward_risk=reward_risk,
-                thesis=thesis.thesis,
-                invalidation="; ".join(thesis.invalidation),
-                h1_bias=_sma_bias(pair.candles_by_timeframe.get("H1", ())),
-                m15_bias=_sma_bias(pair.candles_by_timeframe.get("M15", ())),
-                m5_crossover=_sma_bias(pair.candles_by_timeframe.get("M5", ())),
-                memory_summary=(
-                    memory_review.message if memory_review is not None
-                    else "No comparable setups stored."
-                ),
-                news_headlines=tuple(h.headline for h in matched_news[:5]),
-                currency_exposure_summary=(
-                    f"{exposure.largest_bucket} net {exposure.largest_bucket_value:+.2f}"
-                    if exposure.largest_bucket else "No open exposure"
-                ),
-                recent_win_rate=recent_win_rate,
-                recent_drawdown_r=recent_drawdown_r,
-            )
-            return self.llm_debate_engine.debate(context)
-        except Exception:
-            return None
 
     # -- Portfolio-level risk optimization --------------------------------- #
 
@@ -2132,7 +2013,7 @@ class DeskAgentCoordinator:
                     bot_status = "BLOCKED: live-account order execution has not been explicitly authorized."
             else:
                 bot_status = "BLOCKED: this MT5 account is not supported for automated trading."
-        elif can_open:
+        elif can_manage:
             risk_status_account_id = broker.account.login
             risk_status_trade_mode = broker.account.trade_mode
             risk_status = self.daily_guard.evaluate(
@@ -2141,12 +2022,11 @@ class DeskAgentCoordinator:
                 max_overall_loss_percent,
                 broker.account.login,
             )
-            can_open = risk_status.allowed
-            bot_status = (
-                f"Automation active. {risk_status.message}"
-                if risk_status.allowed
-                else f"Automation stopped. {risk_status.message}"
-            )
+            can_open = can_open and risk_status.allowed
+            if not risk_status.allowed:
+                bot_status = f"Automation stopped. {risk_status.message}"
+            elif can_open:
+                bot_status = f"Automation active. {risk_status.message}"
             if risk_status.close_required:
                 unconfirmed_pairs = [
                     pair.requested_symbol
@@ -2351,7 +2231,6 @@ class DeskAgentCoordinator:
         reports = []
         for pair in broker.pairs:
             trade_projection = None
-            trader_decision = None
             pair_agent = self.pair_agents.get(pair.requested_symbol)
             if pair_agent is None:
                 pair_agent = PairResearchAgent()
@@ -2478,9 +2357,8 @@ class DeskAgentCoordinator:
                 )
             )
 
-            # --- Memory critic (README promised it; runtime hardcoded None) - #
-            # Computed before the advisory setup so the local LLM sees real
-            # comparable-setup memory instead of a placeholder.
+            # Evaluate the deterministic journal-based memory critic before
+            # the entry gates so its result is available for this setup.
             memory_review = None
             if (
                 analysis.signal in {"BUY", "SELL"}
@@ -2500,72 +2378,6 @@ class DeskAgentCoordinator:
                     )
                 except (OSError, sqlite3.Error, ValueError, AttributeError):
                     memory_review = None
-
-            # Local LLM trader decision + advisory
-            trader_decision = None
-            llm_advisory = None
-            if self.local_llm_trader is not None and self.local_llm_trader.enabled and analysis.signal in {"BUY", "SELL"}:
-                try:
-                    trader_context = TraderContext(
-                        symbol=pair.requested_symbol,
-                        candles_by_timeframe=pair.candles_by_timeframe,
-                        positions=tuple(p for p in pair.positions if p.magic == DESK_MAGIC),
-                        account_equity=broker.account.equity,
-                        account_balance=broker.account.balance,
-                        spread_points=pair.spread,
-                        atr_points=analysis.atr,
-                        h1_bias=_sma_bias(pair.candles_by_timeframe.get("H1", ())),
-                        m15_bias=_sma_bias(pair.candles_by_timeframe.get("M15", ())),
-                        m5_crossover=_sma_bias(pair.candles_by_timeframe.get("M5", ())),
-                        confluence_score=analysis.confluence_score,
-                        news_headlines=tuple(h.headline for h in matched_news),
-                        strategy_id=analysis.strategy_id,
-                        fast_sma_period=FAST_PERIOD,
-                        slow_sma_period=SLOW_PERIOD,
-                        stop_atr_multiplier=STOP_ATR_MULTIPLIER,
-                        max_open_positions=MAX_OPEN_DESK_POSITIONS,
-                        spread_max_atr_percent=15.0,
-                        confluence_threshold=0.50,
-                        min_confidence=50,
-                        risk_percent_per_trade=risk_percent,
-                    )
-                    trader_decision = self.local_llm_trader.decide(trader_context)
-                except Exception:
-                    trader_decision = None
-
-            # Local LLM shadow advisory (always runs for context)
-            try:
-                setup = {
-                    "symbol": pair.requested_symbol,
-                    "signal": analysis.signal,
-                    "strategy": analysis.strategy_id,
-                    "session": (
-                        f"{analysis.session} / {session.session} "
-                        f"({'liquid' if session.is_liquid else 'thin'}; "
-                        f"new entries {'allowed' if session.allows_new_entries else 'blocked'})"
-                    ),
-                    "regime": (
-                        f"{regime.regime} bias={regime.bias} "
-                        f"confidence={regime.confidence:.0f}% — {regime.reason}"
-                    ),
-                    "confluence": analysis.confluence_score,
-                    "memory": (
-                        memory_review.message
-                        if memory_review is not None
-                        else "No comparable setups stored."
-                    ),
-                    "deterministic_risk_veto": not challenge.approved,
-                    "research_summary": (
-                        f"{analysis.reason} Thesis: {thesis.thesis} "
-                        f"Invalidation: {'; '.join(thesis.invalidation)}"
-                    )[:1200],
-                    "timeframe_context": "; ".join(analysis.timeframe_status),
-                }
-                llm_advisory = self.local_llm_reviewer.review(setup, purpose="setup")
-            except Exception:
-                # The advisory channel is optional shadow commentary only; a
-                # reviewer failure must never affect deterministic execution.
-                llm_advisory = None
 
             lot_preview = None
             lot_note = "Lot sizing unavailable until MT5 symbol specifications are loaded."
@@ -2614,29 +2426,6 @@ class DeskAgentCoordinator:
                     )
                 except Exception:
                     agent_verdict = None
-
-            # --- LLM multi-agent debate (advisory written reasoning) ------- #
-            # Runs AFTER the deterministic debate. The LLM debate produces
-            # professional-quality written reasoning from four specialist
-            # agents (analyst, risk manager, strategist, coordinator) but
-            # can NEVER approve a trade that the deterministic debate rejected.
-            llm_debate_result = None
-            if analysis.signal in {"BUY", "SELL"}:
-                llm_debate_result = self._run_llm_debate(
-                    pair=pair,
-                    analysis=analysis,
-                    challenge=challenge,
-                    regime=regime,
-                    thesis=thesis,
-                    session=session,
-                    exposure=exposure,
-                    memory_review=memory_review,
-                    matched_news=matched_news,
-                    risk_check=risk_check,
-                    recent_win_rate=recent_win_rate,
-                    recent_drawdown_r=recent_drawdown_r,
-                    reward_risk=reward_risk,
-                )
 
             # --- Portfolio-level risk sizing -------------------------------- #
             # Adjust per-trade risk based on portfolio VaR, correlation, and
@@ -2822,49 +2611,70 @@ class DeskAgentCoordinator:
                         # Durable, crash-safe one-bar dedup: record the
                         # attempt BEFORE the broker call so a restart can
                         # reconcile an ambiguous fill.
-                        if not risk_check.blocked and m5_close is not None and self.order_state is not None:
-                            try:
-                                self.order_state.record_order_attempt(
-                                    symbol=pair.requested_symbol,
-                                    side=analysis.signal,
-                                    closed_bar_timestamp=m5_close,
-                                    volume=float(lot_preview or 0.0),
-                                    stop_loss=None,
-                                    take_profit=None,
-                                    order_type=analysis.signal,
-                                )
-                            except Exception:
-                                pass
                         if risk_check.blocked:
                             action = "BLOCKED: " + risk_check.reason
                         elif m5_close is None:
                             action = "BLOCKED: completed M5 bar is unavailable; order state cannot be persisted."
+                        elif self.order_state is None:
+                            action = "BLOCKED: durable order state is unavailable; new entries are halted."
                         else:
-                            # LLM trader is advisory-only: its decision is logged for
-                            # context but deterministic rules own sizing and execution.
-                            # Use desk-default risk and reward/risk, never the LLM's.
-                            advisory_note = ""
-                            if trader_decision is not None and trader_decision.available:
-                                advisory_note = (
-                                    f" LLM advisory: {trader_decision.action} "
-                                    f"(conf {trader_decision.confidence}%) — "
-                                    f"{trader_decision.reasoning[:80]}"
-                            )
-                        if m5_close is not None:
-                            self._orders_attempted_bars.add(
-                                (pair.requested_symbol, m5_close)
-                            )
-                        if advisory_note:
-                            action += advisory_note
+                            entry_price = pair.ask if analysis.signal == "BUY" else pair.bid
+                            if entry_price is None or analysis.stop_distance is None:
+                                action = "BLOCKED: entry price or stop distance is unavailable."
+                            else:
+                                stop_loss = (
+                                    entry_price - analysis.stop_distance
+                                    if analysis.signal == "BUY"
+                                    else entry_price + analysis.stop_distance
+                                )
+                                take_profit = (
+                                    entry_price + analysis.stop_distance * reward_risk
+                                    if analysis.signal == "BUY"
+                                    else entry_price - analysis.stop_distance * reward_risk
+                                )
+                                try:
+                                    self.order_state.record_order_attempt(
+                                        symbol=pair.requested_symbol,
+                                        side=analysis.signal,
+                                        closed_bar_timestamp=m5_close,
+                                        volume=float(lot_preview or 0.0),
+                                        stop_loss=stop_loss,
+                                        take_profit=take_profit,
+                                        order_type=analysis.signal,
+                                    )
+                                except (OSError, sqlite3.Error, ValueError) as error:
+                                    action = (
+                                        "BLOCKED: durable order state could not be recorded "
+                                        f"({error})."
+                                    )
+                                else:
+                                    self._orders_attempted_bars.add(
+                                        (pair.requested_symbol, m5_close)
+                                    )
+                                    action = self._place_order(
+                                        pair,
+                                        analysis,
+                                        broker.account,
+                                        risk_percent=adjusted_risk_percent,
+                                        reward_risk=reward_risk,
+                                        allow_live_orders=allow_live_orders,
+                                    )
                         order_result = parse_gateway_result(action)
-                        if order_result.ticket is not None and self.order_state is not None and m5_close is not None:
+                        if (
+                            self.order_state is not None
+                            and m5_close is not None
+                            and self.order_state.has_order_attempt(
+                                pair.requested_symbol, m5_close
+                            )
+                        ):
                             try:
-                                if order_result.is_filled:
+                                if order_result.is_filled and order_result.ticket is not None:
                                     self.order_state.mark_order_filled(
                                         symbol=pair.requested_symbol,
                                         closed_bar_timestamp=m5_close,
                                         broker_ticket=order_result.ticket,
                                         magic_number=DESK_MAGIC,
+                                        comment=action,
                                     )
                                 elif order_result.is_blocked:
                                     self.order_state.mark_order_rejected(
@@ -2872,186 +2682,89 @@ class DeskAgentCoordinator:
                                         closed_bar_timestamp=m5_close,
                                         reason=order_result.reason[:200],
                                     )
-                            except Exception:
-                                pass
-                        if "filled;" in action:
-                                )
-                            entry_price = pair.ask if analysis.signal == "BUY" else pair.bid
-                            assert entry_price is not None and analysis.stop_distance is not None
-                            stop_loss = entry_price - analysis.stop_distance if analysis.signal == "BUY" else entry_price + analysis.stop_distance
-                            take_profit = entry_price + analysis.stop_distance * reward_risk if analysis.signal == "BUY" else entry_price - analysis.stop_distance * reward_risk
-                            try:
-                                self.order_state.record_order_attempt(
-                                    symbol=pair.requested_symbol,
-                                    side=analysis.signal,
-                                    closed_bar_timestamp=m5_close,
-                                    volume=lot_preview,
-                                    stop_loss=stop_loss,
-                                    take_profit=take_profit,
-                                    order_type=analysis.signal,
-                                )
-                            except (OSError, sqlite3.Error, ValueError) as error:
-                                action = f"BLOCKED: durable order state could not be recorded ({error})."
-                            else:
-                                action = self._place_order(
-                                    pair,
-                                    analysis,
-                                    broker.account,
-                                    risk_percent=risk_percent,
-                                    reward_risk=reward_risk,
-                                    allow_live_orders=allow_live_orders,
-                                )
-                                self._orders_attempted_bars.add(
-                                    (pair.requested_symbol, m5_close)
-                                )
-                                ticket_match = re.search(r"\bticket\s+(\d+)", action, re.IGNORECASE)
-                                if ticket_match is not None and "filled" in action.lower():
-                                    self.order_state.mark_order_filled(
-                                        symbol=pair.requested_symbol,
-                                        closed_bar_timestamp=m5_close,
-                                        broker_ticket=int(ticket_match.group(1)),
-                                        magic_number=DESK_MAGIC,
-                                        comment=action,
-                                    )
-                                context = {
-                                    "strategy_version": STRATEGY_LIBRARY_VERSION,
-                                    "strategy_id": analysis.strategy_id,
-                                    "market_regime": regime.regime,
-                                    "regime_bias": regime.bias,
-                                    "session": session.session,
-                                    "thesis": thesis.thesis,
-                                    "invalidation": thesis.invalidation,
-                                    "net_currency_exposure": exposure.net_currency_exposure,
-                                    "signal": analysis.signal,
-                                    "rationale": analysis.reason,
-                                    "timeframes": analysis.timeframe_status,
-                                    "challenge": challenge.verdict,
-                                    "challenge_reasons": challenge.reasons,
-                                    "risk_percent": risk_percent,
-                                    "reward_risk": reward_risk,
-                                    "stop_distance": analysis.stop_distance,
-                                    "tick_size": pair.tick_size,
-                                    "tick_value": pair.tick_value,
-                                    "atr": analysis.atr,
-                                    "spread": pair.spread,
-                                    "matched_news": [
-                                        item.headline for item in matched_news
-                                    ],
-                                    "relevant_high_impact_events": [
-                                        event.event
-                                        for event in relevant_high_impact_events(
-                                            pair.requested_symbol,
-                                            calendar_events,
-                                        )
-                                    ],
-                                    "lot_preview": lot_preview,
-                                }
-                                try:
-                                    if broker.account.login is None:
-                                        raise ValueError(
-                                            "account login is unavailable for context attribution"
-                                        )
-                                    self.journal.record_trade_context(
-                                        account_login=broker.account.login,
-                                        order_ticket=int(ticket_match),
-                                        symbol=pair.symbol,
-                                        side=analysis.signal,
-                                        context=context,
-                                    )
-                                    )
-                                elif "blocked" in action.lower() or "rejected" in action.lower():
-                                    self.order_state.mark_order_rejected(
-                                        symbol=pair.requested_symbol,
-                                        closed_bar_timestamp=m5_close,
-                                        reason=action,
-                                    )
                                 else:
                                     self.order_state.mark_order_unknown(
                                         symbol=pair.requested_symbol,
                                         closed_bar_timestamp=m5_close,
-                                        reason=action,
+                                        reason=order_result.reason[:200],
                                     )
-                            if advisory_note:
-                                action += advisory_note
-                            if "filled;" in action:
-                                ticket_match = re.search(
-                                    r"\bfilled;\s*ticket\s+(\d+)",
-                                    action,
-                                    re.IGNORECASE,
+                            except (OSError, sqlite3.Error, ValueError) as error:
+                                action += (
+                                    " WARNING: broker result could not be persisted; "
+                                    f"reconciliation is required ({error})."
                                 )
-                                if ticket_match is None:
-                                    action += (
-                                        " Learning review warning: filled order ticket "
-                                        "could not be parsed, so entry context may not link."
+                        if order_result.is_filled and order_result.ticket is not None:
+                            context = {
+                                "strategy_version": STRATEGY_LIBRARY_VERSION,
+                                "strategy_id": analysis.strategy_id,
+                                "market_regime": regime.regime,
+                                "regime_bias": regime.bias,
+                                "session": session.session,
+                                "thesis": thesis.thesis,
+                                "invalidation": thesis.invalidation,
+                                "net_currency_exposure": exposure.net_currency_exposure,
+                                "signal": analysis.signal,
+                                "rationale": analysis.reason,
+                                "timeframes": analysis.timeframe_status,
+                                "challenge": challenge.verdict,
+                                "challenge_reasons": challenge.reasons,
+                                "risk_percent": risk_percent,
+                                "reward_risk": reward_risk,
+                                "stop_distance": analysis.stop_distance,
+                                "tick_size": pair.tick_size,
+                                "tick_value": pair.tick_value,
+                                "atr": analysis.atr,
+                                "spread": pair.spread,
+                                "matched_news": [
+                                    item.headline for item in matched_news
+                                ],
+                                "relevant_high_impact_events": [
+                                    event.event
+                                    for event in relevant_high_impact_events(
+                                        pair.requested_symbol,
+                                        calendar_events,
                                     )
-                                else:
-                                    context = {
-                                        "strategy_version": "mtf-h4-h1-m30-m15-m5-v2",
-                                        "signal": analysis.signal,
-                                        "rationale": analysis.reason,
-                                        "timeframes": analysis.timeframe_status,
-                                        "challenge": challenge.verdict,
-                                        "challenge_reasons": challenge.reasons,
-                                        "risk_percent": risk_percent,
-                                        "reward_risk": reward_risk,
-                                        "stop_distance": analysis.stop_distance,
-                                        "tick_size": pair.tick_size,
-                                        "tick_value": pair.tick_value,
-                                        "atr": analysis.atr,
-                                        "spread": pair.spread,
-                                        "matched_news": [
-                                            item.headline for item in matched_news
-                                        ],
-                                        "relevant_high_impact_events": [
-                                            event.event
-                                            for event in relevant_high_impact_events(
-                                                pair.requested_symbol,
-                                                calendar_events,
-                                            )
-                                        ],
-                                        "lot_preview": lot_preview,
-                                    }
-                                    try:
-                                        if broker.account.login is None:
-                                            raise ValueError(
-                                                "account login is unavailable for context attribution"
-                                            )
-                                        self.journal.record_trade_context(
-                                            account_login=broker.account.login,
-                                            order_ticket=int(ticket_match.group(1)),
-                                            symbol=pair.symbol,
-                                            side=analysis.signal,
-                                            context=context,
-                                        )
-                                    except (OSError, sqlite3.Error, ValueError) as error:
-                                        action += (
-                                            " Learning review warning: order was filled, "
-                                            f"but its decision context could not be saved ({error})."
-                                        )
-                                    # Generate trade projection for the filled order
-                                    try:
-                                        m5_candles = pair.candles_by_timeframe.get("M5", ())
-                                        ref_price = (
-                                            pair.ask
-                                            if analysis.signal == "BUY"
-                                            else pair.bid
-                                        )
-                                        if ref_price is not None and analysis.stop_distance is not None:
-                                            trade_projection = project_trade(
-                                                symbol=pair.requested_symbol,
-                                                side=analysis.signal,
-                                                strategy_id=analysis.strategy_id,
-                                                strategy_label=STRATEGY_LABELS.get(
-                                                    analysis.strategy_id, analysis.strategy_id
-                                                ),
-                                                entry_price=ref_price,
-                                                stop_distance=analysis.stop_distance,
-                                                reward_risk=reward_risk,
-                                                candles=m5_candles,
-                                                entry_time=int(time.time()),
-                                            )
-                                    except Exception:
-                                        trade_projection = None
+                                ],
+                                "lot_preview": lot_preview,
+                            }
+                            try:
+                                if broker.account.login is None:
+                                    raise ValueError(
+                                        "account login is unavailable for context attribution"
+                                    )
+                                self.journal.record_trade_context(
+                                    account_login=broker.account.login,
+                                    order_ticket=order_result.ticket,
+                                    symbol=pair.symbol,
+                                    side=analysis.signal,
+                                    context=context,
+                                )
+                            except (OSError, sqlite3.Error, ValueError) as error:
+                                action += (
+                                    " Learning review warning: order was filled, "
+                                    f"but its decision context could not be saved ({error})."
+                                )
+                            try:
+                                m5_candles = pair.candles_by_timeframe.get("M5", ())
+                                ref_price = (
+                                    pair.ask if analysis.signal == "BUY" else pair.bid
+                                )
+                                if ref_price is not None and analysis.stop_distance is not None:
+                                    trade_projection = project_trade(
+                                        symbol=pair.requested_symbol,
+                                        side=analysis.signal,
+                                        strategy_id=analysis.strategy_id,
+                                        strategy_label=STRATEGY_LABELS.get(
+                                            analysis.strategy_id, analysis.strategy_id
+                                        ),
+                                        entry_price=ref_price,
+                                        stop_distance=analysis.stop_distance,
+                                        reward_risk=reward_risk,
+                                        candles=m5_candles,
+                                        entry_time=int(time.time()),
+                                    )
+                            except Exception:
+                                trade_projection = None
                             open_position_count += 1
             if analysis.signal in {"BUY", "SELL"}:
                 self.journal.record_decision(
@@ -3101,11 +2814,8 @@ class DeskAgentCoordinator:
                     lot_note=lot_note,
                     action=action,
                     memory_review=memory_review,
-                    trader_decision=trader_decision,
                     trade_projection=trade_projection,
-                    llm_advisory=llm_advisory,
                     agent_verdict=agent_verdict,
-                    llm_debate=llm_debate_result,
                     portfolio_sizing=portfolio_sizing_result,
                     edge_decay=edge_assessment,
                     playbook_signals=advisory_signals,

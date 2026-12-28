@@ -12,7 +12,6 @@ import desk_runtime
 from desk_agents import Challenge, PairAnalysis, SimulationResult
 from desk_journal import DemoTradeJournal
 from desk_kill_switch import PortfolioKillSwitch
-from desk_order_state import DemoOrderStateStore
 from desk_risk import RiskGuard
 from mt5_demo import AccountSnapshot, BrokerSnapshot, Candle, PairSnapshot
 
@@ -41,11 +40,15 @@ class OfflineGateway:
 
 
 class FixedSignalAgent:
-    def __init__(self, analysis):
+    def __init__(self, analysis, playbook):
         self.analysis = analysis
+        self.playbook = playbook
 
     def analyze(self, *args, **kwargs):
         return self.analysis
+
+    def playbook_for(self, symbol):
+        return self.playbook
 
 
 class OfflineRuntimeBoundaryIntegrationTests(unittest.TestCase):
@@ -54,7 +57,6 @@ class OfflineRuntimeBoundaryIntegrationTests(unittest.TestCase):
             root = Path(tmp)
             kill_path = root / "portfolio_kill_switch.json"
             journal = DemoTradeJournal(root / "journal.sqlite3")
-            order_state = DemoOrderStateStore(journal.path)
             kill_switch = PortfolioKillSwitch(kill_path)
             daily_guard = desk_runtime.DailyLossGuard(root / "daily-risk.json")
 
@@ -119,19 +121,23 @@ class OfflineRuntimeBoundaryIntegrationTests(unittest.TestCase):
                 reason="fixture no-entry",
             )
 
-            coordinator = desk_runtime.DeskAgentCoordinator.__new__(
-                desk_runtime.DeskAgentCoordinator
+            coordinator = desk_runtime.DeskAgentCoordinator(
+                gateway=gateway,
+                news_agent=SimpleNamespace(
+                    fetch=lambda: ([], "offline fixture; no news feed")
+                ),
+                calendar_agent=SimpleNamespace(
+                    fetch=lambda: ([], "FinanceCalendar: offline fixture")
+                ),
+                journal=journal,
+                state_path=root / "daily-risk.json",
+                kill_switch_path=kill_path,
             )
-            coordinator.gateway = gateway
-            coordinator.news_agent = SimpleNamespace(
-                fetch=lambda: ([], "offline fixture; no news feed")
-            )
-            coordinator.calendar_agent = SimpleNamespace(
-                fetch=lambda: ([], "FinanceCalendar: offline fixture")
-            )
-            coordinator.journal = journal
             coordinator.pair_agents = {
-                symbol: FixedSignalAgent(buy if symbol == "EURUSD" else wait)
+                symbol: FixedSignalAgent(
+                    buy if symbol == "EURUSD" else wait,
+                    coordinator.strategy_playbooks[symbol],
+                )
                 for symbol in desk_runtime.SYMBOLS
             }
             coordinator.challenge_agent = SimpleNamespace(
@@ -142,12 +148,9 @@ class OfflineRuntimeBoundaryIntegrationTests(unittest.TestCase):
             )
             coordinator.daily_guard = daily_guard
             coordinator.portfolio_kill_switch = kill_switch
-            coordinator.local_llm_reviewer = SimpleNamespace(
-                review=lambda *args, **kwargs: None
-            )
-            coordinator.local_llm_trader = None
             coordinator._risk_guard = RiskGuard()
-            coordinator.order_state = order_state
+            order_state = coordinator.order_state
+            self.addCleanup(order_state.close)
             coordinator._orders_attempted_bars = set()
             coordinator._signal_log = {}
             coordinator._place_order = mock.Mock(wraps=coordinator._place_order)
@@ -178,17 +181,20 @@ class OfflineRuntimeBoundaryIntegrationTests(unittest.TestCase):
                                 max_daily_loss_percent=2.0,
                             )
 
-            losses.assert_called_once_with(77, limit=5)
+            losses.assert_called_once_with(77, limit=5, after_cursor=None)
             self.assertTrue(kill_switch.status.loss_stopped)
             self.assertEqual(kill_switch.status.consecutive_losses, 5)
             self.assertFalse(kill_path.exists())  # failed write leaves no durable latch file
             coordinator._place_order.assert_not_called()
             self.assertEqual(gateway.order_calls, [])
             self.assertEqual(order_state._order_states, {})
-            with sqlite3.connect(order_state._db_path) as connection:
+            connection = sqlite3.connect(order_state._db_path)
+            try:
                 attempt_count = connection.execute(
                     "SELECT COUNT(*) FROM order_state"
                 ).fetchone()[0]
+            finally:
+                connection.close()
             self.assertEqual(attempt_count, 0)
 
 

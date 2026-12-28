@@ -31,7 +31,6 @@ from desk_backtest import (
 from desk_journal import DemoTradeJournal
 from desk_learning import TradeTick, analyze_trade_path
 from desk_strategy import trend_direction
-from local_llm_advisor import LocalLLMReviewer
 from mt5_demo import DESK_MAGIC, DemoDeal, MT5DemoGateway
 
 
@@ -371,26 +370,22 @@ class CalendarDateOnlyValidationTests(unittest.TestCase):
             f"Expected Fed decision block, got: {result.reasons}",
         )
 
-    def test_challenger_blocks_when_news_interpreter_disabled(self):
+    def test_required_news_mode_allows_available_non_event_headlines(self):
         now = 1_800_000_000
-        agent = ChallengeAgent(local_llm_reviewer=LocalLLMReviewer(enabled=False))
+        agent = ChallengeAgent(news_gate_mode="required")
         result = agent.review(
             self._make_analysis(),
             0.0001,
-            [],
+            [SimpleNamespace(headline="Euro market opens quietly")],
             news_available=True,
             calendar_available=True,
             current_time=now,
         )
-        self.assertFalse(result.approved)
-        self.assertTrue(
-            any("News interpreter is off" in r for r in result.reasons),
-            f"Expected news-interpreter-off block, got: {result.reasons}",
-        )
+        self.assertTrue(result.approved, result.reasons)
 
     def test_challenger_blocks_when_news_feed_unavailable(self):
         now = 1_800_000_000
-        agent = ChallengeAgent(local_llm_reviewer=LocalLLMReviewer(enabled=True))
+        agent = ChallengeAgent(news_gate_mode="required")
         result = agent.review(
             self._make_analysis(),
             0.0001,
@@ -405,26 +400,21 @@ class CalendarDateOnlyValidationTests(unittest.TestCase):
             f"Expected news-feed-unavailable block, got: {result.reasons}",
         )
 
-    def test_challenger_blocks_when_reviewer_raises(self):
+    def test_required_news_mode_deterministically_blocks_high_impact_news(self):
         now = 1_800_000_000
-
-        class FailingReviewer(LocalLLMReviewer):
-            def review(self, setup, *, purpose="setup"):
-                raise RuntimeError("LLM is on fire")
-
-        agent = ChallengeAgent(local_llm_reviewer=FailingReviewer(enabled=True))
+        agent = ChallengeAgent(news_gate_mode="required")
         result = agent.review(
             self._make_analysis(),
             0.0001,
-            [SimpleNamespace(headline="Eurozone CPI beats expectations")],
+            [SimpleNamespace(headline="ECB rate decision: eurozone CPI")],
             news_available=True,
             calendar_available=True,
             current_time=now,
         )
         self.assertFalse(result.approved)
         self.assertTrue(
-            any("News interpretation failed" in r or "LLM news block" in r for r in result.reasons),
-            f"Expected reviewer-failure block, got: {result.reasons}",
+            any("Deterministic news block" in r for r in result.reasons),
+            f"Expected deterministic news block, got: {result.reasons}",
         )
 
     def test_challenger_blocks_unmapped_symbol(self):

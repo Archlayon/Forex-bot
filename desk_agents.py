@@ -23,7 +23,6 @@ from desk_hypothesis_engine import (
 from desk_news_interpretation import (
     blocking_interpretations,
     deterministic_interpretation,
-    interpret_news_headlines,
 )
 from desk_strategy import (
     ATR_PERIOD,
@@ -55,7 +54,6 @@ from desk_strategy_playbook import (
 from desk_strategy_playbook import (
     evaluate_shared_filters as evaluate_shared_filter_policy,
 )
-from local_llm_advisor import LocalLLMReviewer
 
 PAIR_CURRENCIES = {
     "EURUSD": ("EUR", "USD"),
@@ -686,7 +684,6 @@ class ChallengeAgent:
     def __init__(
         self,
         *,
-        local_llm_reviewer: LocalLLMReviewer | None = None,
         blocked_trades_store: BlockedTradeStore | None = None,
         news_gate_mode: str = "required",
     ) -> None:
@@ -696,7 +693,6 @@ class ChallengeAgent:
             raise ValueError(
                 "news_gate_mode must be 'required', 'deterministic', or 'off'"
             )
-        self.local_llm_reviewer = local_llm_reviewer
         self.blocked_trades_store = blocked_trades_store or BlockedTradeStore.load()
         self.news_gate_mode = news_gate_mode
 
@@ -796,78 +792,30 @@ class ChallengeAgent:
                     f"{event.event}."
                 )
 
-        # LLM news interpretation: fail closed.
         news_block_reasons = []
         if self.news_gate_mode == "off":
             info_notes.append(
                 "News gate is set to off; entries proceed without news filtering."
             )
-        elif self.news_gate_mode == "deterministic":
-            # Offline gate: no LLM and no credentials required. Blocks only
-            # high-impact headlines that mention a traded currency.
-            if not news_available:
+        elif not news_available:
+            if self.news_gate_mode == "required":
+                news_block_reasons.append("News feed is unavailable; entries blocked.")
+            else:
                 info_notes.append(
                     "News feed is unavailable; the deterministic news gate had "
                     "no headlines to filter."
                 )
-            else:
-                interpretations = deterministic_interpretation(
-                    analysis.symbol, tuple(h.headline for h in headlines)
-                )
-                news_interpretations = interpretations
-                for interp in blocking_interpretations(
-                    interpretations, min_confidence=60
-                ):
-                    news_block_reasons.append(
-                        f"Deterministic news block ({impact_label(interp.impact)}, "
-                        f"conf {interp.confidence}%): {interp.headline}"
-                    )
-        elif not news_available:
-            news_block_reasons.append("News feed is unavailable; entries blocked.")
-        elif self.local_llm_reviewer is None or not self.local_llm_reviewer.enabled:
-            news_block_reasons.append("News interpreter is off; entries blocked.")
         else:
-            try:
-                headline_texts = [h.headline for h in headlines]
-                interpretations = interpret_news_headlines(
-                    self.local_llm_reviewer,
-                    analysis.symbol,
-                    headline_texts,
-                )
-                # The semantic model may ADD blocks, but it may never REMOVE
-                # a deterministic high-impact block. A local model that calls
-                # an obvious "central bank" headline low-impact must not be
-                # allowed to silently disable the news risk gate.
-                deterministic = deterministic_interpretation(
-                    analysis.symbol, tuple(headline_texts)
-                )
-                news_interpretations = tuple(interpretations) + tuple(
-                    item
-                    for item in deterministic
-                    if item.should_block
-                    and item.headline not in {i.headline for i in interpretations}
-                )
-                llm_blockers = blocking_interpretations(
-                    interpretations, min_confidence=60
-                )
-                for interp in llm_blockers:
-                    news_block_reasons.append(
-                        f"LLM news block ({impact_label(interp.impact)}, "
-                        f"conf {interp.confidence}%): {interp.headline}"
-                    )
-                llm_blocked_headlines = {i.headline for i in llm_blockers}
-                for interp in blocking_interpretations(
-                    deterministic, min_confidence=60
-                ):
-                    if interp.headline in llm_blocked_headlines:
-                        continue
-                    news_block_reasons.append(
-                        f"Deterministic news block ({impact_label(interp.impact)}, "
-                        f"conf {interp.confidence}%): {interp.headline}"
-                    )
-            except Exception as error:
+            interpretations = deterministic_interpretation(
+                analysis.symbol, tuple(h.headline for h in headlines)
+            )
+            news_interpretations = interpretations
+            for interp in blocking_interpretations(
+                interpretations, min_confidence=60
+            ):
                 news_block_reasons.append(
-                    f"News interpretation failed ({type(error).__name__}); entries blocked."
+                    f"Deterministic news block ({impact_label(interp.impact)}, "
+                    f"conf {interp.confidence}%): {interp.headline}"
                 )
 
         all_reasons = list(reasons) + calendar_blocks + news_block_reasons
@@ -889,7 +837,7 @@ class ChallengeAgent:
                 f"The {STRATEGY_LABELS.get(analysis.strategy_id, analysis.strategy_id)} "
                 "signal, spread, and data checks passed.",
                 (
-                    "Headlines are filtered by the local LLM news interpreter."
+                    "The required news feed is available; headlines use the deterministic high-impact filter."
                     if self.news_gate_mode == "required"
                     else "Headlines are filtered by the deterministic news gate."
                     if self.news_gate_mode == "deterministic"
