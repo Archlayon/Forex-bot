@@ -26,10 +26,8 @@ from desk_agents import (
 )
 from desk_journal import DemoTradeJournal
 from desk_runtime import DeskAgentCoordinator
-from desk_strategy import BASELINE_STRATEGY, STRATEGY_CANDIDATES
+from desk_strategy import BASELINE_STRATEGY
 from desk_strategy_playbook import (
-    PLAYBOOK_SYMBOLS,
-    STATUS_RESEARCH_ONLY,
     symbol_playbook,
 )
 from mt5_demo import (
@@ -222,89 +220,6 @@ class Harness(unittest.TestCase):
 
 # --------------------------------------------------------------------------- #
 # Per-symbol playbook ownership and config defaults
-# --------------------------------------------------------------------------- #
-
-class PlaybookOwnershipTests(Harness):
-    def test_shared_filter_gate_is_opt_in(self):
-        coordinator = self._coordinator()
-        self.assertFalse(coordinator.shared_filters_enabled)
-        self.assertIsNone(coordinator.daily_setup_trade_cap)
-
-    def test_every_pair_agent_owns_its_matching_playbook(self):
-        coordinator = self._coordinator()
-        self.assertEqual(set(coordinator.strategy_playbooks), set(PLAYBOOK_SYMBOLS))
-        for symbol, agent in coordinator.pair_agents.items():
-            self.assertEqual(agent.playbook.symbol, symbol)
-            self.assertIs(agent.playbook, coordinator.strategy_playbooks[symbol])
-            self.assertIs(agent.shared_filter_policy, coordinator.shared_filter_policy)
-
-    def test_enabled_gate_creates_a_durable_store_in_the_state_directory(self):
-        coordinator = self._coordinator(enforce_shared_filters=True)
-        self.assertTrue(coordinator.shared_filters_enabled)
-        self.assertIsNotNone(coordinator.daily_setup_trade_cap)
-        self.assertEqual(coordinator.daily_setup_trade_cap.path.parent, self.root)
-        self.assertTrue(coordinator.daily_setup_trade_cap.path.exists())
-
-    def test_report_carries_per_symbol_annotations(self):
-        coordinator = self._coordinator()
-        with contextlib.ExitStack() as stack:
-            self._force_signal(stack, coordinator)
-            cycle = self._run(coordinator)
-        report = cycle.reports[0]
-        expected = symbol_playbook("EURUSD")
-        self.assertEqual(report.playbook_hypotheses, expected.strategy_ids)
-        self.assertEqual(report.playbook_risk_filters, expected.risk_filter_ids)
-        self.assertEqual(report.playbook_status, STATUS_RESEARCH_ONLY)
-
-    def test_annotations_survive_even_when_analysis_is_stubbed(self):
-        # The harness stubs analyze() with a bare PairAnalysis; report
-        # annotations must still come from the agent's own playbook.
-        coordinator = self._coordinator(enforce_shared_filters=True)
-        with contextlib.ExitStack() as stack:
-            self._force_signal(stack, coordinator)
-            cycle = self._run(coordinator)
-        self.assertTrue(cycle.reports[0].playbook_hypotheses)
-        self.assertFalse(cycle.reports[0].analysis.playbook_hypotheses)
-
-    def test_no_playbook_id_ever_becomes_a_selectable_strategy(self):
-        coordinator = self._coordinator(enable_regime_strategy=True)
-        hypothesis_ids = {
-            item
-            for playbook in coordinator.strategy_playbooks.values()
-            for item in playbook.strategy_ids
-        }
-        self.assertEqual(hypothesis_ids.intersection(STRATEGY_CANDIDATES), set())
-        for regime in ("RANGE", "TREND_UP", "HIGH_VOLATILITY", "UNKNOWN"):
-            selected = coordinator.selected_strategy("EURUSD", regime=regime)
-            self.assertIn(selected, STRATEGY_CANDIDATES)
-            self.assertNotIn(selected, hypothesis_ids)
-
-    def test_new_flag_is_documented_in_every_entry_point(self):
-        for name in (".env.example", "native_desk.py", "desk_headless.py", "README.md"):
-            text = (ROOT / name).read_text(encoding="utf-8")
-            self.assertIn("FOREX_SHARED_FILTERS", text, name)
-
-    def test_single_utc_instant_drives_the_session_and_filter_date(self):
-        self.clock = FRIDAY_LATE
-        coordinator = self._coordinator(enforce_shared_filters=True)
-        captured = []
-        real_session_state = desk_runtime.session_state
-
-        def spy(hour, **kwargs):
-            captured.append((hour, kwargs.get("utc_weekday")))
-            return real_session_state(hour, **kwargs)
-
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(
-                desk_runtime, "session_state", side_effect=spy
-            ))
-            self._force_signal(stack, coordinator)
-            self._run(coordinator)
-        self.assertEqual(captured, [(21, 4)])
-
-
-# --------------------------------------------------------------------------- #
-# Shared filter gate: new entries only, fail-closed
 # --------------------------------------------------------------------------- #
 
 class SharedFilterGateTests(Harness):
@@ -500,70 +415,3 @@ class SharedFilterGateTests(Harness):
 # --------------------------------------------------------------------------- #
 # Advisory playbook signal annotations
 # --------------------------------------------------------------------------- #
-
-class AdvisoryPlaybookSignalTests(Harness):
-    def test_playbook_signals_field_exists_on_report(self):
-        coordinator = self._coordinator(enable_playbook_signals=True)
-        with contextlib.ExitStack() as stack:
-            self._force_signal(stack, coordinator)
-            cycle = self._run(coordinator)
-        self.assertTrue(hasattr(cycle.reports[0], "playbook_signals"))
-
-    def test_disabled_by_default(self):
-        coordinator = self._coordinator()
-        self.assertFalse(coordinator.playbook_signals_enabled)
-
-    def test_enabled_flag_turns_it_on(self):
-        coordinator = self._coordinator(enable_playbook_signals=True)
-        self.assertTrue(coordinator.playbook_signals_enabled)
-
-    def test_advisory_signals_never_affect_orders(self):
-        """Even with playbook signals enabled, the entry/action chain is
-        driven only by the governed strategy id, not by detector output."""
-        coordinator = self._coordinator(enable_playbook_signals=True)
-        with contextlib.ExitStack() as stack:
-            self._force_signal(stack, coordinator)
-            cycle = self._run(coordinator)
-        # Order is placed normally; advisory annotations did not interfere.
-        self.assertEqual(coordinator.gateway.orders, ["buy"])
-        self.assertNotIn("BLOCKED", cycle.reports[0].action)
-
-    def test_advisory_signals_are_a_tuple_of_strings(self):
-        coordinator = self._coordinator(enable_playbook_signals=True)
-        with contextlib.ExitStack() as stack:
-            self._force_signal(stack, coordinator)
-            cycle = self._run(coordinator)
-        signals = cycle.reports[0].playbook_signals
-        self.assertIsInstance(signals, tuple)
-        for item in signals:
-            self.assertIsInstance(item, str)
-
-    def test_engine_exception_is_silent(self):
-        """A research detector failure must never crash a live cycle."""
-        coordinator = self._coordinator(enable_playbook_signals=True)
-        with contextlib.ExitStack() as stack:
-            self._force_signal(stack, coordinator)
-            stack.enter_context(mock.patch.object(
-                coordinator, "_advisory_playbook_signals",
-                side_effect=RuntimeError("research engine crash"),
-            ))
-            cycle = self._run(coordinator)
-        # The cycle must still complete and place orders.
-        self.assertEqual(coordinator.gateway.orders, ["buy"])
-        self.assertEqual(cycle.reports[0].playbook_signals, ())
-
-    def test_disabled_flag_produces_empty_signals(self):
-        coordinator = self._coordinator(enable_playbook_signals=False)
-        with contextlib.ExitStack() as stack:
-            self._force_signal(stack, coordinator)
-            cycle = self._run(coordinator)
-        self.assertEqual(cycle.reports[0].playbook_signals, ())
-
-    def test_new_flag_is_documented_in_every_entry_point(self):
-        for name in (".env.example", "native_desk.py", "desk_headless.py", "README.md"):
-            text = (ROOT / name).read_text(encoding="utf-8")
-            self.assertIn("FOREX_PLAYBOOK_SIGNALS", text, name)
-
-
-if __name__ == "__main__":
-    unittest.main()

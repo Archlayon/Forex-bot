@@ -9,17 +9,14 @@ pillow_datas, pillow_binaries, pillow_hiddenimports = collect_all("PIL")
 
 a = Analysis(
     ["native_desk.py"],
-    pathex=[r"market-trackers\python"],
+    pathex=[],
     binaries=mt5_binaries + tray_binaries + pillow_binaries,
     datas=mt5_datas + tray_datas + pillow_datas,
-    hiddenimports=mt5_hiddenimports
-    + tray_hiddenimports
-    + pillow_hiddenimports
-    + ["market_trackers_data"],
+    hiddenimports=mt5_hiddenimports + tray_hiddenimports + pillow_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["streamlit", "webview"],
+    excludes=["webview"],
     noarchive=False,
     optimize=0,
 )

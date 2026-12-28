@@ -54,14 +54,8 @@ from desk_exit_manager import (
     decide_exit,
     prioritize,
 )
-from desk_hypothesis_engine import (
-    SIGNAL_WAIT,
-    HypothesisContext,
-    atr_from_bars,
-)
 from desk_journal import DemoTradeJournal, TradeMemoryReview
 from desk_kill_switch import PortfolioKillSwitch
-from desk_kronos import KronosAdapter
 from desk_learned_setups import LearnedSetupsStore, record_trade_as_learned_setup
 from desk_learning import TradePathMetrics, TradeTick, analyze_trade_path
 from desk_market_state import (
@@ -88,7 +82,6 @@ from desk_portfolio import (
     optimize_position_size,
 )
 from desk_projection import TradeProjection, project_trade
-from desk_research_worker import ResearchWorker
 from desk_risk import RiskGuard
 from desk_setup_limits import DailySetupTradeCap
 from desk_strategy import (
@@ -102,11 +95,8 @@ from desk_strategy import (
 )
 from desk_strategy_playbook import (
     DEFAULT_SHARED_FILTER_POLICY,
-    STATUS_NO_PLAYBOOK,
     atr_percentile_rank,
     evaluate_shared_filters,
-    playbook_fields,
-    symbol_playbook,
 )
 from mt5_demo import (
     DESK_MAGIC,
@@ -364,13 +354,6 @@ class PairAgentReport:
     agent_verdict: DebateVerdict | None = None
     portfolio_sizing: object = None  # PositionSizingResult or None
     edge_decay: EdgeAssessment | None = None
-    # Research-only catalog annotations; never runtime strategy ids.
-    playbook_hypotheses: tuple[str, ...] = ()
-    playbook_risk_filters: tuple[str, ...] = ()
-    playbook_status: str = STATUS_NO_PLAYBOOK
-    # Advisory research detector output, e.g. "eur_london_orb:BUY". These are
-    # NOT order inputs and are never consulted by the entry/action chain.
-    playbook_signals: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -594,8 +577,6 @@ class DeskAgentCoordinator:
         journal: DemoTradeJournal | None = None,
         state_path: Path | None = None,
         kill_switch_path: Path | None = None,
-        enable_kronos: bool | None = None,
-        kronos_adapter: KronosAdapter | None = None,
         strategy_selection_path: Path | None = None,
         news_gate_mode: str | None = None,
         enable_exit_management: bool = False,
@@ -603,47 +584,25 @@ class DeskAgentCoordinator:
         demo_forward_config: Mapping[str, object] | None = None,
         enable_portfolio_sizing: bool = False,
         enable_multi_source_news: bool = False,
-        enable_research_worker: bool = False,
-        research_proposals_dir: Path | None = None,
         enable_edge_decay: bool = False,
         edge_decay_mode: str = "review",
         edge_decay_state_path: Path | None = None,
         enable_regime_strategy: bool = False,
         enforce_session_gate: bool = False,
         enforce_shared_filters: bool = False,
-        enable_playbook_signals: bool = False,
     ):
         self.gateway = gateway or MT5DemoGateway()
-        # Kronos is research-only commentary. The model is loaded lazily on
-        # the first advisory request, never at coordinator construction.
-        if enable_kronos is None:
-            enable_kronos = os.environ.get(
-                "FOREX_ENABLE_KRONOS", ""
-            ).strip().lower() in {"1", "true", "yes", "on"}
-        self.kronos_enabled = bool(enable_kronos)
-        self.kronos_adapter = kronos_adapter
         self.news_agent = news_agent or NewsResearchAgent()
         self.calendar_agent = calendar_agent or FinanceCalendarAgent()
         self.journal = journal or DemoTradeJournal()
-        # Each individual pair agent owns its own research playbook and the
-        # shared filter policy. Playbook ids are annotations, not selectable
-        # runtime strategy ids.
         self.shared_filter_policy = DEFAULT_SHARED_FILTER_POLICY
         self.shared_filters_enabled = bool(enforce_shared_filters)
-        # Opt-in ADVISORY annotation only. Research detector signals are
-        # attached to PairAgentReport so they are visible, but they are never
-        # consulted by the entry/action chain and never reach _place_order().
-        self.playbook_signals_enabled = bool(enable_playbook_signals)
-        self.strategy_playbooks = {
-            symbol: symbol_playbook(symbol) for symbol in SYMBOLS
-        }
         self.pair_agents = {
             symbol: PairResearchAgent(
                 symbol,
-                playbook=playbook,
                 shared_filter_policy=self.shared_filter_policy,
             )
-            for symbol, playbook in self.strategy_playbooks.items()
+            for symbol in SYMBOLS
         }
         self.news_gate_mode = resolve_news_gate_mode(news_gate_mode)
         self.challenge_agent = ChallengeAgent(
@@ -688,7 +647,7 @@ class DeskAgentCoordinator:
         self.demo_forward_config: dict[str, object] = dict(
             demo_forward_config or self._default_demo_forward_config()
         )
-        self._demo_forward_starting_equity: float | None = None
+        self._demo_forward_starting_equity: dict[int, float] = {}
 
         state_root = state_path.parent if state_path is not None else STATE_PATH.parent
         try:
@@ -708,10 +667,9 @@ class DeskAgentCoordinator:
             if self.shared_filters_enabled
             else None
         )
-        self.demo_forward_gate = self._safe_construct(
-            DemoForwardGate, state_root / "demo_forward_gate.json",
-            frozen_config=self.demo_forward_config,
-        )
+        self._demo_forward_gate_root = state_root
+        self._demo_forward_gates: dict[int, DemoForwardGate] = {}
+        self.demo_forward_gate: DemoForwardGate | None = None
 
         # --- Agentic capability layer (portfolio, news, research) ---------- #
         # Portfolio-level risk optimization: VaR, Kelly, correlation-aware sizing.
@@ -729,23 +687,6 @@ class DeskAgentCoordinator:
                 self._news_aggregator = NewsAggregator()
             except Exception:
                 self._news_aggregator = None
-
-        # Bounded self-improvement: the research worker generates parameter
-        # proposals from realized trade outcomes, validates them offline, and
-        # queues them for human review. It never auto-promotes or edits live
-        # config. The coordinator triggers a research cycle after enough new
-        # trades have closed.
-        self.research_worker_enabled = bool(enable_research_worker)
-        self._research_worker: ResearchWorker | None = None
-        if self.research_worker_enabled:
-            proposals_dir = research_proposals_dir or (state_root / "research_proposals")
-            try:
-                proposals_dir.mkdir(parents=True, exist_ok=True)
-                self._research_worker = ResearchWorker(proposals_dir)
-            except Exception:
-                self._research_worker = None
-        self._research_last_trade_count = 0
-        self._research_min_new_trades = 10  # trigger after 10 new closed trades
 
         # --- Edge decay + regime/session wiring --------------------------- #
         # Realized-edge monitoring is opt-in. It is a NEW-ENTRY gate only:
@@ -1269,22 +1210,52 @@ class DeskAgentCoordinator:
         kill_switch_trips: int = 0,
         gate_violations: int = 0,
         account_is_demo: bool = True,
+        account_login: int | None = None,
     ):
         """Evaluate the enforced demo-forward gate (or an advisory-only one)."""
-        if self.demo_forward_gate is None:
+        if account_login is None or account_login <= 0:
             return None
-        if self._demo_forward_starting_equity is None:
-            self._demo_forward_starting_equity = equity
-        return self.demo_forward_gate.evaluate(
+        gate = self._demo_forward_gates.get(account_login)
+        if gate is None:
+            gate = self._safe_construct(
+                DemoForwardGate,
+                self._demo_forward_gate_root / f"demo_forward_gate_{account_login}.json",
+                frozen_config=self.demo_forward_config,
+            )
+            if gate is None:
+                return None
+            self._demo_forward_gates[account_login] = gate
+        self.demo_forward_gate = gate
+        starting_equity = self._demo_forward_starting_equity.setdefault(
+            account_login, equity
+        )
+        return gate.evaluate(
             account_is_demo=account_is_demo,
             equity=equity,
-            starting_equity=self._demo_forward_starting_equity,
+            starting_equity=starting_equity,
             closed_trades=closed_trades,
             config=dict(config or self.demo_forward_config),
             unexplained_blocks=unexplained_blocks,
             kill_switch_trips=kill_switch_trips,
             gate_violations=gate_violations,
+            account_login=account_login,
         )
+
+    def note_demo_review_session(self, account_login: int) -> int:
+        if account_login <= 0:
+            raise ValueError("A verified MT5 account login is required.")
+        gate = self._demo_forward_gates.get(account_login)
+        if gate is None:
+            gate = self._safe_construct(
+                DemoForwardGate,
+                self._demo_forward_gate_root / f"demo_forward_gate_{account_login}.json",
+                frozen_config=self.demo_forward_config,
+            )
+            if gate is None:
+                raise OSError("Demo-forward state is unavailable; entries remain blocked.")
+            self._demo_forward_gates[account_login] = gate
+        self.demo_forward_gate = gate
+        return gate.note_review_session(account_login=account_login)
 
     # -- Active exit management -------------------------------------------- #
 
@@ -1686,51 +1657,6 @@ class DeskAgentCoordinator:
         self._edge_decay_assessment = assessment
         return assessment
 
-    # -- Advisory research detector annotations ----------------------------- #
-
-    def _advisory_playbook_signals(
-        self,
-        *,
-        pair: PairSnapshot,
-        pair_agent: PairResearchAgent,
-        analysis: PairAnalysis,
-        utc_now: datetime,
-    ) -> tuple[str, ...]:
-        """Attach this agent's research detector output as a read-only annotation.
-
-        ADVISORY ONLY. The result is never consulted by the entry/action chain,
-        never selects a strategy and never reaches ``_place_order()``. A missing
-        quote, an unavailable feed or any detector error yields no annotations;
-        it can never disturb a live cycle.
-        """
-        if not self.playbook_signals_enabled:
-            return ()
-        candles = tuple(pair.candles_by_timeframe.get("M5", ())) or tuple(pair.candles)
-        if not candles:
-            return ()
-        try:
-            context = HypothesisContext(
-                symbol=pair.requested_symbol,
-                bars=candles,
-                utc_now=utc_now,
-                spread=pair.spread,
-                atr=(
-                    analysis.atr
-                    if analysis.atr is not None
-                    else atr_from_bars(candles)
-                ),
-                timeframe_minutes=5,
-            )
-            signals = pair_agent.evaluate_playbook(context)
-        except Exception:
-            # Advisory-only: a research failure must be silent, not a cycle crash.
-            return ()
-        return tuple(
-            f"{signal.hypothesis_id}:{signal.signal}"
-            for signal in signals
-            if signal.signal != SIGNAL_WAIT
-        )
-
     # -- Shared EA filter policy -------------------------------------------- #
 
     @staticmethod
@@ -1844,101 +1770,6 @@ class DeskAgentCoordinator:
                 f"({type(error).__name__}); failing closed."
             )
         return ""
-
-    # -- Research worker integration --------------------------------------- #
-
-    def _maybe_run_research_cycle(self, *, account_login: int | None) -> None:
-        """Trigger a research cycle if enough new trades have closed.
-
-        Generates parameter proposals from realized outcomes, validates them
-        offline, and queues them for human review. Never auto-promotes.
-        """
-        if not self.research_worker_enabled or self._research_worker is None:
-            return
-        try:
-            learning = self.journal.learning_report(account_login=account_login)
-            if learning is None:
-                return
-            current_count = getattr(learning, "total_trades", 0) or 0
-            new_trades = current_count - self._research_last_trade_count
-            if new_trades < self._research_min_new_trades:
-                return
-            # Enough new data — generate a proposal
-            outcomes = []
-            for reflection in getattr(learning, "recent_reflections", ()):
-                net_r = getattr(reflection, "net_r", None)
-                if net_r is not None and math.isfinite(float(net_r)):
-                    outcomes.append(float(net_r))
-            if len(outcomes) < 10:
-                return
-            current_config = self._research_worker.current_config()
-            candidates = []
-            try:
-                from desk_research_worker import build_candidate_parameters
-                candidates = build_candidate_parameters(current_config)
-            except Exception:
-                pass
-            for candidate in candidates[:3]:  # limit to 3 proposals per cycle
-                try:
-                    self._research_worker.propose(
-                        strategy_id=BASELINE_STRATEGY,
-                        parameters=candidate,
-                        rationale=(
-                            f"Auto-proposed after {new_trades} new closed trades. "
-                            f"Recent win rate: {getattr(learning, 'win_rate', 'unknown')}. "
-                            f"Outcomes: {len(outcomes)} trades."
-                        ),
-                    )
-                except Exception:
-                    pass
-            self._research_last_trade_count = current_count
-        except Exception:
-            pass
-
-    # -- Kronos research advisory ----------------------------------------- #
-    # The forecast is annotation only. It never changes the signal, sizing,
-    # challenge result, confluence score or order approval. The model is
-    # loaded lazily and failures degrade to a note in the research reason.
-
-    def _add_kronos_advisory(self, pair: Any, analysis: PairAnalysis) -> PairAnalysis:
-        if not getattr(self, "kronos_enabled", False):
-            return analysis
-        adapter = getattr(self, "kronos_adapter", None)
-        if adapter is None:
-            try:
-                adapter = KronosAdapter()
-                self.kronos_adapter = adapter
-            except Exception as error:
-                return replace(
-                    analysis,
-                    reason=(
-                        f"{analysis.reason} Kronos research advisory unavailable: "
-                        f"{error}"
-                    ),
-                )
-        candles = tuple(getattr(pair, "candles", ()) or ())
-        try:
-            forecast = adapter.forecast_next_close(
-                candles, timeframe_seconds=3600
-            )
-        except Exception as error:
-            return replace(
-                analysis,
-                reason=(
-                    f"{analysis.reason} Kronos research advisory unavailable: "
-                    f"{error}"
-                ),
-            )
-        if forecast is None:
-            return analysis
-        return replace(
-            analysis,
-            reason=(
-                f"{analysis.reason} Kronos research forecast next H1 close "
-                f"{float(forecast):g} (advisory only; does not affect order "
-                "approval)."
-            ),
-        )
 
     def run_cycle(
         self,
@@ -2200,6 +2031,7 @@ class DeskAgentCoordinator:
                 gate = self.demo_forward_decision(
                     equity=broker.account.equity if broker.account else 0.0,
                     closed_trades=closed_trades,
+                    account_login=login,
                     account_is_demo=bool(
                         broker.account is not None and broker.account.is_demo
                     ),
@@ -2234,7 +2066,7 @@ class DeskAgentCoordinator:
             pair_agent = self.pair_agents.get(pair.requested_symbol)
             if pair_agent is None:
                 pair_agent = PairResearchAgent()
-            playbook = pair_agent.playbook_for(pair.requested_symbol)
+
             # Regime is classified BEFORE analysis so the opt-in regime map
             # can constrain the strategy id handed to the pair agent. This is
             # the same M5 snapshot used for the written thesis below.
@@ -2297,9 +2129,6 @@ class DeskAgentCoordinator:
                         "Already attempted an order on this closed M5 bar; "
                         "waiting for next close.",
                         strategy_id=analysis.strategy_id,
-                        playbook_hypotheses=analysis.playbook_hypotheses,
-                        playbook_risk_filters=analysis.playbook_risk_filters,
-                        playbook_status=analysis.playbook_status,
                     )
             matched_news = self._matching_news(pair.requested_symbol, headlines)
             challenge = self.challenge_agent.review(
@@ -2311,11 +2140,6 @@ class DeskAgentCoordinator:
                 calendar_events=calendar_events,
                 data_available=pair.error is None,
             )
-            # Attached AFTER the challenger so the forecast can never alter
-            # approval. Skipped during automation: model loading may download
-            # weights and must never delay an order cycle (see README).
-            if not auto_demo_enabled:
-                analysis = self._add_kronos_advisory(pair, analysis)
             simulation = self.scenario_agent.simulate(pair.candles, matched_news)
 
             # --- Professional market reasoning ---------------------------- #
@@ -2778,7 +2602,9 @@ class DeskAgentCoordinator:
             # Per-cycle signal log: one row per symbol per cycle,
             # only when (signal, reason) changes for that symbol.
             signal = analysis.signal
-            reason = "; ".join(challenge.reasons) if challenge.reasons else ""
+            reason_parts = [analysis.reason]
+            reason_parts.extend(challenge.reasons)
+            reason = "; ".join(part for part in reason_parts if part)
             log_key = (signal, reason)
             previous = self._signal_log.get(pair.requested_symbol)
             if previous != log_key:
@@ -2790,18 +2616,6 @@ class DeskAgentCoordinator:
                     reason=reason,
                     action=action,
                 )
-
-            # Advisory research detector output — opt-in, never an order input.
-            # A research failure must be silent, not a cycle crash.
-            try:
-                advisory_signals = self._advisory_playbook_signals(
-                    pair_agent=pair_agent,
-                    pair=pair,
-                    analysis=analysis,
-                    utc_now=utc_now,
-                )
-            except Exception:
-                advisory_signals = ()
 
             reports.append(
                 PairAgentReport(
@@ -2818,8 +2632,6 @@ class DeskAgentCoordinator:
                     agent_verdict=agent_verdict,
                     portfolio_sizing=portfolio_sizing_result,
                     edge_decay=edge_assessment,
-                    playbook_signals=advisory_signals,
-                    **playbook_fields(playbook),
                 )
             )
 
@@ -2828,11 +2640,6 @@ class DeskAgentCoordinator:
                 "Position monitoring remains active; new entries are disabled. "
                 + bot_status
             )
-        # --- Research worker: auto-propose parameter changes from outcomes --- #
-        # Generates proposals after enough new trades have closed. The worker
-        # never auto-promotes; proposals await human review via the CLI.
-        self._maybe_run_research_cycle(account_login=login)
-
         return DeskCycle(
             account=broker.account,
             reports=tuple(reports),

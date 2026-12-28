@@ -16,7 +16,6 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from desk_agents import PairResearchAgent
 from desk_hypothesis_engine import (
     DETECTORS,
     HYPOTHESIS_BY_ID,
@@ -500,56 +499,6 @@ class DirectionalDetectorTests(unittest.TestCase):
 
     def test_atr_from_bars_returns_none_on_short_series(self):
         self.assertIsNone(atr_from_bars(_flat_day(WED)[:5]))
-
-
-class PairAgentOwnershipTests(unittest.TestCase):
-    def test_each_agent_owns_detectors_for_its_own_hypotheses(self):
-        for symbol in PLAYBOOK_SYMBOLS:
-            with self.subTest(symbol=symbol):
-                agent = PairResearchAgent(symbol)
-                expected = tuple(
-                    item.hypothesis_id
-                    for item in all_playbooks()[symbol].hypotheses
-                )
-                self.assertEqual(agent.hypothesis_ids(), expected)
-                self.assertEqual(
-                    tuple(spec.hypothesis_id for spec in agent.playbook_detectors()),
-                    expected,
-                )
-
-    def test_agent_evaluates_only_its_own_symbol(self):
-        agent = PairResearchAgent("EURUSD")
-        bars = _flat_day(WED)
-        signals = agent.evaluate_playbook(
-            _context("EURUSD", bars, datetime(2024, 1, 3, 8, 0, tzinfo=UTC))
-        )
-        self.assertEqual(len(signals), 5)
-        self.assertTrue(all(s.symbol == "EURUSD" for s in signals))
-        self.assertTrue(all(s.advisory_only for s in signals))
-
-    def test_agent_rejects_a_foreign_symbol(self):
-        agent = PairResearchAgent("XAUUSD")
-        with self.assertRaises(ValueError):
-            agent.evaluate_playbook(
-                _context("GBPUSD", _flat_day(WED),
-                         datetime(2024, 1, 3, 8, 0, tzinfo=UTC))
-            )
-
-    def test_agent_defaults_to_its_own_symbol_when_context_is_blank(self):
-        agent = PairResearchAgent("USDJPY")
-        signals = agent.evaluate_playbook(
-            _context("", _flat_day(WED), datetime(2024, 1, 3, 8, 0, tzinfo=UTC))
-        )
-        self.assertEqual(len(signals), 6)
-        self.assertTrue(all(s.symbol == "USDJPY" for s in signals))
-
-    def test_agent_analysis_remains_independent_of_research_signals(self):
-        # The research engine must never alter the governed strategy id.
-        agent = PairResearchAgent("EURUSD")
-        analysis = agent.analyze("EURUSD", (), server_now=None)
-        self.assertEqual(analysis.signal, "WAIT")
-        self.assertEqual(analysis.strategy_id, "mtf_sma_baseline")
-        self.assertIn(analysis.strategy_id, STRATEGY_CANDIDATES)
 
 
 class ReplayTests(unittest.TestCase):

@@ -8,8 +8,6 @@ and the human-gated offline research CLI.
 from __future__ import annotations
 
 import contextlib
-import io
-import json
 import queue
 import subprocess
 import sys
@@ -24,15 +22,11 @@ from unittest import mock
 import desk_evidence
 import desk_exit_manager
 import desk_market_state
-import desk_research_worker
 import desk_supervision
 import native_desk
-import run_research_worker
 import start_native_desk
 from desk_agents import Candle, NewsItem
 from desk_journal import DemoTradeJournal
-from desk_paths import RESEARCH_PROPOSALS_DIRECTORY
-from desk_research_worker import ResearchWorker
 from desk_runtime import DeskAgentCoordinator
 from desk_strategy import (
     BASELINE_STRATEGY,
@@ -125,7 +119,7 @@ class CapabilityWiringTests(unittest.TestCase):
     def test_all_new_capability_modules_import(self):
         for module in (
             desk_evidence, desk_market_state, desk_exit_manager,
-            desk_supervision, desk_research_worker,
+            desk_supervision,
         ):
             self.assertTrue(hasattr(module, "__all__"), module.__name__)
 
@@ -136,6 +130,13 @@ class CapabilityWiringTests(unittest.TestCase):
         )
         self.assertIsNotNone(coordinator.strategy_selection)
         self.assertIsNotNone(coordinator.order_state)
+        self.assertIsNone(coordinator.demo_forward_gate)
+        coordinator.demo_forward_decision(
+            equity=10_000,
+            closed_trades=0,
+            account_login=77,
+            account_is_demo=True,
+        )
         self.assertIsNotNone(coordinator.demo_forward_gate)
         self.assertTrue(coordinator.exit_management_enabled)
         self.assertTrue(coordinator.demo_forward_enforced)
@@ -327,94 +328,6 @@ class LauncherSupervisionTests(unittest.TestCase):
         messages = " ".join(str(call.args[0]) for call in report.call_args_list)
         self.assertIn("WARNING", messages)
         self.assertIn("without a clean shutdown", messages)
-
-
-class ResearchCliTests(unittest.TestCase):
-    def setUp(self):
-        self._temporary = tempfile.TemporaryDirectory()
-        self.root = Path(self._temporary.name)
-        self.proposals = self.root / "proposals"
-        self.base = ["--proposals-dir", str(self.proposals)]
-
-    def tearDown(self):
-        self._temporary.cleanup()
-
-    def _outcomes(self):
-        path = self.root / "outcomes.json"
-        path.write_text(
-            json.dumps([0.8, 1.2, -0.6, 1.5, 0.9, 1.1, -0.4, 1.3, 0.7, 1.0] * 3),
-            encoding="utf-8",
-        )
-        return path
-
-    def test_full_human_gated_lifecycle(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(
-                run_research_worker.main(self.base + ["propose"]), 0
-            )
-        proposals = ResearchWorker(self.proposals).list_proposals()
-        self.assertGreaterEqual(len(proposals), 6)
-        proposal_id = proposals[0].proposal_id
-
-        # A proposal cannot be approved before offline validation.
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(
-                run_research_worker.main(
-                    self.base + ["approve", proposal_id, "--approver", "Risk Owner"]
-                ),
-                2,
-            )
-
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(
-                run_research_worker.main(
-                    self.base + ["validate", proposal_id,
-                                 "--outcomes-file", str(self._outcomes())]
-                ),
-                0,
-            )
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(
-                run_research_worker.main(
-                    self.base + ["approve", proposal_id, "--approver", "Risk Owner"]
-                ),
-                0,
-            )
-        buffer = io.StringIO()
-        with contextlib.redirect_stdout(buffer):
-            self.assertEqual(
-                run_research_worker.main(self.base + ["manifest", proposal_id]), 0
-            )
-        manifest = json.loads(buffer.getvalue())
-        self.assertTrue(manifest["requires_human_review"])
-        self.assertFalse(manifest["auto_promotion"])
-        self.assertEqual(manifest["approved_by"], "Risk Owner")
-
-    def test_validation_refuses_empty_outcomes(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            run_research_worker.main(self.base + ["propose"])
-        proposal_id = ResearchWorker(self.proposals).list_proposals()[0].proposal_id
-        path = self.root / "empty.json"
-        path.write_text("[]", encoding="utf-8")
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(
-                run_research_worker.main(
-                    self.base + ["validate", proposal_id, "--outcomes-file", str(path)]
-                ),
-                2,
-            )
-        self.assertEqual(
-            ResearchWorker(self.proposals).list_proposals(status="validated"), ()
-        )
-
-    def test_worker_never_writes_outside_proposals_directory(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            run_research_worker.main(self.base + ["propose"])
-        produced = {p.relative_to(self.root).parts[0] for p in self.root.rglob("*")}
-        self.assertEqual(produced, {"proposals"})
-        self.assertNotEqual(
-            Path(RESEARCH_PROPOSALS_DIRECTORY).resolve(), self.proposals.resolve()
-        )
 
 
 if __name__ == "__main__":

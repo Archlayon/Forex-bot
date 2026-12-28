@@ -442,54 +442,6 @@ class DailySetupTradeCapTests(unittest.TestCase):
 # Per-symbol agent ownership
 # --------------------------------------------------------------------------- #
 
-class PairAgentPlaybookTests(unittest.TestCase):
-    def test_each_agent_owns_its_matching_playbook(self):
-        for symbol in PLAYBOOK_SYMBOLS:
-            agent = PairResearchAgent(symbol)
-            self.assertEqual(agent.playbook.symbol, symbol)
-            self.assertEqual(
-                agent.playbook_hypothesis_ids(symbol),
-                agent.playbook.strategy_ids,
-            )
-            self.assertTrue(agent.strategy_hypotheses(symbol))
-
-    def test_mismatched_playbook_is_rejected(self):
-        with self.assertRaises(ValueError):
-            PairResearchAgent("EURUSD", playbook=symbol_playbook("GBPUSD"))
-
-    def test_unknown_symbol_agent_has_no_playbook_annotations(self):
-        agent = PairResearchAgent("AUDUSD")
-        self.assertEqual(agent.playbook_for("AUDUSD").status, STATUS_NO_PLAYBOOK)
-        self.assertEqual(agent.playbook_hypothesis_ids(), ())
-
-    def test_wait_analysis_still_carries_playbook_annotations(self):
-        # Regression: an early WAIT return must not lose the playbook, and the
-        # emit() helper must construct a PairAnalysis rather than recurse.
-        agent = PairResearchAgent("EURUSD")
-        analysis = agent.analyze("EURUSD", (), server_now=None)
-        self.assertEqual(analysis.signal, "WAIT")
-        self.assertEqual(analysis.playbook_status, STATUS_RESEARCH_ONLY)
-        self.assertEqual(
-            analysis.playbook_hypotheses, agent.playbook.strategy_ids
-        )
-
-    def test_non_finite_candle_branch_carries_playbook_annotations(self):
-        agent = PairResearchAgent("GBPUSD")
-        bad = Candle(1_700_000_000, float("nan"), 1.01, 0.99, 1.0)
-        analysis = agent.analyze("GBPUSD", (bad,), server_now=1_700_000_300)
-        self.assertEqual(analysis.signal, "WAIT")
-        self.assertEqual(analysis.playbook_status, STATUS_RESEARCH_ONLY)
-
-    def test_playbook_for_another_symbol_does_not_leak(self):
-        agent = PairResearchAgent("EURUSD")
-        self.assertEqual(agent.playbook_for("GBPUSD").symbol, "GBPUSD")
-        self.assertEqual(agent.playbook.symbol, "EURUSD")
-
-
-# --------------------------------------------------------------------------- #
-# Read-only CLI
-# --------------------------------------------------------------------------- #
-
 class PlaybookCliTests(unittest.TestCase):
     @staticmethod
     def _run(argv):

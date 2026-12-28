@@ -250,16 +250,15 @@ class CapabilityDefaultsTests(Harness):
             cycle = self._run(coordinator)
         self.assertIsNone(cycle.reports[0].edge_decay)
 
-    def test_new_flags_are_documented_in_every_entry_point(self):
+    def test_new_flags_are_documented_in_the_supported_entry_point(self):
         flags = (
             "FOREX_EDGE_DECAY",
             "FOREX_EDGE_DECAY_MODE",
             "FOREX_REGIME_STRATEGY",
             "FOREX_SESSION_GATE",
             "FOREX_SHARED_FILTERS",
-            "FOREX_PLAYBOOK_SIGNALS",
         )
-        for name in (".env.example", "native_desk.py", "desk_headless.py", "README.md"):
+        for name in (".env.example", "native_desk.py", "README.md"):
             text = (ROOT / name).read_text(encoding="utf-8")
             for flag in flags:
                 self.assertIn(flag, text, f"{flag} missing from {name}")

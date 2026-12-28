@@ -40,15 +40,11 @@ class OfflineGateway:
 
 
 class FixedSignalAgent:
-    def __init__(self, analysis, playbook):
+    def __init__(self, analysis):
         self.analysis = analysis
-        self.playbook = playbook
 
     def analyze(self, *args, **kwargs):
         return self.analysis
-
-    def playbook_for(self, symbol):
-        return self.playbook
 
 
 class OfflineRuntimeBoundaryIntegrationTests(unittest.TestCase):
@@ -136,7 +132,6 @@ class OfflineRuntimeBoundaryIntegrationTests(unittest.TestCase):
             coordinator.pair_agents = {
                 symbol: FixedSignalAgent(
                     buy if symbol == "EURUSD" else wait,
-                    coordinator.strategy_playbooks[symbol],
                 )
                 for symbol in desk_runtime.SYMBOLS
             }

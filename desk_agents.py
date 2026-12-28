@@ -8,18 +8,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Sequence
 
 from desk_blocked_trades import BlockedTradeStore
-from desk_hypothesis_engine import (
-    DetectorSpec,
-    HypothesisContext,
-    HypothesisSignal,
-    detector_for,
-    evaluate_symbol,
-)
 from desk_news_interpretation import (
     blocking_interpretations,
     deterministic_interpretation,
@@ -43,13 +36,8 @@ from desk_strategy import (
 )
 from desk_strategy_playbook import (
     DEFAULT_SHARED_FILTER_POLICY,
-    STATUS_NO_PLAYBOOK,
     SharedFilterDecision,
     SharedFilterPolicy,
-    StrategyHypothesis,
-    SymbolPlaybook,
-    playbook_fields,
-    symbol_playbook,
 )
 from desk_strategy_playbook import (
     evaluate_shared_filters as evaluate_shared_filter_policy,
@@ -93,11 +81,6 @@ class PairAnalysis:
     timeframe_status: tuple[str, ...] = ()
     confluence_score: float | None = None
     strategy_id: str = BASELINE_STRATEGY
-    # Research-only per-symbol playbook annotations. These ids are NEVER
-    # registered in STRATEGY_CANDIDATES and cannot be selected for live orders.
-    playbook_hypotheses: tuple[str, ...] = ()
-    playbook_risk_filters: tuple[str, ...] = ()
-    playbook_status: str = STATUS_NO_PLAYBOOK
 
 
 @dataclass(frozen=True)
@@ -186,79 +169,19 @@ def news_mentions_currency(text: str, currency: str) -> bool:
 
 
 class PairResearchAgent:
-    """Per-symbol research agent.
-
-    The agent owns a declarative, research-only playbook and the shared EA
-    filter policy. Playbook ids are annotations for validation work; they are
-    deliberately not runtime strategy ids.
-    """
+    """Per-symbol strategy analysis agent with the shared filter policy."""
 
     def __init__(
         self,
         symbol: str | None = None,
         *,
-        playbook: SymbolPlaybook | None = None,
         shared_filter_policy: SharedFilterPolicy = DEFAULT_SHARED_FILTER_POLICY,
     ) -> None:
-        normalized = str(symbol or "").strip().upper()
-        resolved = playbook or (symbol_playbook(normalized) if normalized else None)
-        if resolved is not None and normalized and resolved.symbol != normalized:
-            raise ValueError(
-                f"Playbook symbol {resolved.symbol!r} does not match agent {normalized!r}."
-            )
-        self.symbol = resolved.symbol if resolved is not None else normalized or None
-        self.playbook = resolved
+        self.symbol = str(symbol or "").strip().upper() or None
         self.shared_filter_policy = shared_filter_policy
-
-    def playbook_for(self, symbol: str | None = None) -> SymbolPlaybook:
-        normalized = str(symbol or "").strip().upper()
-        if self.playbook is not None and (
-            not normalized or self.playbook.symbol == normalized
-        ):
-            return self.playbook
-        return symbol_playbook(normalized)
-
-    def strategy_hypotheses(
-        self,
-        symbol: str | None = None,
-    ) -> tuple[StrategyHypothesis, ...]:
-        return self.playbook_for(symbol or self.symbol or "").strategy_hypotheses
-
-    def playbook_hypothesis_ids(self, symbol: str | None = None) -> tuple[str, ...]:
-        return self.playbook_for(symbol or self.symbol or "").strategy_ids
-
-    def playbook_risk_filter_ids(self, symbol: str | None = None) -> tuple[str, ...]:
-        return self.playbook_for(symbol or self.symbol or "").risk_filter_ids
 
     def evaluate_shared_filters(self, **kwargs: Any) -> SharedFilterDecision:
         return evaluate_shared_filter_policy(self.shared_filter_policy, **kwargs)
-
-    def hypothesis_ids(self, symbol: str | None = None) -> tuple[str, ...]:
-        """All catalog ids owned by this agent, strategies AND risk filters."""
-        playbook = self.playbook_for(symbol or self.symbol or "")
-        return tuple(item.hypothesis_id for item in playbook.hypotheses)
-
-    def playbook_detectors(self, symbol: str | None = None) -> tuple[DetectorSpec, ...]:
-        """Executable detector specs attached to THIS individual agent."""
-        return tuple(detector_for(item_id) for item_id in self.hypothesis_ids(symbol))
-
-    def evaluate_playbook(
-        self, context: HypothesisContext
-    ) -> tuple[HypothesisSignal, ...]:
-        """Run this agent's research detectors over caller-supplied bars.
-
-        STRICTLY ADVISORY. This method is never called from ``analyze()`` for
-        an order decision and its output can never reach ``_place_order()``.
-        Hypothesis ids are not runtime strategy ids. Missing inputs fail closed
-        to WAIT; no market data is invented here.
-        """
-        requested = str(context.symbol or "").strip().upper()
-        if requested and self.symbol and requested != self.symbol:
-            raise ValueError(
-                f"Agent {self.symbol!r} cannot evaluate playbook for {requested!r}."
-            )
-        symbol = requested or (self.symbol or "")
-        return evaluate_symbol(replace(context, symbol=symbol))
 
     def analyze(
         self,
@@ -282,14 +205,8 @@ class PairResearchAgent:
             ("M15", m15_candles),
             ("M5", m5_candles),
         )
-        playbook = self.playbook_for(symbol)
-        annotations = playbook_fields(playbook)
-
         def emit(*args: Any, **kwargs: Any) -> PairAnalysis:
-            # Every early WAIT branch must carry the same research-only
-            # annotations as a full analysis, so the report never loses the
-            # per-symbol playbook just because there was no entry signal.
-            return PairAnalysis(*args, **kwargs, **annotations)
+            return PairAnalysis(*args, **kwargs)
 
         if any(
             not all(math.isfinite(value) for value in (candle.open, candle.high, candle.low, candle.close))
@@ -415,7 +332,10 @@ class PairResearchAgent:
                 f"(confluence {score:.2f})."
             )
         elif strategy_id == BASELINE_STRATEGY:
-            reason = "No aligned multi-timeframe entry signal."
+            reason = (
+                "No aligned multi-timeframe entry signal. "
+                + " | ".join(timeframe_status)
+            )
 
         return emit(
             symbol=symbol,

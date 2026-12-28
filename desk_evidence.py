@@ -315,45 +315,70 @@ class DemoForwardGate:
                 raw = json.load(fh)
             if isinstance(raw, dict):
                 return raw
-        except (OSError, ValueError, TypeError):
-            pass
-        return None
+            raise ValueError("Demo-forward state must contain a JSON object.")
+        except FileNotFoundError:
+            return None
 
     def _write_state(self, state: dict[str, object]) -> None:
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("w", encoding="utf-8") as fh:
-                json.dump(state, fh, sort_keys=True, default=str)
-        except (OSError, TypeError, ValueError):
-            pass
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("w", encoding="utf-8") as fh:
+            json.dump(state, fh, sort_keys=True, default=str)
 
     @staticmethod
-    def _fresh_state(now: float, digest: str | None, starting_equity: float) -> dict[str, object]:
+    def _fresh_state(
+        now: float,
+        digest: str | None,
+        starting_equity: float,
+        account_login: int | None = None,
+    ) -> dict[str, object]:
         return {
             "config_digest": digest,
+            "account_login": account_login,
             "review_sessions": 0,
             "trades_recorded": 0,
             "started_at": float(now),
             "starting_equity": float(starting_equity),
         }
 
-    def _ensure_state(self, now: float | None) -> dict[str, object]:
+    def _ensure_state(
+        self, now: float | None, account_login: int | None = None
+    ) -> dict[str, object]:
         if self._state is None:
             t = time.time() if now is None else now
-            self._state = self._fresh_state(t, self._frozen_digest, 0.0)
-            self._write_state(self._state)
+            state = self._fresh_state(
+                t, self._frozen_digest, 0.0, account_login
+            )
+            self._write_state(state)
+            self._state = state
         return self._state
 
     # -- counter mutators -------------------------------------------------- #
-    def note_review_session(self, *, now: float | None = None) -> None:
-        state = self._ensure_state(now)
-        state["review_sessions"] = int(state.get("review_sessions", 0)) + 1
-        self._write_state(state)
+    def note_review_session(
+        self, *, account_login: int | None = None, now: float | None = None
+    ) -> int:
+        if account_login is None or account_login <= 0:
+            raise ValueError("A verified MT5 account login is required.")
+        state = self._ensure_state(now, account_login)
+        if state.get("account_login") != account_login:
+            raise ValueError("Demo-forward review state belongs to another account.")
+        current_date = time.strftime(
+            "%Y-%m-%d", time.gmtime(time.time() if now is None else now)
+        )
+        if state.get("last_review_session_date") == current_date:
+            raise ValueError("Today's demo review session has already been recorded.")
+        updated = dict(state)
+        updated["review_sessions"] = int(state.get("review_sessions", 0)) + 1
+        updated["last_review_session_date"] = current_date
+        self._write_state(updated)
+        self._state = updated
+        return int(updated["review_sessions"])
 
     def note_trade(self, *, now: float | None = None) -> None:
         state = self._ensure_state(now)
-        state["trades_recorded"] = int(state.get("trades_recorded", 0)) + 1
-        self._write_state(state)
+        updated = dict(state)
+        updated["trades_recorded"] = int(state.get("trades_recorded", 0)) + 1
+        self._write_state(updated)
+        self._state = updated
 
     def state(self) -> dict[str, object]:
         return dict(self._state) if self._state is not None else {}
@@ -370,6 +395,7 @@ class DemoForwardGate:
         unexplained_blocks: int,
         kill_switch_trips: int,
         gate_violations: int,
+        account_login: int | None = None,
         now: float | None = None,
     ) -> GateDecision:
         t = time.time() if now is None else now
@@ -393,20 +419,37 @@ class DemoForwardGate:
 
         # Initializing state is the only permitted side effect of evaluate.
         if state is None:
-            self._state = self._fresh_state(t, expected_digest, starting_equity)
-            self._write_state(self._state)
+            fresh = self._fresh_state(
+                t, expected_digest, starting_equity, account_login
+            )
+            self._write_state(fresh)
+            self._state = fresh
         elif not self._eval_initialized:
             fresh = dict(state)
+            if (
+                account_login is not None
+                and fresh.get("account_login") not in {None, account_login}
+            ):
+                blocked.append("demo-forward state belongs to a different MT5 account")
+                halt = True
+            elif account_login is not None and fresh.get("account_login") is None:
+                fresh["account_login"] = account_login
             fresh["started_at"] = float(t)
             fresh["starting_equity"] = float(starting_equity)
             if self._frozen_digest is None and not fresh.get("config_digest"):
                 fresh["config_digest"] = current_digest
-            self._state = fresh
             self._write_state(fresh)
+            self._state = fresh
         self._eval_initialized = True
         state = self._state
 
         # Hard halts.
+        if account_login is None or account_login <= 0:
+            blocked.append("verified MT5 account login unavailable")
+            halt = True
+        elif state.get("account_login") != account_login:
+            blocked.append("demo-forward state is not bound to this MT5 account")
+            halt = True
         if not account_is_demo:
             blocked.append("live account: demo-forward gate permits demo accounts only")
             halt = True
@@ -461,6 +504,7 @@ class DemoForwardGate:
 
     def reset(self, *, config: Mapping[str, object]) -> None:
         """Clear counters and re-baseline on a freshly adopted config."""
-        self._state = self._fresh_state(time.time(), _digest(config), 0.0)
+        fresh = self._fresh_state(time.time(), _digest(config), 0.0)
+        self._write_state(fresh)
+        self._state = fresh
         self._eval_initialized = False
-        self._write_state(self._state)

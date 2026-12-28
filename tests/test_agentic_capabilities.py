@@ -17,6 +17,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import desk_evidence
 import desk_exit_manager
@@ -235,6 +236,7 @@ class DemoForwardGateTests(unittest.TestCase):
             account_is_demo=True, equity=1000.0, starting_equity=1000.0,
             closed_trades=0, config=CONFIG, unexplained_blocks=0,
             kill_switch_trips=0, gate_violations=0,
+            account_login=123,
         )
         args.update(overrides)
         return gate.evaluate(**args)
@@ -253,11 +255,12 @@ class DemoForwardGateTests(unittest.TestCase):
 
     def test_review_sessions_required_before_demo_auto(self):
         gate = self._gate()
-        for _ in range(4):
-            gate.note_review_session()
+        start = 1_767_225_600
+        for day in range(4):
+            gate.note_review_session(account_login=123, now=start + day * 86400)
         self.assertFalse(self._evaluate(gate).allowed)
         self.assertEqual(self._evaluate(gate).phase, "review-only")
-        gate.note_review_session()  # 5th -> meets review_sessions default of 5
+        gate.note_review_session(account_login=123, now=start + 4 * 86400)
         decision = self._evaluate(gate)
         self.assertTrue(decision.allowed)
         self.assertEqual(decision.phase, "demo-auto")
@@ -266,6 +269,22 @@ class DemoForwardGateTests(unittest.TestCase):
         self.assertEqual(gate.state()["trades_recorded"], 0)
         gate.note_trade()
         self.assertEqual(gate.state()["trades_recorded"], 1)
+
+    def test_review_sessions_are_account_bound_and_once_per_utc_day(self):
+        gate = self._gate()
+        now = 1_767_225_600
+        gate.note_review_session(account_login=123, now=now)
+        with self.assertRaisesRegex(ValueError, "already been recorded"):
+            gate.note_review_session(account_login=123, now=now + 3600)
+        with self.assertRaisesRegex(ValueError, "another account"):
+            gate.note_review_session(account_login=456, now=now + 86400)
+
+    def test_failed_review_state_write_does_not_count_the_session(self):
+        gate = self._gate()
+        with mock.patch.object(gate, "_write_state", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                gate.note_review_session(account_login=123)
+        self.assertEqual(gate.state(), {})
 
     def test_trades_during_review_phase_are_flagged(self):
         gate = self._gate()
@@ -278,8 +297,9 @@ class DemoForwardGateTests(unittest.TestCase):
 
     def test_trade_cap_at_max_trades(self):
         gate = self._gate()
-        for _ in range(5):
-            gate.note_review_session()
+        start = 1_767_225_600
+        for day in range(5):
+            gate.note_review_session(account_login=123, now=start + day * 86400)
         self.assertTrue(self._evaluate(gate).allowed)  # unlocked demo-auto
         at_cap = self._evaluate(gate, closed_trades=30)
         self.assertFalse(at_cap.allowed)
@@ -297,8 +317,9 @@ class DemoForwardGateTests(unittest.TestCase):
             self.assertTrue(self._has(decision.blocked_reasons, "drawdown"))
             # A 1% drawdown is below the 3% limit and does not halt.
             gate2 = self._gate(self._path("g_dd_ok.json"))
-            for _ in range(5):
-                gate2.note_review_session()
+            start = 1_767_225_600
+            for day in range(5):
+                gate2.note_review_session(account_login=123, now=start + day * 86400)
             self.assertTrue(
                 self._evaluate(gate2, equity=990.0, starting_equity=1000.0).allowed
             )
@@ -320,8 +341,9 @@ class DemoForwardGateTests(unittest.TestCase):
 
     def test_reset_restores_initial_state(self):
         gate = self._gate()
-        for _ in range(5):
-            gate.note_review_session()
+        start = 1_767_225_600
+        for day in range(5):
+            gate.note_review_session(account_login=123, now=start + day * 86400)
         for _ in range(3):
             gate.note_trade()
         self.assertEqual(gate.state()["review_sessions"], 5)

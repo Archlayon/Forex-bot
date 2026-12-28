@@ -32,7 +32,6 @@ from desk_journal import DemoTradeJournal
 from desk_news_sources import AggregatedNews, NewsAggregator, NewsArticle
 from desk_order_result import parse_gateway_result
 from desk_portfolio import PositionSizingResult
-from desk_research_worker import ResearchWorker
 from desk_runtime import DeskAgentCoordinator
 from desk_strategy import BASELINE_STRATEGY
 from mt5_demo import (
@@ -233,42 +232,28 @@ class CapabilityWiringTests(WiringTestBase):
         coordinator = self._coordinator()
         self.assertFalse(coordinator.portfolio_sizing_enabled)
         self.assertFalse(coordinator.multi_source_news_enabled)
-        self.assertFalse(coordinator.research_worker_enabled)
         self.assertIsNone(coordinator._news_aggregator)
-        self.assertIsNone(coordinator._research_worker)
         self.assertIsNone(coordinator._last_portfolio_metrics)
         self.assertFalse(hasattr(coordinator, "local_llm_reviewer"))
         self.assertFalse(hasattr(coordinator, "local_llm_trader"))
 
     def test_enabled_capabilities_construct_real_components(self):
-        proposals = self.root / "proposals"
         coordinator = self._coordinator(
             enable_portfolio_sizing=True,
             enable_multi_source_news=True,
-            enable_research_worker=True,
-            research_proposals_dir=proposals,
         )
         self.assertTrue(coordinator.portfolio_sizing_enabled)
         self.assertTrue(coordinator.multi_source_news_enabled)
-        self.assertTrue(coordinator.research_worker_enabled)
         self.assertIsInstance(coordinator._news_aggregator, NewsAggregator)
-        self.assertIsInstance(coordinator._research_worker, ResearchWorker)
-        self.assertEqual(coordinator._research_worker.proposals_dir, proposals)
-        self.assertEqual(coordinator._research_min_new_trades, 10)
 
     def test_component_construction_failure_never_breaks_coordinator(self):
         with mock.patch.object(
             desk_runtime, "NewsAggregator", side_effect=RuntimeError("no feeds")
-        ), mock.patch.object(
-            desk_runtime, "ResearchWorker", side_effect=RuntimeError("no dir")
         ):
             coordinator = self._coordinator(
                 enable_multi_source_news=True,
-                enable_research_worker=True,
-                research_proposals_dir=self.root / "proposals",
             )
         self.assertIsNone(coordinator._news_aggregator)
-        self.assertIsNone(coordinator._research_worker)
 
 
 # --------------------------------------------------------------------------- #
@@ -458,85 +443,6 @@ class MultiSourceNewsWiringTests(WiringTestBase):
 # Research worker seam
 # --------------------------------------------------------------------------- #
 
-class ResearchWorkerWiringTests(WiringTestBase):
-    def _learning(self, *, total=12, reflections=12, win_rate=60.0):
-        return SimpleNamespace(
-            total_trades=total,
-            recent_reflections=tuple(
-                SimpleNamespace(net_r=1.0) for _ in range(reflections)
-            ),
-            win_rate=win_rate,
-        )
-
-    def test_disabled_worker_writes_nothing(self):
-        coordinator = self._coordinator()
-        with mock.patch.object(
-            coordinator.journal, "learning_report", return_value=self._learning()
-        ):
-            coordinator._maybe_run_research_cycle(account_login=77)
-        self.assertEqual(list(self.root.glob("**/*proposal*")), [])
-
-    def test_enough_new_trades_generate_bounded_human_gated_proposals(self):
-        proposals = self.root / "proposals"
-        coordinator = self._coordinator(
-            enable_research_worker=True,
-            research_proposals_dir=proposals,
-        )
-        with mock.patch.object(
-            coordinator.journal, "learning_report", return_value=self._learning()
-        ):
-            coordinator._maybe_run_research_cycle(account_login=77)
-        created = ResearchWorker(proposals).list_proposals()
-        self.assertGreaterEqual(len(created), 1)
-        self.assertLessEqual(len(created), 3)
-        self.assertTrue(all(p.status == "proposed" for p in created))
-        self.assertTrue(all(p.approved_by is None for p in created))
-        self.assertEqual(coordinator._research_last_trade_count, 12)
-
-    def test_second_cycle_with_no_new_trades_does_not_duplicate_proposals(self):
-        proposals = self.root / "proposals"
-        coordinator = self._coordinator(
-            enable_research_worker=True,
-            research_proposals_dir=proposals,
-        )
-        with mock.patch.object(
-            coordinator.journal, "learning_report", return_value=self._learning()
-        ):
-            coordinator._maybe_run_research_cycle(account_login=77)
-            first = len(ResearchWorker(proposals).list_proposals())
-            coordinator._maybe_run_research_cycle(account_login=77)
-        self.assertEqual(len(ResearchWorker(proposals).list_proposals()), first)
-
-    def test_insufficient_outcomes_never_produces_a_proposal(self):
-        proposals = self.root / "proposals"
-        coordinator = self._coordinator(
-            enable_research_worker=True,
-            research_proposals_dir=proposals,
-        )
-        with mock.patch.object(
-            coordinator.journal, "learning_report",
-            return_value=self._learning(reflections=3),
-        ):
-            coordinator._maybe_run_research_cycle(account_login=77)
-        self.assertEqual(ResearchWorker(proposals).list_proposals(), ())
-        self.assertEqual(coordinator._research_last_trade_count, 0)
-
-    def test_proposals_stay_inside_the_sandbox_directory(self):
-        proposals = self.root / "proposals"
-        coordinator = self._coordinator(
-            enable_research_worker=True,
-            research_proposals_dir=proposals,
-        )
-        with mock.patch.object(
-            coordinator.journal, "learning_report", return_value=self._learning()
-        ):
-            coordinator._maybe_run_research_cycle(account_login=77)
-        files = [p for p in proposals.rglob("*") if p.is_file()]
-        self.assertTrue(files)
-        self.assertTrue(all(proposals in p.parents for p in files))
-        self.assertFalse((ROOT / "research_proposals").exists())
-
-
 # --------------------------------------------------------------------------- #
 # Order-result parser seam (called on EVERY successful order)
 # --------------------------------------------------------------------------- #
@@ -615,34 +521,30 @@ class ConfigAndSafetyTests(WiringTestBase):
     AGENTIC_FLAGS = (
         "FOREX_PORTFOLIO_SIZING",
         "FOREX_MULTI_SOURCE_NEWS",
-        "FOREX_RESEARCH_WORKER",
         "FOREX_EDGE_DECAY",
         "FOREX_EDGE_DECAY_MODE",
         "FOREX_REGIME_STRATEGY",
         "FOREX_SESSION_GATE",
         "FOREX_SHARED_FILTERS",
-        "FOREX_PLAYBOOK_SIGNALS",
+        "FOREX_ENFORCE_DEMO_FORWARD",
     )
 
     def test_env_example_documents_every_agentic_flag(self):
         text = (ROOT / ".env.example").read_text(encoding="utf-8")
         for flag in self.AGENTIC_FLAGS:
             self.assertIn(flag, text, flag)
-        for flag in ("FOREX_ALLOW_LIVE", "FOREX_POLL_SECONDS", "FOREX_RSS_FEEDS"):
+        for flag in ("FOREX_ALLOW_LIVE", "FOREX_RSS_FEEDS"):
             self.assertIn(flag, text, flag)
 
-    def test_both_entry_points_read_the_same_agentic_flags(self):
-        for name in ("native_desk.py", "desk_headless.py"):
-            text = (ROOT / name).read_text(encoding="utf-8")
-            for flag in self.AGENTIC_FLAGS:
-                self.assertIn(flag, text, f"{flag} missing from {name}")
+    def test_desktop_reads_the_documented_agentic_flags(self):
+        text = (ROOT / "native_desk.py").read_text(encoding="utf-8")
+        for flag in self.AGENTIC_FLAGS:
+            self.assertIn(flag, text, f"{flag} missing from native_desk.py")
 
     def test_every_advisory_layer_still_respects_the_demo_forward_gate(self):
         coordinator = self._coordinator(
             enable_portfolio_sizing=True,
             enable_multi_source_news=True,
-            enable_research_worker=True,
-            research_proposals_dir=self.root / "proposals",
             enforce_demo_forward_gate=True,
         )
         # Keep the suite fully offline: the real aggregator would try RSS feeds.

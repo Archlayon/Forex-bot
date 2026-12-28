@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import bisect
-import json
 import logging
 import math
 import os
@@ -9,7 +8,6 @@ import queue
 import sqlite3
 import sys
 import threading
-import webbrowser
 
 if sys.platform == "win32":
     import tkinter as tk
@@ -51,10 +49,6 @@ from desk_runtime import (
 )
 from desk_strategy import STRATEGY_CANDIDATES, STRATEGY_LABELS
 from desk_supervision import CrashReporter, Heartbeat, configure_logging
-from market_tracker_integration import (
-    MarketTrackerSnapshot,
-    fetch_currency_positioning,
-)
 from mt5_demo import DESK_MAGIC, AccountSnapshot, PositionSnapshot
 from native_desk_theme import COLORS, apply_ttk_styles, toggle_theme
 from native_desk_views import (
@@ -68,7 +62,6 @@ from native_desk_views import (
 from telegram_alerts import send_telegram_status, validate_telegram_credentials
 
 POLL_SECONDS = 60
-KRONOS_SETTINGS_PATH = APP_DATA_DIRECTORY / "desk_settings.json"
 LOGGER = logging.getLogger(__name__)
 RUNTIME_LOG_PATH = APP_DATA_DIRECTORY.parent / "logs" / "native_desk_runtime.log"
 
@@ -144,10 +137,6 @@ class NativeDesk:
         self.root.geometry("1220x780")
         self.root.minsize(900, 600)
         self.root.configure(bg=COLORS["background"])
-        self.kronos_enabled_var = tk.BooleanVar(value=False)
-        self.kronos_status = tk.StringVar(value="Kronos is disabled.")
-        kronos_enabled = self._load_kronos_setting()
-        self.kronos_enabled_var.set(kronos_enabled)
         self.position_action_status = tk.StringVar(value="No position action yet.")
         telegram_enabled, telegram_token, telegram_chat_id = (
             self._load_telegram_settings()
@@ -162,12 +151,7 @@ class NativeDesk:
                 else "Telegram alerts are disabled."
             )
         )
-        if kronos_enabled and not self.kronos_status.get().startswith("Could not"):
-            self.kronos_status.set(
-                "Enabled; forecasts run on manual refreshes while automation is stopped."
-            )
         self.coordinator = DeskAgentCoordinator(
-            enable_kronos=kronos_enabled,
             # The desktop app runs the offline deterministic news gate by
             # default; the library/API default stays fail-closed "required".
             news_gate_mode=os.environ.get("FOREX_NEWS_GATE_MODE", "deterministic"),
@@ -175,7 +159,7 @@ class NativeDesk:
                 "FOREX_EXIT_MANAGEMENT", "1"
             ).strip().lower() in {"1", "true", "yes", "on"},
             enforce_demo_forward_gate=os.environ.get(
-                "FOREX_ENFORCE_DEMO_FORWARD", "0"
+                "FOREX_ENFORCE_DEMO_FORWARD", "1"
             ).strip().lower() in {"1", "true", "yes", "on"},
             # Optional research and sizing capabilities remain deterministic
             # and subject to the same entry gates.
@@ -184,9 +168,6 @@ class NativeDesk:
             ).strip().lower() in {"1", "true", "yes", "on"},
             enable_multi_source_news=os.environ.get(
                 "FOREX_MULTI_SOURCE_NEWS", "0"
-            ).strip().lower() in {"1", "true", "yes", "on"},
-            enable_research_worker=os.environ.get(
-                "FOREX_RESEARCH_WORKER", "0"
             ).strip().lower() in {"1", "true", "yes", "on"},
             # Realized-edge monitoring and regime/session wiring. All opt-in;
             # the edge gate defaults to review-only and never manages
@@ -201,18 +182,10 @@ class NativeDesk:
             enforce_session_gate=os.environ.get(
                 "FOREX_SESSION_GATE", "0"
             ).strip().lower() in {"1", "true", "yes", "on"},
-            # Shared EA filters: per-symbol research playbooks are always
-            # attached as read-only annotations, but the runtime gate that
-            # enforces spread/ATR, news blackout, the per-setup daily cap
-            # and the Friday early close is opt-in. It blocks NEW ENTRIES
-            # only and fails closed on unreadable state. See .env.example.
+            # The shared filter gate blocks NEW ENTRIES only and fails closed
+            # on unreadable state. See .env.example.
             enforce_shared_filters=os.environ.get(
                 "FOREX_SHARED_FILTERS", "0"
-            ).strip().lower() in {"1", "true", "yes", "on"},
-            # Advisory research detector annotations — visible on the
-            # PairAgentReport but never consulted by the entry/action chain.
-            enable_playbook_signals=os.environ.get(
-                "FOREX_PLAYBOOK_SIGNALS", "0"
             ).strip().lower() in {"1", "true", "yes", "on"},
         )
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -269,16 +242,17 @@ class NativeDesk:
         self.forward_test_status = tk.StringVar(
             value="Stopped. Forward testing is available on a verified MT5 demo account only."
         )
-        self.market_tracker_snapshot: MarketTrackerSnapshot | None = None
-        self.market_tracker_status = tk.StringVar(
-            value="Public CFTC positioning has not been loaded."
-        )
-        self.market_tracker_busy = False
         self.live_session_approved = False
         self.session_account_login: int | None = None
         self.session_trade_mode: int | None = None
+        self.demo_review_status = tk.StringVar(
+            value="No demo review session recorded for this account today."
+        )
         self.finnhub_key_var = tk.StringVar(value=self._load_finnhub_key())
         self.allow_live_var = tk.BooleanVar(value=False)
+        self.live_orders_allowed_by_config = os.environ.get(
+            "FOREX_ALLOW_LIVE", "0"
+        ).strip().lower() in {"1", "true", "yes", "on"}
         self.finnhub_test_status = tk.StringVar(
             value="Finnhub news and FinanceCalendar event feeds have not been tested."
         )
@@ -396,7 +370,6 @@ class NativeDesk:
             ("◈", "EA Manager", self._nav_agents),
             ("◌", "Simulation", self._nav_simulation),
             ("▣", "Strategy Lab", self._nav_strategy_lab),
-            ("◍", "Market Data", self._nav_market_data),
             ("◎", "Learning", self._nav_learning),
             ("▦", "Journal", self._nav_journal),
             ("▤", "Trade Monitor", self._nav_positions),
@@ -1061,9 +1034,6 @@ class NativeDesk:
     def _nav_strategy_lab(self) -> None:
         self._show_page("Strategy Lab")
 
-    def _nav_market_data(self) -> None:
-        self._show_page("Market Data")
-
     def _nav_learning(self) -> None:
         self._show_page("Learning")
 
@@ -1127,8 +1097,6 @@ class NativeDesk:
             self._build_simulation_page(page_content)
         elif title == "Strategy Lab":
             self._build_strategy_lab_page(page_content)
-        elif title == "Market Data":
-            self._build_market_data_page(page_content)
         elif title == "Learning":
             build_learning_page(self, page_content)
         elif title == "Journal":
@@ -2050,73 +2018,6 @@ class NativeDesk:
         self._render_strategy_lab()
         self._render_strategy_selection()
 
-    def _build_market_data_page(self, parent: tk.Misc) -> None:
-        self._page_title(
-            parent,
-            "Market Data · CFTC positioning",
-            "Read-only weekly currency-futures positioning via LuxAlgo Market Trackers public dumps.",
-        )
-        toolbar = tk.Frame(parent, bg=COLORS["background"])
-        toolbar.pack(fill="x", pady=(0, 7))
-        ttk.Button(
-            toolbar,
-            text="Refresh public data",
-            command=self._load_market_tracker_data,
-        ).pack(side="left")
-        tk.Label(
-            toolbar,
-            textvariable=self.market_tracker_status,
-            bg=COLORS["background"],
-            fg=COLORS["muted"],
-            anchor="e",
-        ).pack(side="right", fill="x", expand=True, padx=(8, 0))
-        warning = self._card(parent, "CONTEXT ONLY · NOT A TRADE SIGNAL")
-        warning.pack(fill="x", pady=(0, 7))
-        tk.Label(
-            warning,
-            text=(
-                "CFTC futures positioning is weekly and may lag spot FX. These figures are "
-                "research context only; they never authorize, size, or block an order."
-            ),
-            bg=COLORS["panel"],
-            fg=COLORS["yellow"],
-            justify="left",
-            anchor="w",
-            wraplength=1050,
-        ).pack(fill="x", padx=10, pady=(3, 8))
-        card = self._card(parent, "LATEST AVAILABLE CURRENCY FUTURES")
-        card.pack(fill="both", expand=True)
-        self.market_tracker_table = ttk.Treeview(
-            card,
-            columns=("date", "currency", "net", "long", "short", "oi_pct", "market"),
-            show="headings",
-            height=14,
-        )
-        for key, title, width in (
-            ("date", "Report date", 105),
-            ("currency", "Currency", 75),
-            ("net", "Non-commercial net", 125),
-            ("long", "Long", 95),
-            ("short", "Short", 95),
-            ("oi_pct", "Net · % OI", 90),
-            ("market", "CFTC market", 400),
-        ):
-            self.market_tracker_table.heading(key, text=title)
-            self.market_tracker_table.column(key, width=width, minwidth=55, anchor="center")
-        self.market_tracker_table.pack(fill="both", expand=True, padx=7, pady=(0, 5))
-        self.market_tracker_table.bind(
-            "<Double-1>", lambda _event: self._open_selected_market_source()
-        )
-        tk.Label(
-            card,
-            text="Double-click a row to open its published CFTC source record.",
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            anchor="w",
-            font=("Segoe UI", 8),
-        ).pack(fill="x", padx=9, pady=(0, 7))
-        self._render_market_tracker_data()
-
     def _strategy_sweep_settings(self) -> tuple[int, float, float, float, BacktestCosts]:
         bars = int(self.backtest_bars.get())
         if not 1_000 <= bars <= 100_000:
@@ -2877,82 +2778,6 @@ class NativeDesk:
         else:
             self.start_auto(demo_forward_test=True)
 
-    def _load_market_tracker_data(self) -> None:
-        if self.market_tracker_busy:
-            return
-        self.market_tracker_busy = True
-        self._mark_background_task_started("market_data", "Market-data research")
-        self.market_tracker_status.set("Fetching the public manifest and latest CFTC delta…")
-
-        def work() -> None:
-            try:
-                snapshot = fetch_currency_positioning()
-            except Exception as error:
-                self.events.put(("market_tracker_error", error))
-            else:
-                self.events.put(("market_tracker", snapshot))
-
-        try:
-            threading.Thread(
-                target=work,
-                name="market-trackers-read",
-                daemon=True,
-            ).start()
-        except RuntimeError as error:
-            self.market_tracker_busy = False
-            self._mark_background_task_finished("market_data", error)
-            self.market_tracker_status.set(f"Market data task could not start: {error}")
-
-    def _render_market_tracker_data(self) -> None:
-        if not hasattr(self, "market_tracker_table"):
-            return
-        for item in self.market_tracker_table.get_children():
-            self.market_tracker_table.delete(item)
-        snapshot = self.market_tracker_snapshot
-        if snapshot is None:
-            return
-        self.market_tracker_sources: dict[str, str] = {}
-        for index, row in enumerate(snapshot.positions):
-            item_id = f"cot-{index}"
-            self.market_tracker_sources[item_id] = row.source_url
-            self.market_tracker_table.insert(
-                "",
-                "end",
-                iid=item_id,
-                values=(
-                    row.report_date,
-                    row.currency,
-                    f"{row.net_position:+,}",
-                    f"{row.noncommercial_long:,}",
-                    f"{row.noncommercial_short:,}",
-                    f"{row.net_percent_open_interest:+.2f}%",
-                    row.market_name,
-                ),
-            )
-        date = max((row.report_date for row in snapshot.positions), default="unknown")
-        freshness = " · marked stale by publisher" if snapshot.stale else ""
-        if snapshot.positions:
-            self.market_tracker_status.set(
-                f"{len(snapshot.positions)} currency contracts · latest report {date} · "
-                f"{snapshot.dataset_rows:,} dataset rows{freshness} · generated {snapshot.generated_at}"
-            )
-        else:
-            freshness = "stale" if snapshot.stale else "current"
-            self.market_tracker_status.set(
-                f"Publisher reports no COT rows ({freshness}) · "
-                f"generated {snapshot.generated_at}."
-            )
-
-    def _open_selected_market_source(self) -> None:
-        if not hasattr(self, "market_tracker_table"):
-            return
-        selected = self.market_tracker_table.selection()
-        if not selected:
-            return
-        source_url = getattr(self, "market_tracker_sources", {}).get(selected[0], "")
-        if source_url:
-            webbrowser.open(source_url)
-
     def _build_account_page(self, parent: tk.Misc) -> None:
         self._page_title(parent, "Account Info", "Live account metrics from the connected MetaTrader 5 terminal.")
         ttk.Button(parent, text="Refresh account", command=self.refresh).pack(anchor="w", pady=(0, 8))
@@ -2992,41 +2817,8 @@ class NativeDesk:
         self._page_title(
             parent,
             "Settings",
-            "Research options, local news access, shadow AI review, and order authorization.",
+            "News access, alerts, and order authorization.",
         )
-        kronos_card = self._card(parent, "KRONOS · RESEARCH-ONLY FORECAST")
-        kronos_card.pack(fill="x", pady=(0, 10))
-        ttk.Checkbutton(
-            kronos_card,
-            text="Enable experimental next-hour close forecast",
-            variable=self.kronos_enabled_var,
-            command=self._on_kronos_setting_change,
-        ).pack(anchor="w", padx=12, pady=(5, 6))
-        tk.Label(
-            kronos_card,
-            text=(
-                "When enabled, Kronos adds an estimate to BUY/SELL research notes after refresh. "
-                "Forecasts are skipped while automation is running so model loading cannot delay "
-                "orders. It does not change signals, order approval, or risk controls. Install "
-                "requirements-kronos.txt first; initial use downloads model files from Hugging Face."
-            ),
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            justify="left",
-            wraplength=850,
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=12, pady=(0, 6))
-        tk.Label(
-            kronos_card,
-            textvariable=self.kronos_status,
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            justify="left",
-            anchor="w",
-            wraplength=850,
-            font=("Segoe UI", 9),
-        ).pack(fill="x", padx=12, pady=(0, 9))
-
         card = self._card(parent, "FINNHUB NEWS · FINANCECALENDAR EVENTS")
         card.pack(fill="x", pady=(0, 10))
         tk.Label(
@@ -3121,6 +2913,37 @@ class NativeDesk:
         )
         self.telegram_status_label.pack(fill="x", padx=12, pady=(0, 9))
 
+        review_card = self._card(parent, "DEMO FORWARD REVIEW")
+        review_card.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            review_card,
+            text=(
+                "The demo gate requires five review sessions, each recorded on a "
+                "different UTC day, before automatic demo entries are enabled. "
+                "Complete a review with automation stopped and MT5 connected to "
+                "the demo account you intend to use."
+            ),
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            justify="left",
+            wraplength=850,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", padx=12, pady=(6, 4))
+        tk.Label(
+            review_card,
+            textvariable=self.demo_review_status,
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            anchor="w",
+            wraplength=850,
+            font=("Segoe UI", 9),
+        ).pack(fill="x", padx=12, pady=(0, 5))
+        ttk.Button(
+            review_card,
+            text="Record today's demo review",
+            command=self._record_demo_review_session,
+        ).pack(anchor="w", padx=12, pady=(0, 9))
+
         live_card = self._card(parent, "ORDER AUTHORIZATION")
         live_card.pack(fill="x")
         ttk.Checkbutton(
@@ -3140,56 +2963,54 @@ class NativeDesk:
             font=("Segoe UI", 9),
         ).pack(anchor="w", padx=12, pady=(0, 10))
 
-    def _load_kronos_setting(self) -> bool:
-        try:
-            settings = json.loads(KRONOS_SETTINGS_PATH.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return False
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            self.kronos_status.set(f"Could not load saved Kronos setting; it remains off: {error}")
-            return False
-        if not isinstance(settings, dict):
-            self.kronos_status.set("Saved settings have an invalid format; Kronos remains off.")
-            return False
-        return settings.get("kronos_enabled") is True
-
-    def _on_kronos_setting_change(self) -> None:
-        enabled = self.kronos_enabled_var.get()
-        try:
-            settings: dict[str, object] = {}
-            try:
-                loaded = json.loads(KRONOS_SETTINGS_PATH.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                loaded = {}
-            if not isinstance(loaded, dict):
-                raise ValueError("Saved settings have an invalid format.")
-            settings.update(loaded)
-            settings["kronos_enabled"] = enabled
-            KRONOS_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            temporary_path = KRONOS_SETTINGS_PATH.with_suffix(".tmp")
-            temporary_path.write_text(
-                json.dumps(settings, indent=2),
-                encoding="utf-8",
-            )
-            temporary_path.replace(KRONOS_SETTINGS_PATH)
-        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
-            self.kronos_enabled_var.set(not enabled)
-            self.kronos_status.set(f"Could not save Kronos setting: {error}")
-            return
-
-        self.coordinator.kronos_enabled = enabled
-        self.kronos_status.set(
-            "Enabled; forecasts run on manual refreshes while automation is stopped."
-            if enabled
-            else "Disabled. This preference is saved on this computer."
-        )
-
     def _on_live_authorization_change(self) -> None:
+        if self.allow_live_var.get() and not self.live_orders_allowed_by_config:
+            self.allow_live_var.set(False)
+            self.live_session_approved = False
+            if not self.stop_event.is_set():
+                self.stop_auto()
+            messagebox.showwarning(
+                "Live trading disabled",
+                "Live order submission is disabled by FOREX_ALLOW_LIVE. "
+                "The app remains demo-only.",
+                parent=self.root,
+            )
+            return
         if self.allow_live_var.get():
             return
         self.live_session_approved = False
         if not self.stop_event.is_set():
             self.stop_auto()
+
+    def _record_demo_review_session(self) -> None:
+        account = self.last_cycle.account if self.last_cycle else None
+        if not self.stop_event.is_set() or self.busy:
+            messagebox.showwarning(
+                "Stop automation first",
+                "Stop automation and wait for current MT5 work to finish before recording a review.",
+                parent=self.root,
+            )
+            return
+        if account is None or not account.is_demo or account.login is None:
+            messagebox.showerror(
+                "Verified demo account required",
+                "Refresh MT5 and connect to the intended demo account. No review was recorded.",
+                parent=self.root,
+            )
+            return
+        try:
+            count = self.coordinator.note_demo_review_session(account.login)
+        except (OSError, ValueError, RuntimeError) as error:
+            self.demo_review_status.set(f"Review not recorded: {error}")
+            messagebox.showerror(
+                "Demo review not recorded",
+                str(error),
+                parent=self.root,
+            )
+            return
+        self.demo_review_status.set(
+            f"Recorded {count}/5 review sessions for demo account {account.login}."
+        )
 
     @staticmethod
     def _load_telegram_settings() -> tuple[bool, str, str]:
@@ -4485,10 +4306,17 @@ class NativeDesk:
             )
             return
         is_live = account.is_real
-        if is_live and not self.allow_live_var.get():
+        if is_live and (
+            not self.live_orders_allowed_by_config or not self.allow_live_var.get()
+        ):
             messagebox.showwarning(
-                "Order authorization required",
-                "Open Settings and enable order authorization before starting.",
+                "Live order authorization unavailable",
+                (
+                    "This app is demo-only because FOREX_ALLOW_LIVE is not enabled. "
+                    "Switch MT5 to a verified demo account."
+                    if not self.live_orders_allowed_by_config
+                    else "Open Settings and enable session-only order authorization."
+                ),
                 parent=self.root,
             )
             self._show_page("Settings")
@@ -5061,18 +4889,6 @@ class NativeDesk:
                         messagebox.showerror(
                             "Strategy Lab failed", str(value), parent=self.root
                         )
-                elif kind == "market_tracker" and isinstance(
-                    value, MarketTrackerSnapshot
-                ):
-                    self.market_tracker_busy = False
-                    self._mark_background_task_finished("market_data")
-                    self.market_tracker_snapshot = value
-                    if self.current_page == "Market Data":
-                        self._render_market_tracker_data()
-                elif kind == "market_tracker_error" and isinstance(value, Exception):
-                    self.market_tracker_busy = False
-                    self._mark_background_task_finished("market_data", value)
-                    self.market_tracker_status.set(f"Market data unavailable: {value}")
                 elif kind == "validation" and isinstance(value, str):
                     self.backtest_busy = False
                     self._mark_background_task_finished("backtest")
