@@ -10,6 +10,50 @@ from native_desk import POLL_SECONDS, NativeDesk
 
 @unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")
 class NativeAutoRecoveryTests(unittest.TestCase):
+    def test_start_auto_rejects_live_account_with_mismatched_risk_baseline(self):
+        account = SimpleNamespace(
+            is_demo=False,
+            is_real=True,
+            login=12345,
+            equity=1_000.0,
+        )
+        risk_status = SimpleNamespace(
+            account_mismatch=True,
+            message="Saved risk baseline belongs to a different MT5 account; reset it manually.",
+        )
+        desk = NativeDesk.__new__(NativeDesk)
+        desk.demo_order_test_requires_close = False
+        desk.demo_order_test_busy = False
+        desk.strategy_sweep_busy = False
+        desk.stop_event = threading.Event()
+        desk.stop_event.set()
+        desk.busy = False
+        desk.last_cycle = SimpleNamespace(account=account)
+        desk._settings = Mock(return_value=(0.25, 2.0, 5.0, 10.0))
+        desk.allow_live_var = Mock()
+        desk.allow_live_var.get.return_value = True
+        desk.coordinator = SimpleNamespace(
+            daily_guard=SimpleNamespace(
+                evaluate=Mock(return_value=risk_status)
+            )
+        )
+        desk.root = Mock()
+
+        with (
+            patch("native_desk.messagebox.showerror") as showerror,
+            patch("native_desk.messagebox.askyesno") as askyesno,
+        ):
+            desk.start_auto()
+
+        desk.coordinator.daily_guard.evaluate.assert_called_once_with(
+            1_000.0, 5.0, 10.0, 12345
+        )
+        showerror.assert_called_once()
+        self.assertIn("account is LIVE", showerror.call_args.args[1])
+        self.assertIn("no orders were sent", showerror.call_args.args[1])
+        askyesno.assert_not_called()
+        self.assertTrue(desk.stop_event.is_set())
+
     def test_worker_error_keeps_session_authorized_for_next_poll(self):
         desk = NativeDesk.__new__(NativeDesk)
         desk.stop_event = threading.Event()

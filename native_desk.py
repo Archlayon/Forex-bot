@@ -4435,7 +4435,7 @@ class NativeDesk:
             self.refresh()
             return
         try:
-            self._settings()
+            _, _, daily_loss_percent, overall_loss_percent = self._settings()
         except ValueError as error:
             messagebox.showerror("Invalid risk settings", str(error), parent=self.root)
             return
@@ -4459,6 +4459,28 @@ class NativeDesk:
             messagebox.showerror(
                 "Account login unavailable",
                 "Automation is blocked because the connected account login could not be verified.",
+                parent=self.root,
+            )
+            return
+        risk_status = self.coordinator.daily_guard.evaluate(
+            account.equity,
+            daily_loss_percent,
+            overall_loss_percent,
+            account.login,
+        )
+        if risk_status.account_mismatch:
+            next_step = (
+                "The connected account is LIVE. For testing, switch MT5 to a DEMO "
+                "account and refresh. Do not reset the baseline or authorize live "
+                "trading unless you intend to trade real money."
+                if account.is_real
+                else "If this is the intended account, keep automation stopped and use "
+                "Reset overall baseline only after confirming the connected account."
+            )
+            messagebox.showerror(
+                "Risk baseline account mismatch",
+                f"{risk_status.message}\n\nThe EA was not started; no orders were sent. "
+                f"{next_step}",
                 parent=self.root,
             )
             return
