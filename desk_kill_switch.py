@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 
@@ -48,31 +48,27 @@ class PortfolioKillSwitch:
                 self.status.loss_stopped = True
 
     def save(self) -> None:
+        """Persist the latch atomically; callers must block on any write error."""
         if self.path:
-            try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = self.path.with_suffix(".tmp")
-                tmp.write_text(
-                    json.dumps(
-                        {
-                            "loss_stopped": self.status.loss_stopped,
-                            "loss_threshold": self.status.loss_threshold,
-                            "consecutive_losses": self.status.consecutive_losses,
-                            "consecutive_wins": self.status.consecutive_wins,
-                            "spread_paused_symbols": list(
-                                self.status.spread_paused_symbols
-                            ),
-                            "last_updated": self.status.last_updated,
-                            "total_losses": self.status.total_losses,
-                            "total_wins": self.status.total_wins,
-                        },
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-                tmp.replace(self.path)
-            except OSError:
-                pass
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "loss_stopped": self.status.loss_stopped,
+                        "loss_threshold": self.status.loss_threshold,
+                        "consecutive_losses": self.status.consecutive_losses,
+                        "consecutive_wins": self.status.consecutive_wins,
+                        "spread_paused_symbols": list(self.status.spread_paused_symbols),
+                        "last_updated": self.status.last_updated,
+                        "total_losses": self.status.total_losses,
+                        "total_wins": self.status.total_wins,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            tmp.replace(self.path)
 
     def is_stopped(
         self,
@@ -92,12 +88,15 @@ class PortfolioKillSwitch:
                 journal_losses = journal.consecutive_losses(
                     account_login, limit=self.status.loss_threshold
                 )
-                if journal_losses >= self.status.loss_threshold:
-                    self.status.consecutive_losses = journal_losses
-                    self.status.loss_stopped = True
-                    self.save()
-                    return True
             except (ValueError, sqlite3.Error):
+                return True
+            if journal_losses >= self.status.loss_threshold:
+                self.status.consecutive_losses = journal_losses
+                self.status.loss_stopped = True
+                # Do not treat a failed persistence operation as a journal
+                # failure: callers need the write error to reach the runtime
+                # boundary, while the in-memory latch remains fail-closed.
+                self.save()
                 return True
         return False
 
@@ -122,8 +121,15 @@ class PortfolioKillSwitch:
 
     def reset(self) -> None:
         """Manually reset the kill switch (e.g., after review)."""
+        previous_status = replace(self.status)
         self.status.loss_stopped = False
         self.status.consecutive_losses = 0
         self.status.consecutive_wins = 0
         self.status.last_updated = int(time.time())
-        self.save()
+        try:
+            self.save()
+        except BaseException:
+            # A reset is not effective unless its cleared state is persisted.
+            # Restore the existing public status object as well as its latch.
+            self.status.__dict__.update(previous_status.__dict__)
+            raise
