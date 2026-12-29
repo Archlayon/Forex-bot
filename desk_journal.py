@@ -445,10 +445,10 @@ class DemoTradeJournal:
     def record_deals(
         self, deals: Sequence[DemoDeal], *, account_server: str | None = None
     ) -> int:
-        """Persist deals with verified server identity when available.
+        """Persist deals without guessing the identity of unscoped history.
 
-        Serverless legacy/test rows remain explicitly unknown and are never
-        assigned to an active server by inference.
+        A repeated ticket with incomplete identity is ambiguous, not a safe
+        duplicate: reject the entire batch rather than discard or repeat it.
         """
         self._require_write_mode()
         if account_server is not None and (
@@ -457,6 +457,8 @@ class DemoTradeJournal:
             raise ValueError("A non-empty MT5 account server is required.")
         inserted = 0
         with self._connect() as connection:
+            # Serialize the ambiguity check and inserts across journal writers.
+            connection.execute("BEGIN IMMEDIATE")
             for deal in deals:
                 server = account_server if account_server is not None else deal.account_server
                 if server is not None and (
@@ -465,6 +467,26 @@ class DemoTradeJournal:
                     raise ValueError("A non-empty MT5 account server is required.")
                 if account_server is not None and deal.account_server not in (None, account_server):
                     raise ValueError("Deal server does not match the verified account server.")
+                login = deal.account_login
+                login_known = isinstance(login, int) and not isinstance(login, bool) and login > 0
+                if isinstance(deal.ticket, bool) or not isinstance(deal.ticket, int) or deal.ticket <= 0:
+                    raise ValueError("A deal requires a valid positive ticket.")
+                overlap = connection.execute(
+                    """SELECT 1 FROM journal_events
+                       WHERE kind = 'deal' AND ticket = ?
+                         AND (account_login = ? OR account_login IS NULL
+                              OR account_login <= 0 OR ? = 0)
+                         AND (account_server = ? OR account_server IS NULL OR ? IS NULL)
+                         AND (? = 0 OR ? IS NULL OR account_login IS NULL
+                              OR account_login <= 0 OR account_server IS NULL)
+                       LIMIT 1""",
+                    (deal.ticket, login if login_known else -1, int(login_known),
+                     server, server, int(login_known), server),
+                ).fetchone()
+                if overlap is not None:
+                    raise RuntimeError(
+                        "Ambiguous unscoped deal ticket; reconcile account identity before recording."
+                    )
                 cursor = connection.execute(
                     """
                     INSERT OR IGNORE INTO journal_events
@@ -490,7 +512,7 @@ class DemoTradeJournal:
                         ),
                         deal.order_ticket,
                         deal.position_id,
-                        deal.account_login if deal.account_login is not None else -1,
+                        login if login_known else -1,
                         server,
                     ),
                 )

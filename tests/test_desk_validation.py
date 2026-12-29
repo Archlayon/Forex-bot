@@ -935,6 +935,8 @@ class DemoJournalTests(unittest.TestCase):
             fee=0,
             reason="CLIENT",
             position_id=7,
+            account_login=77,
+            account_server="Practice-A",
         )
         with tempfile.TemporaryDirectory() as temporary:
             journal_path = Path(temporary) / "journal.sqlite3"
@@ -1241,8 +1243,8 @@ class DemoJournalTests(unittest.TestCase):
             )
         with tempfile.TemporaryDirectory() as temporary:
             journal = DemoTradeJournal(Path(temporary) / "journal.sqlite3")
-            self.assertEqual(journal.record_deals(deals), 4)
-            self.assertEqual(journal.record_deals(deals), 0)
+            self.assertEqual(journal.record_deals(deals, account_server="Practice-A"), 4)
+            self.assertEqual(journal.record_deals(deals, account_server="Practice-A"), 0)
             report = journal.learning_report()
 
         self.assertEqual(report.completed_trades, 2)
