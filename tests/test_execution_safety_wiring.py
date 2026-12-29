@@ -60,14 +60,14 @@ class ExecutionSafetyWiringTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             journal = Path(temporary) / "journal.sqlite3"
             first = DemoOrderStateStore(journal)
-            first.record_order_attempt(
+            first.reserve_order_attempt(
                 symbol="EURUSD", side="BUY", closed_bar_timestamp=123456,
                 volume=0.01, stop_loss=1.095, take_profit=1.11,
             )
             first.close()
             restarted = DemoOrderStateStore(journal)
             self.assertEqual(len(restarted.unresolved_order_attempts()), 1)
-            restarted.mark_order_unknown(
+            restarted.reconcile_order_unknown(
                 symbol="EURUSD", closed_bar_timestamp=123456,
                 reason="No broker receipt after restart.",
             )
@@ -79,12 +79,13 @@ class ExecutionSafetyWiringTests(unittest.TestCase):
     def test_filled_record_is_not_left_unresolved(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             store = DemoOrderStateStore(Path(temporary) / "journal.sqlite3")
-            store.record_order_attempt(
+            reservation = store.reserve_order_attempt(
                 symbol="EURUSD", side="BUY", closed_bar_timestamp=99,
                 volume=0.01, stop_loss=1.095, take_profit=1.11,
             )
             store.mark_order_filled(
                 symbol="EURUSD", closed_bar_timestamp=99, broker_ticket=42,
+                reservation_token=reservation.owner_token,
             )
             self.assertFalse(store.unresolved_order_attempts())
             store.close()

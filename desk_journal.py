@@ -5,6 +5,7 @@ import math
 import re
 import sqlite3
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -350,6 +351,18 @@ class DemoTradeJournal:
                         session, high_impact_event, closed_at DESC
                     )
                     """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS journal_metadata (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO journal_metadata(key, value) VALUES (?, ?)",
+                    ("journal_id", str(uuid.uuid4())),
                 )
 
     @contextmanager
@@ -1309,7 +1322,12 @@ class DemoTradeJournal:
                            SUM(CASE WHEN action IN
                                ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
                                THEN volume ELSE 0 END) AS exit_volume,
-                           MAX(timestamp) AS closed_at
+                           MAX(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN COALESCE(timestamp_msc, timestamp * 1000) END) AS closed_at_msc,
+                           MAX(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN id END) AS last_close_event_id
                     FROM journal_events
                     WHERE kind = 'deal'
                       AND account_login = ?
@@ -1321,10 +1339,240 @@ class DemoTradeJournal:
                 )
                 SELECT net_pnl
                 FROM position_totals
-                ORDER BY closed_at DESC, position_id DESC
+                ORDER BY closed_at_msc DESC, last_close_event_id DESC, position_id DESC
                 LIMIT ?
                 """,
                 (account_login, limit),
+            ).fetchall()
+        streak = 0
+        for (net_pnl,) in rows:
+            if float(net_pnl) >= 0:
+                break
+            streak += 1
+        return streak
+
+    def loss_streak_watermark(self, account_login: int) -> dict[str, int | str]:
+        """Return the durable journal/event fence and reset-time cutoff."""
+        if account_login <= 0:
+            raise ValueError("A valid MT5 account login is required.")
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            identity = connection.execute(
+                "SELECT value FROM journal_metadata WHERE key = 'journal_id'"
+            ).fetchone()
+            maximum = connection.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM journal_events"
+            ).fetchone()
+            reset_at_msc = time.time_ns() // 1_000_000
+        if identity is None or not isinstance(identity[0], str) or not identity[0]:
+            raise RuntimeError("Journal identity is unavailable; entries must remain blocked.")
+        if maximum is None or isinstance(maximum[0], bool) or not isinstance(maximum[0], int):
+            raise RuntimeError("Journal event watermark is unavailable; entries must remain blocked.")
+        return {
+            "account_login": account_login,
+            "journal_id": identity[0],
+            "event_id": maximum[0],
+            "reset_at_msc": reset_at_msc,
+        }
+
+    def consecutive_losses_after(
+        self,
+        account_login: int,
+        watermark: dict[str, int | str],
+        limit: int = 3,
+    ) -> int:
+        """Count consecutive closed-position losses after a reset event fence."""
+        if account_login <= 0:
+            raise ValueError("A valid MT5 account login is required.")
+        if not 1 <= limit <= 100:
+            raise ValueError("Loss-streak lookback must be between 1 and 100 positions.")
+        if watermark.get("account_login") != account_login:
+            raise ValueError("Loss-streak reset watermark belongs to another account.")
+        journal_id = watermark.get("journal_id")
+        event_id = watermark.get("event_id")
+        reset_at_msc = watermark.get("reset_at_msc")
+        if not isinstance(journal_id, str) or not journal_id:
+            raise ValueError("Loss-streak reset watermark has no journal identity.")
+        if isinstance(event_id, bool) or not isinstance(event_id, int) or event_id < 0:
+            raise ValueError("Loss-streak reset watermark has an invalid event ID.")
+        if (isinstance(reset_at_msc, bool) or not isinstance(reset_at_msc, int)
+                or reset_at_msc <= 0):
+            raise ValueError("Loss-streak reset watermark has an invalid reset time.")
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            identity = connection.execute(
+                "SELECT value FROM journal_metadata WHERE key = 'journal_id'"
+            ).fetchone()
+            maximum = connection.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM journal_events"
+            ).fetchone()
+            if identity is None or identity[0] != journal_id:
+                raise RuntimeError("Trade journal changed since kill-switch reset.")
+            if maximum is None or int(maximum[0]) < event_id:
+                raise RuntimeError("Trade journal was reset or truncated since kill-switch reset.")
+            boundary = connection.execute(
+                """
+                WITH position_totals AS (
+                    SELECT position_id, symbol,
+                           SUM(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN pnl ELSE 0 END) AS net_pnl,
+                           SUM(CASE WHEN action = 'MT5 deal IN' THEN volume ELSE 0 END)
+                               AS entry_volume,
+                           SUM(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN volume ELSE 0 END) AS exit_volume,
+                           MAX(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN COALESCE(timestamp_msc, timestamp * 1000) END) AS closed_at_msc,
+                           MAX(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN id END) AS last_close_event_id
+                    FROM journal_events
+                    WHERE kind = 'deal'
+                      AND account_login = ?
+                      AND position_id IS NOT NULL
+                      AND position_id > 0
+                    GROUP BY position_id, symbol
+                    HAVING entry_volume > 0
+                       AND exit_volume >= entry_volume - 0.00000001
+                )
+                SELECT 1 FROM position_totals
+                WHERE last_close_event_id > ? AND closed_at_msc = ?
+                LIMIT 1
+                """,
+                (account_login, event_id, reset_at_msc),
+            ).fetchone()
+            if boundary is not None:
+                raise RuntimeError(
+                    "A broker close shares the reset millisecond; loss-streak ordering is ambiguous."
+                )
+            incomplete = connection.execute(
+                """
+                WITH position_totals AS (
+                    SELECT position_id, symbol,
+                           SUM(CASE WHEN action = 'MT5 deal IN' THEN volume ELSE 0 END)
+                               AS entry_volume,
+                           SUM(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN volume ELSE 0 END) AS exit_volume,
+                           MAX(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                                    AND COALESCE(timestamp_msc, timestamp * 1000) > ?
+                               THEN 1 ELSE 0 END) AS has_post_reset_exit
+                    FROM journal_events
+                    WHERE kind = 'deal'
+                      AND account_login = ?
+                      AND position_id IS NOT NULL
+                      AND position_id > 0
+                    GROUP BY position_id, symbol
+                )
+                SELECT 1 FROM position_totals
+                WHERE has_post_reset_exit = 1
+                  AND exit_volume > entry_volume + 0.00000001
+                LIMIT 1
+                """,
+                (reset_at_msc, account_login),
+            ).fetchone()
+            if incomplete is not None:
+                raise RuntimeError(
+                    "Post-reset broker exits have incomplete entry history; "
+                    "loss-streak ordering cannot be trusted."
+                )
+            unassigned_exit = connection.execute(
+                """
+                SELECT 1 FROM journal_events
+                WHERE kind = 'deal'
+                  AND account_login = ?
+                  AND action IN ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                  AND COALESCE(timestamp_msc, timestamp * 1000) > ?
+                  AND (position_id IS NULL OR position_id <= 0)
+                LIMIT 1
+                """,
+                (account_login, reset_at_msc),
+            ).fetchone()
+            if unassigned_exit is not None:
+                raise RuntimeError(
+                    "Post-reset broker exit has no usable position ID; "
+                    "loss-streak ordering cannot be trusted."
+                )
+            ambiguous_order = connection.execute(
+                """
+                WITH position_totals AS (
+                    SELECT position_id, symbol,
+                           SUM(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN pnl ELSE 0 END) AS net_pnl,
+                           SUM(CASE WHEN action = 'MT5 deal IN' THEN volume ELSE 0 END)
+                               AS entry_volume,
+                           SUM(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN volume ELSE 0 END) AS exit_volume,
+                           MAX(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN COALESCE(timestamp_msc, timestamp * 1000) END) AS closed_at_msc,
+                           MAX(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN id END) AS last_close_event_id
+                    FROM journal_events
+                    WHERE kind = 'deal'
+                      AND account_login = ?
+                      AND position_id IS NOT NULL
+                      AND position_id > 0
+                    GROUP BY position_id, symbol
+                    HAVING entry_volume > 0
+                       AND exit_volume >= entry_volume - 0.00000001
+                       AND last_close_event_id > ?
+                ), post_reset_positions AS (
+                    SELECT position_id, closed_at_msc
+                    FROM position_totals
+                    WHERE closed_at_msc > ?
+                )
+                SELECT 1 FROM post_reset_positions
+                GROUP BY closed_at_msc
+                HAVING COUNT(*) > 1
+                LIMIT 1
+                """,
+                (account_login, event_id, reset_at_msc),
+            ).fetchone()
+            if ambiguous_order is not None:
+                raise RuntimeError(
+                    "Multiple broker positions closed in the same millisecond; "
+                    "loss-streak ordering is ambiguous."
+                )
+            rows = connection.execute(
+                """
+                WITH position_totals AS (
+                    SELECT position_id, symbol,
+                           SUM(pnl) AS net_pnl,
+                           SUM(CASE WHEN action = 'MT5 deal IN' THEN volume ELSE 0 END)
+                               AS entry_volume,
+                           SUM(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN volume ELSE 0 END) AS exit_volume,
+                           MAX(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN COALESCE(timestamp_msc, timestamp * 1000) END) AS closed_at_msc,
+                           MAX(CASE WHEN action IN
+                               ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
+                               THEN id END) AS last_close_event_id
+                    FROM journal_events
+                    WHERE kind = 'deal'
+                      AND account_login = ?
+                      AND position_id IS NOT NULL
+                      AND position_id > 0
+                    GROUP BY position_id, symbol
+                    HAVING entry_volume > 0
+                       AND exit_volume >= entry_volume - 0.00000001
+                       AND last_close_event_id > ?
+                )
+                SELECT net_pnl
+                FROM position_totals
+                WHERE closed_at_msc > ?
+                ORDER BY closed_at_msc DESC, last_close_event_id DESC, position_id DESC
+                LIMIT ?
+                """,
+                (account_login, event_id, reset_at_msc, limit),
             ).fetchall()
         streak = 0
         for (net_pnl,) in rows:

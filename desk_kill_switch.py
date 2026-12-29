@@ -1,8 +1,8 @@
-"""Portfolio kill switch — stops all new entries after consecutive losses.
+"""Portfolio kill switch — stops new entries after consecutive losses.
 
-Tracks consecutive losing trades and halts new order placement when the
-configured loss threshold is reached. The kill switch is checked before every
-order placement and persists state to disk so it survives restarts.
+The journal supplies completed-position PnL. Manual resets persist an
+account-scoped event fence and millisecond cutoff: delayed pre-reset closes are
+ignored, post-reset closes count, and an exact-cutoff ambiguity fails closed.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ class KillSwitchStatus:
     last_updated: int = field(default_factory=lambda: int(time.time()))
     total_losses: int = 0
     total_wins: int = 0
+    reset_watermark: dict[str, int | str] | None = None
+    reset_pending: bool = False
 
 
 class PortfolioKillSwitch:
@@ -33,6 +35,14 @@ class PortfolioKillSwitch:
         if path and path.exists():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid kill-switch state shape")
+                watermark = data.get("reset_watermark")
+                pending = data.get("reset_pending", False)
+                if watermark is not None and not self._valid_watermark(watermark):
+                    raise ValueError("Invalid reset watermark")
+                if not isinstance(pending, bool):
+                    raise ValueError("Invalid reset-pending flag")
                 self.status = KillSwitchStatus(
                     loss_stopped=data.get("loss_stopped", False),
                     loss_threshold=data.get("loss_threshold", 5),
@@ -42,13 +52,37 @@ class PortfolioKillSwitch:
                     last_updated=data.get("last_updated", int(time.time())),
                     total_losses=data.get("total_losses", 0),
                     total_wins=data.get("total_wins", 0),
+                    reset_watermark=watermark,
+                    reset_pending=pending,
                 )
-            except (OSError, json.JSONDecodeError):
-                # Fail closed: an unreadable or corrupt state file blocks entries.
+                if not isinstance(self.status.loss_stopped, bool):
+                    raise ValueError("Invalid kill-switch latch")
+                if (isinstance(self.status.loss_threshold, bool)
+                        or not isinstance(self.status.loss_threshold, int)
+                        or self.status.loss_threshold < 1):
+                    raise ValueError("Invalid loss threshold")
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                # A corrupt or unreadable state must never authorize new entries.
                 self.status.loss_stopped = True
 
+    @staticmethod
+    def _valid_watermark(value: object) -> bool:
+        if not isinstance(value, dict):
+            return False
+        account = value.get("account_login")
+        journal_id = value.get("journal_id")
+        event_id = value.get("event_id")
+        return (
+            isinstance(account, int) and not isinstance(account, bool) and account > 0
+            and isinstance(journal_id, str) and bool(journal_id)
+            and isinstance(event_id, int) and not isinstance(event_id, bool) and event_id >= 0
+            and isinstance(value.get("reset_at_msc"), int)
+            and not isinstance(value.get("reset_at_msc"), bool)
+            and value["reset_at_msc"] > 0
+        )
+
     def save(self) -> None:
-        """Persist the latch atomically; callers must block on any write error."""
+        """Persist state atomically; callers must block on any write error."""
         if self.path:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
@@ -63,6 +97,8 @@ class PortfolioKillSwitch:
                         "last_updated": self.status.last_updated,
                         "total_losses": self.status.total_losses,
                         "total_wins": self.status.total_wins,
+                        "reset_watermark": self.status.reset_watermark,
+                        "reset_pending": self.status.reset_pending,
                     },
                     indent=2,
                 ),
@@ -70,39 +106,68 @@ class PortfolioKillSwitch:
             )
             tmp.replace(self.path)
 
+    @staticmethod
+    def _capture_watermark(journal: object, account_login: int) -> dict[str, int | str]:
+        capture = getattr(journal, "loss_streak_watermark", None)
+        if not callable(capture):
+            raise RuntimeError("Journal cannot provide a safe reset watermark; entries remain blocked.")
+        watermark = capture(account_login)
+        if not PortfolioKillSwitch._valid_watermark(watermark):
+            raise RuntimeError("Journal returned an invalid reset watermark; entries remain blocked.")
+        return dict(watermark)
+
     def is_stopped(
         self,
         journal: object | None = None,
         account_login: int | None = None,
     ) -> bool:
-        """Return True if new entries should be blocked.
-
-        Checks the persisted loss-stopped latch first, then the journal's
-        consecutive-loss count for the account. Fail closed: an unreadable
-        journal or corrupt state file blocks entries.
-        """
+        """Check persisted latch and account-scoped completed-position losses."""
         if self.status.loss_stopped:
             return True
-        if journal is not None and account_login is not None:
-            try:
+        if self.status.reset_pending:
+            # A legacy deferred reset has no reset-time fence and cannot
+            # authorize entries. An explicit journal-backed reset is required.
+            return True
+        watermark = self.status.reset_watermark
+        if watermark is not None and (journal is None or account_login is None):
+            return True
+        if journal is None or account_login is None:
+            return False
+        try:
+            watermark = self.status.reset_watermark
+            if watermark is not None:
+                if not self._valid_watermark(watermark) or watermark["account_login"] != account_login:
+                    self.status.loss_stopped = True
+                    self.status.last_updated = int(time.time())
+                    self.save()
+                    return True
+                count_after = getattr(journal, "consecutive_losses_after", None)
+                if not callable(count_after):
+                    return True
+                journal_losses = count_after(
+                    account_login, watermark, limit=self.status.loss_threshold
+                )
+            else:
                 journal_losses = journal.consecutive_losses(
                     account_login, limit=self.status.loss_threshold
                 )
-            except (ValueError, sqlite3.Error):
-                return True
-            if journal_losses >= self.status.loss_threshold:
-                self.status.consecutive_losses = journal_losses
-                self.status.loss_stopped = True
-                # Do not treat a failed persistence operation as a journal
-                # failure: callers need the write error to reach the runtime
-                # boundary, while the in-memory latch remains fail-closed.
-                self.save()
-                return True
+        except Exception:
+            # Any journal/query failure means the loss streak cannot be
+            # verified. Fail closed instead of letting an exception escape to
+            # the runtime or authorizing an entry from incomplete history.
+            return True
+        if journal_losses >= self.status.loss_threshold:
+            self.status.consecutive_losses = journal_losses
+            self.status.loss_stopped = True
+            self.status.last_updated = int(time.time())
+            # Keep latch set in memory if persistence fails; the runtime boundary
+            # receives the write error and must not place an order.
+            self.save()
+            return True
         return False
 
     def record_loss(self) -> None:
-        """Record a losing trade. Increments consecutive losses; if the
-        threshold is reached, halt all new entries."""
+        """Record a losing trade; halt entries when the threshold is reached."""
         self.status.consecutive_losses += 1
         self.status.consecutive_wins = 0
         self.status.total_losses += 1
@@ -112,24 +177,34 @@ class PortfolioKillSwitch:
         self.save()
 
     def record_win(self) -> None:
-        """Record a winning trade. Resets consecutive losses."""
+        """Record a winning trade; reset the in-memory consecutive streak."""
         self.status.consecutive_wins += 1
         self.status.consecutive_losses = 0
         self.status.total_wins += 1
         self.status.last_updated = int(time.time())
         self.save()
 
-    def reset(self) -> None:
-        """Manually reset the kill switch (e.g., after review)."""
+    def reset(
+        self,
+        journal: object | None = None,
+        account_login: int | None = None,
+    ) -> None:
+        """Reset only after an account-scoped journal fence is captured now."""
+        if journal is None or account_login is None:
+            raise RuntimeError(
+                "Kill-switch reset requires a verified journal and account; entries remain blocked."
+            )
+        watermark = self._capture_watermark(journal, account_login)
         previous_status = replace(self.status)
         self.status.loss_stopped = False
         self.status.consecutive_losses = 0
         self.status.consecutive_wins = 0
         self.status.last_updated = int(time.time())
+        self.status.reset_watermark = watermark
+        self.status.reset_pending = False
         try:
             self.save()
         except BaseException:
-            # A reset is not effective unless its cleared state is persisted.
-            # Restore the existing public status object as well as its latch.
+            # A reset is effective only if its latch and fence are durable.
             self.status.__dict__.update(previous_status.__dict__)
             raise

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import calendar
 import importlib
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -17,9 +18,52 @@ SYMBOL_SUFFIXES = ("m", ".m", "_m", "c", "pro")
 DESK_MAGIC = 234001
 MAX_TRADE_PATH_TICKS = 250_000
 MAX_TRADE_PATH_DAYS = 90
+# An unconditional stop: there is intentionally no setting or mutable toggle.
 _MT5_API_LOCK = threading.RLock()
+
+
+def automatic_submission_stop(action: str) -> str:
+    """Always block automated opens and closes until reviewed source changes."""
+    normalized = str(action).casefold()
+    if normalized in {"close", "closing"}:
+        return (
+            "BLOCKED: automatic closing is disabled by the source-code safety stop. "
+            "Open positions will not be automatically closed; manually manage any exposure."
+        )
+    return (
+        "BLOCKED: automatic opening orders are disabled by the source-code safety stop; "
+        "no order was submitted."
+    )
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+
+
+class OrderReceipt(str):
+    """Human-readable broker response with typed, non-text-derived outcome fields."""
+
+    def __new__(
+        cls, message: str, *, state: str, broker_ticket: int | None = None,
+        deal_ticket: int | None = None, executed_volume: float | None = None,
+        requested_volume: float | None = None, deal_tickets: tuple[int, ...] = (),
+    ):
+        if state not in {"not_sent", "unknown", "partial", "filled", "rejected"}:
+            raise ValueError(f"Unsupported order receipt state: {state}")
+        instance = super().__new__(cls, message)
+        instance.state = state
+        instance.broker_ticket = broker_ticket if broker_ticket and broker_ticket > 0 else None
+        instance.deal_ticket = deal_ticket if deal_ticket and deal_ticket > 0 else None
+        instance.executed_volume = executed_volume
+        instance.requested_volume = requested_volume
+        tickets = {int(ticket) for ticket in deal_tickets if int(ticket) > 0}
+        if deal_ticket is not None and deal_ticket > 0:
+            tickets.add(int(deal_ticket))
+        instance.deal_tickets = tuple(sorted(tickets))
+        return instance
+
+
+def _not_sent(message: str) -> OrderReceipt:
+    """A typed proof that order_send was never reached for this attempt."""
+    return OrderReceipt(message, state="not_sent")
 
 
 def _serialize_mt5_call(function: Callable[_P, _R]) -> Callable[_P, _R]:
@@ -64,6 +108,90 @@ def _quote_age_seconds(tick: Any, server: str, *, now: float | None = None) -> f
     if server.casefold().startswith("metaquotes-demo"):
         timestamp -= _metaquotes_demo_server_offset(current)
     return current - timestamp
+
+
+def _mt5_integer_constant(mt5: Any, name: str) -> int | None:
+    value = getattr(mt5, name, None)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _supported_order_filling_modes(mt5: Any, info: Any) -> tuple[int, ...]:
+    """Map SYMBOL_FILLING_* bit flags to ORDER_FILLING_* request values.
+
+    RETURN is an execution-policy rule, not a symbol filling bit: MT5 forbids
+    it for Market Execution and permits it for the other known execution modes.
+    Missing or malformed broker metadata fails closed rather than guessing.
+    """
+    execution = getattr(info, "trade_exemode", None)
+    if isinstance(execution, bool) or not isinstance(execution, int):
+        return ()
+    execution_values = tuple(
+        _mt5_integer_constant(mt5, name)
+        for name in (
+            "SYMBOL_TRADE_EXECUTION_REQUEST",
+            "SYMBOL_TRADE_EXECUTION_INSTANT",
+            "SYMBOL_TRADE_EXECUTION_MARKET",
+            "SYMBOL_TRADE_EXECUTION_EXCHANGE",
+        )
+    )
+    if any(value is None for value in execution_values) or len(set(execution_values)) != 4:
+        return ()
+    if execution not in execution_values:
+        return ()
+
+    symbol_flags = getattr(info, "filling_mode", None)
+    if isinstance(symbol_flags, bool) or not isinstance(symbol_flags, int) or symbol_flags < 0:
+        return ()
+
+    pairs = (
+        ("SYMBOL_FILLING_IOC", "ORDER_FILLING_IOC"),
+        ("SYMBOL_FILLING_FOK", "ORDER_FILLING_FOK"),
+    )
+    candidates: list[int] = []
+    for symbol_name, order_name in pairs:
+        symbol_bit = _mt5_integer_constant(mt5, symbol_name)
+        order_value = _mt5_integer_constant(mt5, order_name)
+        if symbol_bit is None or symbol_bit <= 0 or order_value is None or order_value < 0:
+            return ()
+        if symbol_flags & symbol_bit:
+            candidates.append(order_value)
+
+    market_execution = _mt5_integer_constant(mt5, "SYMBOL_TRADE_EXECUTION_MARKET")
+    if execution != market_execution:
+        return_value = _mt5_integer_constant(mt5, "ORDER_FILLING_RETURN")
+        if return_value is None or return_value < 0:
+            return ()
+        candidates.append(return_value)
+    if len(set(candidates)) != len(candidates):
+        return ()
+    return tuple(candidates)
+
+
+def _order_check_with_supported_filling(
+    mt5: Any, info: Any, request: dict[str, Any]
+) -> tuple[dict[str, Any] | None, str]:
+    """Return the exact prechecked request, or a fail-closed explanation."""
+    modes = _supported_order_filling_modes(mt5, info)
+    if not modes:
+        return None, "no valid MT5 filling policy is supported by verified symbol metadata"
+    last_error = ""
+    for mode in modes:
+        trial = dict(request)
+        trial["type_filling"] = mode
+        try:
+            checked = mt5.order_check(trial)
+        except Exception as error:
+            last_error = f"filling mode {mode}: order_check error: {error}"
+            continue
+        if checked is not None and getattr(checked, "retcode", None) == 0:
+            return trial, ""
+        last_error = (
+            f"filling mode {mode}: {getattr(checked, 'comment', 'no result')} "
+            f"(retcode {getattr(checked, 'retcode', 'unknown')})"
+        )
+    return None, last_error or "MT5 order_check rejected all supported filling policies"
 
 
 @dataclass(frozen=True)
@@ -145,6 +273,19 @@ class DemoDeal:
     position_id: int
     order_ticket: int = 0
     account_login: int | None = None
+    magic_number: int = 0
+
+
+@dataclass(frozen=True)
+class PendingOrder:
+    ticket: int
+    symbol: str
+    side: str
+    volume_initial: float
+    volume_current: float
+    magic_number: int
+    timestamp: int
+    account_login: int | None
 
 
 class MT5DemoGateway:
@@ -286,6 +427,8 @@ class MT5DemoGateway:
         *,
         allow_live_orders: bool = False,
         expected_account_login: int | None = None,
+        expected_server: str | None = None,
+        expected_trade_mode: int | None = None,
     ) -> tuple[tuple[DemoDeal, ...], str]:
         if not 1 <= days <= 365:
             raise ValueError("MT5 deal-history lookback must be from 1 to 365 days.")
@@ -293,20 +436,58 @@ class MT5DemoGateway:
         if not mt5.initialize():
             return (), f"MT5 deal history unavailable: {mt5.last_error()}."
         try:
+            def verified_identity(candidate: Any) -> tuple[int, int, str] | None:
+                if candidate is None:
+                    return None
+                login = getattr(candidate, "login", None)
+                server = getattr(candidate, "server", None)
+                try:
+                    trade_mode = int(candidate.trade_mode)
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    return None
+                if (
+                    isinstance(login, bool)
+                    or not isinstance(login, int)
+                    or login <= 0
+                    or not isinstance(server, str)
+                    or not server.strip()
+                ):
+                    return None
+                return login, trade_mode, server
+
             account = mt5.account_info()
-            if account is None:
-                return (), "MT5 deal history is unavailable because account state could not be read."
-            trade_mode = int(account.trade_mode)
+            identity_before = verified_identity(account)
+            if identity_before is None:
+                return (), "MT5 deal history is unavailable because account identity could not be verified."
+            login, trade_mode, server = identity_before
+            if (
+                expected_account_login is None
+                or expected_account_login <= 0
+                or not isinstance(expected_server, str)
+                or not expected_server.strip()
+                or expected_trade_mode is None
+            ):
+                return (), "MT5 deal history is unavailable because the expected account identity is incomplete."
+            if (
+                login != expected_account_login
+                or server != expected_server
+                or trade_mode != expected_trade_mode
+            ):
+                return (), "MT5 account identity changed; deal history sync was blocked."
             allowed = trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO or (
                 allow_live_orders
                 and trade_mode == getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", 2)
             )
             if not allowed:
                 return (), "MT5 deal history is unavailable for this account mode."
-            if expected_account_login is not None and int(account.login) != expected_account_login:
-                return (), "MT5 account changed; deal history sync was blocked."
             now = datetime.now(timezone.utc)
             history = mt5.history_deals_get(now - timedelta(days=days), now)
+            try:
+                identity_after = verified_identity(mt5.account_info())
+            except Exception:
+                identity_after = None
+            if identity_after is None or identity_after != identity_before:
+                return (), "MT5 account changed during deal-history sync; history was discarded."
             if history is None:
                 return (), f"MT5 deal history unavailable: {mt5.last_error()}."
             sides = {
@@ -340,11 +521,130 @@ class MT5DemoGateway:
                         if getattr(account, "login", None) is not None
                         else None
                     ),
+                    magic_number=int(getattr(deal, "magic", 0) or 0),
                 )
                 for deal in history
                 if int(getattr(deal, "magic", 0)) == DESK_MAGIC
             )
             return deals, f"Synced {len(deals)} recent MT5 trade(s)."
+        finally:
+            mt5.shutdown()
+
+    @_serialize_mt5_call
+    def read_open_orders(
+        self,
+        *,
+        allow_live_orders: bool = False,
+        expected_account_login: int | None = None,
+        expected_server: str | None = None,
+        expected_trade_mode: int | None = None,
+    ) -> tuple[tuple[PendingOrder, ...] | None, str]:
+        """Read active orders only under a stable, complete account identity."""
+        if (
+            isinstance(expected_account_login, bool)
+            or not isinstance(expected_account_login, int)
+            or expected_account_login <= 0
+            or not isinstance(expected_server, str)
+            or not expected_server.strip()
+            or isinstance(expected_trade_mode, bool)
+            or not isinstance(expected_trade_mode, int)
+        ):
+            return None, "MT5 open-order state unavailable because expected account identity is incomplete."
+        mt5 = self._module()
+        if not mt5.initialize():
+            return None, f"MT5 open-order state unavailable: {mt5.last_error()}."
+        try:
+            def verified_identity(candidate: Any) -> tuple[int, int, str] | None:
+                if candidate is None:
+                    return None
+                login = getattr(candidate, "login", None)
+                server = getattr(candidate, "server", None)
+                trade_mode = getattr(candidate, "trade_mode", None)
+                if (
+                    isinstance(login, bool)
+                    or not isinstance(login, int)
+                    or login <= 0
+                    or isinstance(trade_mode, bool)
+                    or not isinstance(trade_mode, int)
+                    or not isinstance(server, str)
+                    or not server.strip()
+                ):
+                    return None
+                return login, trade_mode, server
+
+            identity_before = verified_identity(mt5.account_info())
+            expected_identity = (expected_account_login, expected_trade_mode, expected_server)
+            if identity_before is None or identity_before != expected_identity:
+                return None, "MT5 account identity changed; open-order reconciliation was blocked."
+            trade_mode = identity_before[1]
+            allowed = trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO or (
+                allow_live_orders
+                and trade_mode == getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", 2)
+            )
+            if not allowed:
+                return None, "MT5 open-order state unavailable for this account mode."
+            raw_orders = mt5.orders_get()
+            if raw_orders is None:
+                return None, f"MT5 open-order state unavailable: {mt5.last_error()}."
+            try:
+                identity_after = verified_identity(mt5.account_info())
+            except Exception:
+                identity_after = None
+            if identity_after is None or identity_after != identity_before:
+                return None, "MT5 account changed during open-order query; evidence was discarded."
+
+            type_to_side = {
+                getattr(mt5, "ORDER_TYPE_BUY_LIMIT", 2): "BUY",
+                getattr(mt5, "ORDER_TYPE_SELL_LIMIT", 3): "SELL",
+                getattr(mt5, "ORDER_TYPE_BUY_STOP", 4): "BUY",
+                getattr(mt5, "ORDER_TYPE_SELL_STOP", 5): "SELL",
+                getattr(mt5, "ORDER_TYPE_BUY_STOP_LIMIT", 6): "BUY",
+                getattr(mt5, "ORDER_TYPE_SELL_STOP_LIMIT", 7): "SELL",
+            }
+            orders = []
+            try:
+                for order in raw_orders:
+                    magic_raw = getattr(order, "magic", None)
+                    if isinstance(magic_raw, bool) or not isinstance(magic_raw, int):
+                        return None, "MT5 open-order state is ambiguous; order identity is incomplete."
+                    if magic_raw != DESK_MAGIC:
+                        continue
+                    ticket = getattr(order, "ticket", None)
+                    symbol = getattr(order, "symbol", None)
+                    order_type = getattr(order, "type", None)
+                    side = type_to_side.get(order_type)
+                    initial = float(getattr(order, "volume_initial"))
+                    current = float(getattr(order, "volume_current"))
+                    timestamp = int(getattr(order, "time_setup", 0) or 0)
+                    if (
+                        isinstance(ticket, bool)
+                        or not isinstance(ticket, int)
+                        or ticket <= 0
+                        or not isinstance(symbol, str)
+                        or not symbol.strip()
+                        or side not in {"BUY", "SELL"}
+                        or not math.isfinite(initial)
+                        or initial <= 0
+                        or not math.isfinite(current)
+                        or current < 0
+                        or timestamp < 0
+                    ):
+                        return None, "MT5 open-order state is ambiguous; a desk order is incomplete."
+                    orders.append(PendingOrder(
+                        ticket=ticket,
+                        symbol=symbol,
+                        side=side,
+                        volume_initial=initial,
+                        volume_current=current,
+                        magic_number=magic_raw,
+                        timestamp=timestamp,
+                        account_login=identity_before[0],
+                    ))
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                return None, "MT5 open-order state is ambiguous; order fields could not be verified."
+            if len({order.ticket for order in orders}) != len(orders):
+                return None, "MT5 open-order state is ambiguous; duplicate desk order tickets were returned."
+            return tuple(orders), f"Verified {len(orders)} active MT5 order(s) for the expected account."
         finally:
             mt5.shutdown()
 
@@ -572,7 +872,12 @@ class MT5DemoGateway:
         reward_risk: float,
         allow_live_orders: bool = False,
         expected_account_login: int | None = None,
-    ) -> str:
+        expected_server: str | None = None,
+        expected_trade_mode: int | None = None,
+    ) -> OrderReceipt:
+        stop = automatic_submission_stop("opening")
+        if stop:
+            return _not_sent(stop)
         return self._place_demo_order(
             pair,
             analysis,
@@ -581,6 +886,8 @@ class MT5DemoGateway:
             reward_risk=reward_risk,
             allow_live_orders=allow_live_orders,
             expected_account_login=expected_account_login,
+            expected_server=expected_server,
+            expected_trade_mode=expected_trade_mode,
         )
 
     def place_demo_sell(
@@ -592,7 +899,12 @@ class MT5DemoGateway:
         reward_risk: float,
         allow_live_orders: bool = False,
         expected_account_login: int | None = None,
-    ) -> str:
+        expected_server: str | None = None,
+        expected_trade_mode: int | None = None,
+    ) -> OrderReceipt:
+        stop = automatic_submission_stop("opening")
+        if stop:
+            return _not_sent(stop)
         return self._place_demo_order(
             pair,
             analysis,
@@ -601,6 +913,8 @@ class MT5DemoGateway:
             reward_risk=reward_risk,
             allow_live_orders=allow_live_orders,
             expected_account_login=expected_account_login,
+            expected_server=expected_server,
+            expected_trade_mode=expected_trade_mode,
         )
 
     @_serialize_mt5_call
@@ -610,7 +924,12 @@ class MT5DemoGateway:
         side: str,
         *,
         expected_account_login: int,
+        expected_server: str,
+        expected_trade_mode: int,
     ) -> str:
+        stop = automatic_submission_stop("opening")
+        if stop:
+            return stop
         if side not in {"BUY", "SELL"}:
             return "BLOCKED: demo test side must be BUY or SELL."
 
@@ -618,8 +937,13 @@ class MT5DemoGateway:
         account = snapshot.account
         if account is None or not account.is_demo:
             return "BLOCKED: demo test orders are disabled unless MT5 confirms a demo account."
-        if account.login != expected_account_login:
-            return "BLOCKED: the connected MT5 account changed; no test order was sent."
+        if (
+            account.login != expected_account_login
+            or account.server != expected_server
+            or account.trade_mode != expected_trade_mode
+            or not account.server.strip()
+        ):
+            return "BLOCKED: the connected MT5 account identity changed; no test order was sent."
 
         pair = snapshot.pairs[0]
         stop_atr = atr(pair.candles, ATR_PERIOD)
@@ -648,6 +972,8 @@ class MT5DemoGateway:
             risk_percent=0.1,
             reward_risk=1,
             expected_account_login=expected_account_login,
+            expected_server=expected_server,
+            expected_trade_mode=expected_trade_mode,
             required_trade_mode=0,
             close_after_fill=True,
             test_order=True,
@@ -663,9 +989,14 @@ class MT5DemoGateway:
         reward_risk: float,
         live_authorized: bool,
         expected_account_login: int,
-    ) -> str:
+        expected_server: str,
+        expected_trade_mode: int,
+    ) -> OrderReceipt:
+        stop = automatic_submission_stop("opening")
+        if stop:
+            return _not_sent(stop)
         if not live_authorized:
-            return "BLOCKED: live order submission was not authorized."
+            return _not_sent("BLOCKED: live order submission was not authorized.")
         return self._place_demo_order(
             pair,
             analysis,
@@ -674,6 +1005,8 @@ class MT5DemoGateway:
             reward_risk=reward_risk,
             allow_live_orders=live_authorized,
             expected_account_login=expected_account_login,
+            expected_server=expected_server,
+            expected_trade_mode=expected_trade_mode,
             required_trade_mode=2,
         )
 
@@ -686,9 +1019,14 @@ class MT5DemoGateway:
         reward_risk: float,
         live_authorized: bool,
         expected_account_login: int,
-    ) -> str:
+        expected_server: str,
+        expected_trade_mode: int,
+    ) -> OrderReceipt:
+        stop = automatic_submission_stop("opening")
+        if stop:
+            return _not_sent(stop)
         if not live_authorized:
-            return "BLOCKED: live order submission was not authorized."
+            return _not_sent("BLOCKED: live order submission was not authorized.")
         return self._place_demo_order(
             pair,
             analysis,
@@ -697,6 +1035,8 @@ class MT5DemoGateway:
             reward_risk=reward_risk,
             allow_live_orders=live_authorized,
             expected_account_login=expected_account_login,
+            expected_server=expected_server,
+            expected_trade_mode=expected_trade_mode,
             required_trade_mode=2,
         )
 
@@ -711,63 +1051,88 @@ class MT5DemoGateway:
         reward_risk: float,
         allow_live_orders: bool = False,
         expected_account_login: int | None = None,
+        expected_server: str | None = None,
+        expected_trade_mode: int | None = None,
         required_trade_mode: int | None = None,
         close_after_fill: bool = False,
         test_order: bool = False,
         order_comment: str | None = None,
-    ) -> str:
+    ) -> OrderReceipt:
+        # Last gateway-level barrier covers demo, live, and direct calls.
+        stop = automatic_submission_stop("opening")
+        if stop:
+            return _not_sent(stop)
         if (
             analysis.signal != side
             or analysis.stop_distance is None
             or analysis.close is None
             or not analysis.timeframe_status
         ):
-            return f"No valid multi-timeframe {side.lower()} proposal was supplied."
+            return _not_sent(f"No valid multi-timeframe {side.lower()} proposal was supplied.")
         if not 1 <= reward_risk <= 5:
-            return "BLOCKED: reward/risk target must be from 1:1 through 1:5."
-        mt5 = self._module()
-        if not mt5.initialize():
-            return f"MT5 initialize failed; no order sent: {mt5.last_error()}"
+            return _not_sent("BLOCKED: reward/risk target must be from 1:1 through 1:5.")
+        try:
+            mt5 = self._module()
+            if not mt5.initialize():
+                return _not_sent(f"MT5 initialize failed; no order sent: {mt5.last_error()}")
+        except Exception as error:
+            return _not_sent(f"MT5 initialization failed before order_send: {error}")
+        send_started = False
         try:
             account = mt5.account_info()
             if account is None:
-                return "BLOCKED: MT5 account state could not be read; no order was sent."
-            trade_mode = int(account.trade_mode)
+                return _not_sent("BLOCKED: MT5 account state could not be read; no order was sent.")
+            try:
+                account_login = int(getattr(account, "login", 0) or 0)
+                trade_mode = int(account.trade_mode)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                return _not_sent("BLOCKED: MT5 account identity could not be verified before an entry.")
+            account_server = str(getattr(account, "server", "") or "").strip()
+            if account_login <= 0 or not account_server:
+                return _not_sent("BLOCKED: MT5 account login and server identity must both be valid before an entry.")
+            initial_identity = (account_login, trade_mode, account_server)
             is_live = trade_mode == getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", 2)
             if required_trade_mode is not None and trade_mode != required_trade_mode:
-                return "BLOCKED: MT5 account mode changed; no order was sent."
+                return _not_sent("BLOCKED: MT5 account mode changed; no order was sent.")
             allowed = trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO or (
                 allow_live_orders and is_live
             )
             if not allowed:
-                return "BLOCKED: account mode is not authorized for order submission."
-            if expected_account_login is not None and int(account.login) != expected_account_login:
-                return "BLOCKED: the connected MT5 account changed; no order was sent."
+                return _not_sent("BLOCKED: account mode is not authorized for order submission.")
+            if (
+                expected_account_login is not None
+                and account_login != expected_account_login
+            ):
+                return _not_sent("BLOCKED: the connected MT5 account changed; no order was sent.")
+            if expected_server is not None and account_server != expected_server.strip():
+                return _not_sent("BLOCKED: the connected MT5 server changed; no order was sent.")
+            if expected_trade_mode is not None and trade_mode != expected_trade_mode:
+                return _not_sent("BLOCKED: the connected MT5 account mode changed; no order was sent.")
 
             actual = self._resolve_symbol(mt5, pair.symbol)
             if actual is None:
-                return f"BLOCKED: MT5 symbol {pair.symbol} is unavailable."
+                return _not_sent(f"BLOCKED: MT5 symbol {pair.symbol} is unavailable.")
             if not mt5.symbol_select(actual, True):
-                return f"BLOCKED: MT5 could not select symbol {actual}."
+                return _not_sent(f"BLOCKED: MT5 could not select symbol {actual}.")
             open_positions = mt5.positions_get(symbol=actual)
             if open_positions is None:
-                return f"BLOCKED: MT5 could not verify open positions for {actual}."
+                return _not_sent(f"BLOCKED: MT5 could not verify open positions for {actual}.")
             if open_positions:
-                return f"BLOCKED: an open position already exists for {actual}."
+                return _not_sent(f"BLOCKED: an open position already exists for {actual}.")
             if test_order:
                 pending_orders = mt5.orders_get(symbol=actual)
                 if pending_orders is None:
-                    return f"BLOCKED: MT5 could not verify pending orders for {actual}."
+                    return _not_sent(f"BLOCKED: MT5 could not verify pending orders for {actual}.")
                 if pending_orders:
-                    return f"BLOCKED: a pending order already exists for {actual}."
+                    return _not_sent(f"BLOCKED: a pending order already exists for {actual}.")
 
             info = mt5.symbol_info(actual)
             tick = mt5.symbol_info_tick(actual)
             if info is None or tick is None:
-                return "BLOCKED: MT5 symbol specifications or live prices are unavailable."
+                return _not_sent("BLOCKED: MT5 symbol specifications or live prices are unavailable.")
             quote_age = _quote_age_seconds(tick, str(getattr(account, "server", "")))
             if quote_age > 120 or quote_age < -30:
-                return "BLOCKED: live MT5 quote is stale or has an invalid timestamp."
+                return _not_sent("BLOCKED: live MT5 quote is stale or has an invalid timestamp.")
             tick_value = float(
                 getattr(info, "trade_tick_value_loss", 0)
                 or getattr(info, "trade_tick_value", 0)
@@ -784,7 +1149,7 @@ class MT5DemoGateway:
                 volume_step=float(info.volume_step or 0),
             )
             if volume is None:
-                return f"BLOCKED: {risk_message}"
+                return _not_sent(f"BLOCKED: {risk_message}")
 
             is_buy = side == "BUY"
             price = float(tick.ask if is_buy else tick.bid)
@@ -801,7 +1166,7 @@ class MT5DemoGateway:
                 abs(price - stop_loss) < minimum_distance
                 or abs(take_profit - price) < minimum_distance
             ):
-                return "BLOCKED: calculated SL/TP is inside the broker's minimum stop distance."
+                return _not_sent("BLOCKED: calculated SL/TP is inside the broker's minimum stop distance.")
 
             request = {
                 "action": mt5.TRADE_ACTION_DEAL,
@@ -815,56 +1180,167 @@ class MT5DemoGateway:
                 "magic": DESK_MAGIC,
                 "comment": (order_comment or f"ForexDesk {side.lower()}")[:32],
                 "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": mt5.ORDER_FILLING_IOC,
             }
-            filling_modes = []
-            fill_mode_flag = int(getattr(info, "trade_filling_mode", 0) or 0)
-            for mode_name, mode_value in (
-                ("ORDER_FILLING_FOK", getattr(mt5, "ORDER_FILLING_FOK", 1)),
-                ("ORDER_FILLING_IOC", getattr(mt5, "ORDER_FILLING_IOC", 2)),
-                ("ORDER_FILLING_RETURN", getattr(mt5, "ORDER_FILLING_RETURN", 4)),
+            request, error_detail = _order_check_with_supported_filling(mt5, info, request)
+            if request is None:
+                return _not_sent(f"BLOCKED: MT5 pre-trade check failed: {error_detail}")
+
+            # Account selection can change while the request is being prepared.
+            # Re-read immediately before order_send and fail closed on any
+            # login, server, or trade-mode difference from the snapshot.
+            try:
+                final_account = mt5.account_info()
+                if final_account is None:
+                    return _not_sent("BLOCKED: MT5 account identity could not be reverified before order_send.")
+                final_identity = (
+                    int(getattr(final_account, "login", 0) or 0),
+                    int(final_account.trade_mode),
+                    str(getattr(final_account, "server", "") or "").strip(),
+                )
+            except Exception:
+                return _not_sent("BLOCKED: MT5 account identity could not be reverified before order_send.")
+            if (
+                final_identity != initial_identity
+                or final_identity[0] <= 0
+                or not final_identity[2]
+                or (expected_account_login is not None and final_identity[0] != expected_account_login)
+                or (expected_server is not None and final_identity[2] != expected_server.strip())
+                or (expected_trade_mode is not None and final_identity[1] != expected_trade_mode)
+                or (required_trade_mode is not None and final_identity[1] != required_trade_mode)
             ):
-                if fill_mode_flag & mode_value:
-                    filling_modes.append(mode_value)
-            if not filling_modes:
-                filling_modes = [mt5.ORDER_FILLING_IOC]
-            last_check_error = None
-            checked = None
-            for fill_mode in filling_modes:
-                trial_request = dict(request)
-                trial_request["type_filling"] = fill_mode
-                checked = mt5.order_check(trial_request)
-                if checked is not None and checked.retcode == 0:
-                    request = trial_request
-                    break
-                last_check_error = (
-                    f"filling mode {fill_mode}: "
-                    f"{getattr(checked, 'comment', 'no result')} "
-                    f"(retcode {getattr(checked, 'retcode', 'unknown')})"
-                )
-            if checked is not None and checked.retcode != 0:
-                error_detail = last_check_error or (
-                    f"MT5 order_check returned no result: {mt5.last_error()}"
-                )
-                return f"BLOCKED: MT5 pre-trade check failed: {error_detail}"
+                return _not_sent("BLOCKED: MT5 account identity changed before order_send; no order was sent.")
+            stop = automatic_submission_stop("opening")
+            if stop:
+                return _not_sent(stop)
+            send_started = True
             result = mt5.order_send(request)
             if result is None:
+                detail = (
+                    f"no order_send result; requested volume={volume:g}; "
+                    f"last_error={mt5.last_error()}"
+                )
                 if close_after_fill:
                     return (
                         "TEST ORDER STATUS UNKNOWN: MT5 returned no result for order_send; "
                         f"check positions and Journal for {actual} before retrying."
                     )
-                return f"MT5 order_send returned no result: {mt5.last_error()}"
-            if result.retcode != mt5.TRADE_RETCODE_DONE:
+                return OrderReceipt(
+                    f"ORDER STATUS UNKNOWN: {actual}; {detail}. Do not retry until broker state is checked.",
+                    state="unknown",
+                )
+
+            retcode = getattr(result, "retcode", None)
+            order_ticket = int(getattr(result, "order", 0) or 0)
+            deal_ticket = int(getattr(result, "deal", 0) or 0)
+            request_id = int(getattr(result, "request_id", 0) or 0)
+            result_comment = str(getattr(result, "comment", ""))
+            reported_volume = getattr(result, "volume", None)
+            try:
+                executed_volume = float(reported_volume) if reported_volume is not None else None
+            except (TypeError, ValueError, OverflowError):
+                executed_volume = None
+            if executed_volume is not None and (
+                executed_volume != executed_volume
+                or executed_volume in {float("inf"), float("-inf")}
+            ):
+                executed_volume = None
+
+            if retcode == getattr(mt5, "TRADE_RETCODE_DONE", object()):
+                volume_mismatch = (
+                    executed_volume is None
+                    or abs(executed_volume - volume) > max(1e-8, volume * 1e-8)
+                )
+                if order_ticket <= 0 or (volume_mismatch and not close_after_fill):
+                    detail = (
+                        f"{actual}; order_ticket={order_ticket}; deal_ticket={deal_ticket}; "
+                        f"requested_volume={volume:g}; reported_volume={executed_volume!r}; "
+                        f"retcode={retcode!r}; request_id={request_id}; comment={result_comment!r}"
+                    )
+                    if close_after_fill:
+                        return (
+                            "TEST ORDER STATUS UNKNOWN: MT5 returned inconsistent fill details: "
+                            f"{detail}. Check positions and Journal before retrying."
+                        )
+                    return OrderReceipt(
+                        f"ORDER STATUS UNKNOWN: inconsistent DONE receipt; {detail}. Do not retry.",
+                        state="unknown", broker_ticket=order_ticket, deal_ticket=deal_ticket,
+                        executed_volume=executed_volume, requested_volume=volume,
+                    )
+            elif retcode == getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", object()):
+                detail = (
+                    f"{actual}; order ticket {order_ticket}; deal ticket {deal_ticket}; "
+                    f"requested volume {volume:g}; executed volume {executed_volume!r}; "
+                    f"retcode {retcode!r}; request_id {request_id}; comment={result_comment!r}"
+                )
+                if 0 < (executed_volume or 0) < volume:
+                    return OrderReceipt(
+                        f"{side} {actual} partial fill unresolved; {detail}. "
+                        "Exposure may exist; do not retry. Broker reconciliation is required.",
+                        state="partial", broker_ticket=order_ticket, deal_ticket=deal_ticket,
+                        executed_volume=executed_volume, requested_volume=volume,
+                    )
                 if close_after_fill:
                     return (
-                        "TEST ORDER STATUS UNKNOWN: MT5 did not confirm a complete test fill: "
-                        f"{result.comment} (retcode {result.retcode}). Check positions and "
-                        "Journal before retrying."
+                        "TEST ORDER STATUS UNKNOWN: MT5 reported partial or inconsistent fill details: "
+                        f"{detail}. Check positions and Journal before retrying."
                     )
-                return (
-                    f"MT5 rejected the order: {result.comment} "
-                    f"(retcode {result.retcode})."
+                return OrderReceipt(
+                    f"ORDER STATUS UNKNOWN: partial-fill receipt lacked exact quantity; {detail}. Do not retry.",
+                    state="unknown", broker_ticket=order_ticket,
+                )
+            elif (
+                retcode in {
+                    value
+                    for name in (
+                        "TRADE_RETCODE_REJECT",
+                        "TRADE_RETCODE_CANCEL",
+                        "TRADE_RETCODE_INVALID",
+                        "TRADE_RETCODE_INVALID_VOLUME",
+                        "TRADE_RETCODE_INVALID_PRICE",
+                        "TRADE_RETCODE_INVALID_STOPS",
+                        "TRADE_RETCODE_TRADE_DISABLED",
+                        "TRADE_RETCODE_MARKET_CLOSED",
+                        "TRADE_RETCODE_NO_MONEY",
+                        "TRADE_RETCODE_INVALID_EXPIRATION",
+                        "TRADE_RETCODE_INVALID_FILL",
+                        "TRADE_RETCODE_LIMIT_ORDERS",
+                        "TRADE_RETCODE_LIMIT_VOLUME",
+                        "TRADE_RETCODE_INVALID_ORDER",
+                    )
+                    if (value := getattr(mt5, name, None)) is not None
+                }
+                and executed_volume == 0
+                and order_ticket <= 0
+                and deal_ticket <= 0
+            ):
+                detail = (
+                    f"{actual}; order ticket {order_ticket}; deal ticket {deal_ticket}; "
+                    f"requested volume {volume:g}; executed volume {executed_volume!r}; "
+                    f"retcode {retcode!r}; request_id {request_id}; comment={result_comment!r}"
+                )
+                if close_after_fill:
+                    return (
+                        "TEST ORDER STATUS UNKNOWN: MT5 confirmed request rejection; "
+                        f"{detail}. No test position was opened."
+                    )
+                return OrderReceipt(
+                    f"ORDER REJECTED (zero fill confirmed): {detail}.",
+                    state="rejected", broker_ticket=order_ticket,
+                )
+            else:
+                detail = (
+                    f"{actual}; order ticket {order_ticket}; deal ticket {deal_ticket}; "
+                    f"requested volume {volume:g}; executed volume {executed_volume!r}; "
+                    f"retcode {retcode!r}; request_id {request_id}; comment={result_comment!r}"
+                )
+                if close_after_fill:
+                    return (
+                        "TEST ORDER STATUS UNKNOWN: MT5 did not prove a complete test fill: "
+                        f"{detail}. Check positions and Journal before retrying."
+                    )
+                return OrderReceipt(
+                    f"ORDER STATUS UNKNOWN: {detail}. Do not retry until broker state is checked.",
+                    state="unknown", broker_ticket=order_ticket,
                 )
             if close_after_fill:
                 order_ticket = int(getattr(result, "order", 0) or 0)
@@ -892,7 +1368,8 @@ class MT5DemoGateway:
                     position_ticket,
                     actual,
                     expected_account_login=expected_account_login,
-                    required_trade_mode=0,
+                    required_trade_mode=trade_mode,
+                    expected_server=getattr(account, "server", ""),
                 )
                 if close_status != f"Position {position_ticket} closed.":
                     return (
@@ -904,12 +1381,28 @@ class MT5DemoGateway:
                     f"TEST COMPLETE: {side} {actual} was filled and immediately closed; "
                     f"ticket {position_ticket}, volume {volume:g}. {risk_message}"
                 )
-            return (
-                f"{side} {actual} filled; ticket {result.order}, volume {volume:g}, "
-                f"entry {price:g}, SL {stop_loss:g}, TP {take_profit:g}. {risk_message}"
+            return OrderReceipt(
+                f"{side} {actual} filled; ticket {order_ticket}, volume {volume:g}, "
+                f"entry {price:g}, SL {stop_loss:g}, TP {take_profit:g}. "
+                f"Broker receipt: deal_ticket={deal_ticket}, executed_volume={executed_volume:g}, "
+                f"retcode={retcode}, request_id={request_id}, comment={result_comment!r}. "
+                f"{risk_message}",
+                state="filled", broker_ticket=order_ticket, deal_ticket=deal_ticket,
+                executed_volume=executed_volume, requested_volume=volume,
             )
+        except Exception as error:
+            if send_started:
+                return OrderReceipt(
+                    f"ORDER STATUS UNKNOWN after order_send: {error}. Do not retry until broker state is checked.",
+                    state="unknown",
+                )
+            return _not_sent(f"MT5 pre-send operation failed before order_send: {error}")
         finally:
-            mt5.shutdown()
+            try:
+                mt5.shutdown()
+            except Exception:
+                # Shutdown cannot replace the broker outcome after the send boundary.
+                pass
 
     @_serialize_mt5_call
     def close_demo_position(
@@ -920,7 +1413,24 @@ class MT5DemoGateway:
         allow_live_orders: bool = False,
         expected_account_login: int | None = None,
         required_trade_mode: int | None = None,
+        expected_server: str | None = None,
     ) -> str:
+        stop = automatic_submission_stop("closing")
+        if stop:
+            return stop
+        # Automated closes must carry the identity captured when the close was
+        # decided; deriving expectations from this new connection would permit
+        # an account/server swap to redirect the request.
+        if (
+            expected_account_login is None
+            or expected_account_login <= 0
+            or required_trade_mode not in {0, 2}
+            or not isinstance(expected_server, str)
+            or not expected_server.strip()
+            or ticket <= 0
+            or not symbol
+        ):
+            return "BLOCKED: close requires the original account login, server, mode, and position identity."
         mt5 = self._module()
         if not mt5.initialize():
             return f"MT5 initialize failed; no close sent: {mt5.last_error()}"
@@ -928,29 +1438,54 @@ class MT5DemoGateway:
             account = mt5.account_info()
             if account is None:
                 return "BLOCKED: MT5 account state could not be read; no close was sent."
-            trade_mode = int(account.trade_mode)
-            is_live = trade_mode == getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", 2)
-            if required_trade_mode is not None and trade_mode != required_trade_mode:
-                return f"BLOCKED: MT5 account mode changed; position {ticket} was not closed."
-            allowed = trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO or (
-                allow_live_orders and is_live
-            )
-            if not allowed:
-                return "BLOCKED: account mode is not authorized for position closing."
-            if expected_account_login is not None and int(account.login) != expected_account_login:
-                return f"BLOCKED: the connected MT5 account changed; position {ticket} was not closed."
+
+            def account_matches(candidate) -> bool:
+                if candidate is None:
+                    return False
+                mode = int(getattr(candidate, "trade_mode", -1))
+                login = int(getattr(candidate, "login", 0) or 0)
+                server = getattr(candidate, "server", None)
+                if (
+                    mode != required_trade_mode
+                    or login != expected_account_login
+                    or not isinstance(server, str)
+                    or server != expected_server
+                ):
+                    return False
+                return mode == 0 or (mode == 2 and allow_live_orders)
+
+            if not account_matches(account):
+                return f"BLOCKED: connected MT5 account identity or authorization changed; position {ticket} was not closed."
             positions = mt5.positions_get(ticket=ticket)
             if positions is None:
                 return f"Cannot close {ticket}: MT5 could not verify the position state."
-            if not positions:
-                return f"Position {ticket} is no longer open."
+            if len(positions) != 1:
+                return (
+                    f"Position {ticket} is no longer open."
+                    if not positions
+                    else f"BLOCKED: MT5 did not return exactly one verified position for {ticket}."
+                )
             position = positions[0]
-            if int(position.magic) != DESK_MAGIC:
+            if (
+                int(getattr(position, "ticket", -1)) != ticket
+                or str(getattr(position, "symbol", "")) != symbol
+                or float(getattr(position, "volume", 0) or 0) <= 0
+            ):
+                return f"BLOCKED: MT5 position identity did not match {ticket}; no close was sent."
+            if int(getattr(position, "magic", -1)) != DESK_MAGIC:
                 return f"BLOCKED: position {ticket} was not opened by this desk."
+            original_position_identity = (
+                int(position.ticket),
+                str(position.symbol),
+                int(position.magic),
+                int(position.type),
+                float(position.volume),
+            )
+            info = mt5.symbol_info(symbol)
             tick = mt5.symbol_info_tick(symbol)
-            if tick is None:
-                return f"Cannot close {ticket}: current MT5 tick is unavailable."
-            quote_age = _quote_age_seconds(tick, str(getattr(account, "server", "")))
+            if info is None or tick is None:
+                return f"Cannot close {ticket}: MT5 symbol specifications or current tick are unavailable."
+            quote_age = _quote_age_seconds(tick, expected_server)
             if quote_age > 120 or quote_age < -30:
                 return f"Cannot close {ticket}: live MT5 quote is stale or has an invalid timestamp."
             is_buy = int(position.type) == mt5.POSITION_TYPE_BUY
@@ -958,27 +1493,124 @@ class MT5DemoGateway:
                 "action": mt5.TRADE_ACTION_DEAL,
                 "symbol": symbol,
                 "position": ticket,
-                "volume": float(position.volume),
+                "volume": original_position_identity[4],
                 "type": mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY,
                 "price": float(tick.bid if is_buy else tick.ask),
                 "deviation": 20,
                 "magic": DESK_MAGIC,
                 "comment": "ForexDesk crossover exit",
                 "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": mt5.ORDER_FILLING_IOC,
             }
-            checked = mt5.order_check(request)
-            if checked is None or checked.retcode != 0:
-                return (
-                    f"Close pre-trade check failed for {ticket}: "
-                    f"{getattr(checked, 'comment', 'no result')} "
-                    f"(retcode {getattr(checked, 'retcode', 'unknown')})."
-                )
+            request, check_error = _order_check_with_supported_filling(mt5, info, request)
+            if request is None:
+                return f"Close pre-trade check failed for {ticket}: {check_error}."
+
+            # Revalidate account and the exact position after order_check and
+            # immediately before submission, to narrow the reconnect/replace race.
+            final_account = mt5.account_info()
+            if not account_matches(final_account):
+                return f"BLOCKED: MT5 account identity changed before close submission; position {ticket} was not closed."
+            final_positions = mt5.positions_get(ticket=ticket)
+            if final_positions is None or len(final_positions) != 1:
+                return f"BLOCKED: exact position {ticket} could not be reverified before close submission."
+            final_position = final_positions[0]
+            final_identity = (
+                int(getattr(final_position, "ticket", -1)),
+                str(getattr(final_position, "symbol", "")),
+                int(getattr(final_position, "magic", -1)),
+                int(getattr(final_position, "type", -1)),
+                float(getattr(final_position, "volume", 0) or 0),
+            )
+            if final_identity != original_position_identity:
+                return f"BLOCKED: exact position {ticket} changed before close submission."
+            stop = automatic_submission_stop("closing")
+            if stop:
+                return stop
             result = mt5.order_send(request)
             if result is None:
                 return f"MT5 close returned no result: {mt5.last_error()}"
+            if result.retcode == getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", object()):
+                return (
+                    f"Close of position {ticket} was partial; exposure may remain. "
+                    "Verify the position in MT5 before taking further action; do not retry blindly."
+                )
             if result.retcode != mt5.TRADE_RETCODE_DONE:
-                return f"MT5 rejected close {ticket}: {result.comment} (retcode {result.retcode})."
+                return f"MT5 did not confirm close {ticket}: {result.comment} (retcode {result.retcode}). Verify the position in MT5."
+
+            # DONE is only the server's request result, not proof that the
+            # requested quantity was closed. Verify the same account on both
+            # sides of an exact-ticket position query, and require an exact
+            # full-volume receipt plus broker-confirmed position absence.
+            try:
+                post_send_account = mt5.account_info()
+                if not account_matches(post_send_account):
+                    return (
+                        f"Close status unknown for {ticket}: MT5 account identity changed "
+                        "after submission; verify broker state before retrying."
+                    )
+                remaining_positions = mt5.positions_get(ticket=ticket)
+                post_query_account = mt5.account_info()
+                if not account_matches(post_query_account):
+                    return (
+                        f"Close status unknown for {ticket}: MT5 account identity changed "
+                        "during post-close verification; verify broker state before retrying."
+                    )
+            except Exception as error:
+                return (
+                    f"Close status unknown for {ticket}: post-close broker verification "
+                    f"failed ({error}); verify broker state before retrying."
+                )
+            if remaining_positions is None:
+                return (
+                    f"Close status unknown for {ticket}: MT5 could not verify the position "
+                    "after submission; verify broker state before retrying."
+                )
+
+            try:
+                reported_volume = float(getattr(result, "volume", None))
+            except (TypeError, ValueError, OverflowError):
+                reported_volume = float("nan")
+            requested_volume = original_position_identity[4]
+            if (
+                reported_volume != reported_volume
+                or reported_volume in {float("inf"), float("-inf")}
+                or abs(reported_volume - requested_volume) > max(1e-8, requested_volume * 1e-8)
+            ):
+                remaining_detail = (
+                    "the position is still present"
+                    if remaining_positions
+                    else "the position query reports absence"
+                )
+                return (
+                    f"Close status unknown for {ticket}: DONE receipt volume "
+                    f"{reported_volume!r} does not match requested {requested_volume:g}; "
+                    f"{remaining_detail}. Verify broker state before retrying."
+                )
+
+            if remaining_positions:
+                if len(remaining_positions) == 1:
+                    remaining = remaining_positions[0]
+                    remaining_identity = (
+                        int(getattr(remaining, "ticket", -1)),
+                        str(getattr(remaining, "symbol", "")),
+                        int(getattr(remaining, "magic", -1)),
+                        int(getattr(remaining, "type", -1)),
+                    )
+                    expected_remaining_identity = original_position_identity[:4]
+                    remaining_volume = float(getattr(remaining, "volume", 0) or 0)
+                    if (
+                        remaining_identity == expected_remaining_identity
+                        and remaining_volume > 0
+                    ):
+                        return (
+                            f"Close of position {ticket} was not confirmed; "
+                            f"{remaining_volume:g} volume remains open. Verify in MT5; "
+                            "do not retry blindly."
+                        )
+                return (
+                    f"Close status unknown for {ticket}: post-close position data was "
+                    "inconsistent; verify broker state before retrying."
+                )
             return f"Position {ticket} closed."
         finally:
             mt5.shutdown()
@@ -990,15 +1622,23 @@ class MT5DemoGateway:
         *,
         live_authorized: bool,
         expected_account_login: int,
+        expected_server: str,
+        expected_trade_mode: int = 2,
     ) -> str:
+        stop = automatic_submission_stop("closing")
+        if stop:
+            return stop
         if not live_authorized:
             return "BLOCKED: live position closing was not authorized."
+        if expected_trade_mode != 2:
+            return "BLOCKED: live close requires the original real-account trade mode."
         return self.close_demo_position(
             ticket,
             symbol,
             allow_live_orders=live_authorized,
             expected_account_login=expected_account_login,
-            required_trade_mode=2,
+            required_trade_mode=expected_trade_mode,
+            expected_server=expected_server,
         )
 
     def read_live_deals(
@@ -1006,11 +1646,15 @@ class MT5DemoGateway:
         days: int = 30,
         *,
         expected_account_login: int | None,
+        expected_server: str | None = None,
+        expected_trade_mode: int | None = None,
     ) -> tuple[tuple[DemoDeal, ...], str]:
         return self.read_demo_deals(
             days,
             allow_live_orders=True,
             expected_account_login=expected_account_login,
+            expected_server=expected_server,
+            expected_trade_mode=expected_trade_mode,
         )
 
     @_serialize_mt5_call

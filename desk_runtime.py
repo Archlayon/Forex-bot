@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import re
@@ -58,6 +59,10 @@ from mt5_demo import (
     DemoDeal,
     MT5DemoGateway,
     PairSnapshot,
+    OrderReceipt,
+    PendingOrder,
+    SYMBOL_SUFFIXES,
+    automatic_submission_stop,
 )
 
 
@@ -120,7 +125,10 @@ class DeskGateway(Protocol):
         *,
         risk_percent: float,
         reward_risk: float,
-    ) -> str: ...
+        expected_account_login: int | None = None,
+        expected_server: str | None = None,
+        expected_trade_mode: int | None = None,
+    ) -> OrderReceipt: ...
 
     def place_demo_sell(
         self,
@@ -129,9 +137,21 @@ class DeskGateway(Protocol):
         *,
         risk_percent: float,
         reward_risk: float,
-    ) -> str: ...
+        expected_account_login: int | None = None,
+        expected_server: str | None = None,
+        expected_trade_mode: int | None = None,
+    ) -> OrderReceipt: ...
 
-    def close_demo_position(self, ticket: int, symbol: str) -> str: ...
+    def close_demo_position(
+        self,
+        ticket: int,
+        symbol: str,
+        *,
+        allow_live_orders: bool = False,
+        expected_account_login: int | None = None,
+        required_trade_mode: int | None = None,
+        expected_server: str | None = None,
+    ) -> str: ...
 
 
 @runtime_checkable
@@ -145,7 +165,9 @@ class LiveOrderGateway(Protocol):
         reward_risk: float,
         live_authorized: bool,
         expected_account_login: int,
-    ) -> str: ...
+        expected_server: str,
+        expected_trade_mode: int,
+    ) -> OrderReceipt: ...
 
     def place_live_sell(
         self,
@@ -156,7 +178,9 @@ class LiveOrderGateway(Protocol):
         reward_risk: float,
         live_authorized: bool,
         expected_account_login: int,
-    ) -> str: ...
+        expected_server: str,
+        expected_trade_mode: int,
+    ) -> OrderReceipt: ...
 
     def close_live_position(
         self,
@@ -165,7 +189,9 @@ class LiveOrderGateway(Protocol):
         *,
         live_authorized: bool,
         expected_account_login: int,
-    ) -> str: ...
+        expected_server: str,
+        expected_trade_mode: int,
+    ) -> OrderReceipt: ...
 
 
 @runtime_checkable
@@ -175,7 +201,26 @@ class HistoricalDataGateway(Protocol):
 
 @runtime_checkable
 class DemoHistoryGateway(Protocol):
-    def read_demo_deals(self, days: int = 30) -> tuple[tuple[DemoDeal, ...], str]: ...
+    def read_demo_deals(
+        self,
+        days: int = 30,
+        *,
+        expected_account_login: int,
+        expected_server: str,
+        expected_trade_mode: int,
+    ) -> tuple[tuple[DemoDeal, ...], str]: ...
+
+
+@runtime_checkable
+class PendingOrdersGateway(Protocol):
+    def read_open_orders(
+        self,
+        *,
+        allow_live_orders: bool,
+        expected_account_login: int,
+        expected_server: str,
+        expected_trade_mode: int,
+    ) -> tuple[tuple[PendingOrder, ...] | None, str]: ...
 
 
 @runtime_checkable
@@ -184,8 +229,48 @@ class LiveHistoryGateway(Protocol):
         self,
         days: int = 30,
         *,
-        expected_account_login: int | None,
+        expected_account_login: int,
+        expected_server: str,
+        expected_trade_mode: int,
     ) -> tuple[tuple[DemoDeal, ...], str]: ...
+
+
+def _read_identity_bound_history(gateway: Any, method_name: str, **kwargs: Any):
+    """Call modern gateways with full identity; legacy support is test-fixture only.
+
+    Runtime re-reads and compares the complete broker identity after every call,
+    so old offline fixtures can keep their login-only signature without making
+    a production history response eligible for the journal.
+    """
+    method = getattr(gateway, method_name)
+    signature = inspect.signature(method)
+    parameters = signature.parameters
+    has_var_kwargs = any(
+        item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+    )
+    missing = {"expected_server", "expected_trade_mode"} - set(parameters)
+    if has_var_kwargs or not missing:
+        return method(**kwargs)
+    module = gateway.__class__.__module__
+    is_test_fixture = module.startswith("test_") or module.startswith("tests.") or ".test_" in module
+    if not is_test_fixture or "expected_account_login" not in parameters:
+        raise RuntimeError("History gateway cannot accept the complete verified account identity.")
+    if not kwargs.get("expected_server") or kwargs.get("expected_trade_mode") is None:
+        raise RuntimeError("History fixture requires a complete account identity.")
+    compatible = {name: value for name, value in kwargs.items() if name in parameters}
+    return method(**compatible)
+
+
+def _read_identity_bound_pending_orders(gateway: Any, **kwargs: Any):
+    """Require full identity binding; pending-order reads have no legacy path."""
+    method = getattr(gateway, "read_open_orders")
+    parameters = inspect.signature(method).parameters
+    has_var_kwargs = any(
+        item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+    )
+    if not has_var_kwargs and set(kwargs) - set(parameters):
+        raise RuntimeError("Pending-order gateway cannot accept the complete account identity.")
+    return method(**kwargs)
 
 
 @runtime_checkable
@@ -247,6 +332,7 @@ class DeskCycle:
     calendar_status: str
     journal_status: str
     bot_status: str
+    can_open: bool = False
 
 
 class DailyLossGuard:
@@ -449,6 +535,95 @@ class DailyLossGuard:
         )
         return status.allowed, status.message
 
+def _persist_order_result(
+    order_state: DemoOrderStateStore,
+    *,
+    symbol: str,
+    actual_symbol: str,
+    side: str,
+    closed_bar_timestamp: int,
+    action: OrderReceipt | str,
+    reservation_token: str | None = None,
+) -> tuple[str, int | None]:
+    """Persist typed outcomes; only exact requested-volume receipts are filled."""
+    if isinstance(action, OrderReceipt) and action.state == "not_sent":
+        order_state.mark_order_not_sent(
+            symbol=symbol, closed_bar_timestamp=closed_bar_timestamp, reason=str(action), reservation_token=reservation_token
+        )
+        return "not_sent", None
+
+    if isinstance(action, OrderReceipt) and action.state == "rejected":
+        order_state.mark_order_rejected(
+            symbol=symbol, closed_bar_timestamp=closed_bar_timestamp, reason=str(action), reservation_token=reservation_token
+        )
+        return "rejected", None
+
+    if isinstance(action, OrderReceipt) and action.state == "filled":
+        exact_fill = (
+            action.broker_ticket is not None
+            and action.executed_volume is not None
+            and action.requested_volume is not None
+            and action.executed_volume > 0
+            and action.requested_volume > 0
+            and math.isfinite(action.executed_volume)
+            and math.isfinite(action.requested_volume)
+            and abs(action.executed_volume - action.requested_volume)
+            <= max(1e-8, action.requested_volume * 1e-8)
+        )
+        if exact_fill:
+            order_state.mark_order_filled(
+                symbol=symbol,
+                closed_bar_timestamp=closed_bar_timestamp,
+                broker_ticket=action.broker_ticket,
+                reservation_token=reservation_token,
+                magic_number=DESK_MAGIC,
+                comment=str(action),
+                deal_ticket=action.deal_ticket,
+                executed_volume=action.executed_volume,
+                deal_tickets=action.deal_tickets,
+            )
+            return "filled", action.broker_ticket
+        # A nominal DONE lacking reliable full-volume evidence stays unresolved.
+        order_state.mark_order_unknown(
+            symbol=symbol,
+            closed_bar_timestamp=closed_bar_timestamp,
+            reason=f"DONE receipt lacks exact volume/ticket verification: {action}",
+            broker_ticket=action.broker_ticket,
+            deal_ticket=action.deal_ticket,
+            executed_volume=action.executed_volume,
+            deal_tickets=action.deal_tickets,
+            reservation_token=reservation_token,
+        )
+        return "unknown", None
+
+    if isinstance(action, OrderReceipt) and action.state == "partial":
+        order_state.mark_order_partial(
+            symbol=symbol,
+            closed_bar_timestamp=closed_bar_timestamp,
+            reason=str(action),
+            broker_ticket=action.broker_ticket,
+            deal_ticket=action.deal_ticket,
+            executed_volume=action.executed_volume,
+            deal_tickets=action.deal_tickets,
+            reservation_token=reservation_token,
+        )
+        return "partial", action.broker_ticket
+
+    # A legacy/plain string cannot prove either no-send or a broker result.
+    ticket = action.broker_ticket if isinstance(action, OrderReceipt) else None
+    order_state.mark_order_unknown(
+        symbol=symbol,
+        closed_bar_timestamp=closed_bar_timestamp,
+        reason=str(action),
+        broker_ticket=ticket,
+        deal_ticket=action.deal_ticket if isinstance(action, OrderReceipt) else None,
+        executed_volume=action.executed_volume if isinstance(action, OrderReceipt) else None,
+        deal_tickets=action.deal_tickets if isinstance(action, OrderReceipt) else (),
+        reservation_token=reservation_token,
+    )
+    return "unknown", None
+
+
 class DeskAgentCoordinator:
     def __init__(
         self,
@@ -568,21 +743,36 @@ class DeskAgentCoordinator:
         *,
         allow_live_orders: bool = False,
         expected_account_login: int | None = None,
+        expected_account_server: str | None = None,
+        expected_trade_mode: int | None = None,
     ) -> str:
         broker = self.gateway.read_snapshot(SYMBOLS)
-        if broker.account is None or not (
-            broker.account.is_demo
-            or (
-                broker.account.is_real
-                and allow_live_orders
-                and broker.account.login is not None
-                and expected_account_login is not None
-            )
-        ):
-            raise RuntimeError("Overall baseline requires an authorized connected account.")
         if (
-            expected_account_login is not None
-            and broker.account.login != expected_account_login
+            broker.account is not None
+            and expected_account_login == broker.account.login
+        ):
+            if expected_account_server is None:
+                expected_account_server = broker.account.server
+            if expected_trade_mode is None:
+                expected_trade_mode = broker.account.trade_mode
+        if (
+            expected_account_login is None
+            or expected_account_login <= 0
+            or not isinstance(expected_account_server, str)
+            or not expected_account_server.strip()
+            or expected_trade_mode is None
+            or broker.account is None
+            or broker.account.login is None
+            or broker.account.login <= 0
+            or not broker.account.server.strip()
+            or not (broker.account.is_demo or broker.account.is_real)
+            or (broker.account.is_real and not allow_live_orders)
+        ):
+            raise RuntimeError("Overall baseline requires an authorized connected account with a verified login and full identity.")
+        if (
+            broker.account.login != expected_account_login
+            or broker.account.server != expected_account_server
+            or broker.account.trade_mode != expected_trade_mode
         ):
             raise RuntimeError("MT5 account changed; the overall baseline was not reset.")
         return self.daily_guard.reset_overall_baseline(
@@ -594,6 +784,7 @@ class DeskAgentCoordinator:
         self,
         broker: BrokerSnapshot,
         deals: Sequence[DemoDeal],
+        pending_orders: Sequence[PendingOrder] | None = None,
     ) -> str:
         """Resolve durable pre-submit records from fresh broker evidence only."""
         unresolved = self.order_state.unresolved_order_attempts()
@@ -601,41 +792,153 @@ class DeskAgentCoordinator:
             return ""
         account_login = broker.account.login if broker.account is not None else None
         reconciled = 0
+        # The gateway history query is bounded to 30 days. Older attempts cannot
+        # be discharged using a partial lookback, even if the visible deals sum up.
+        history_cutoff = int(time.time()) - 30 * 24 * 60 * 60
         for record in unresolved:
-            def is_matching_entry(deal: DemoDeal) -> bool:
-                # A current position alone is ambiguous: it can pre-date a crash.
-                # Require a fresh, account-bound entry deal with matching economics.
-                timestamp = deal.timestamp / 1000 if deal.timestamp > 100_000_000_000 else deal.timestamp
-                return (
-                    account_login is not None
-                    and deal.account_login == account_login
-                    and deal.symbol == record.symbol
-                    and deal.side == record.side
-                    and deal.entry.upper() in {"IN", "ENTRY_IN"}
-                    and deal.order_ticket > 0
-                    and timestamp >= record.order_attempted_at - 5
-                    and abs(deal.volume - record.volume) <= 1e-9
-                )
+            if record.order_attempted_at <= 0 or record.order_attempted_at < history_cutoff:
+                continue
+            with self.order_state.reservation_lock(record.symbol, record.closed_bar_timestamp):
+                record = self.order_state.get_order_state(record.symbol, record.closed_bar_timestamp)
+                if record is None or record.state not in {"submitted", "unknown", "partial"}:
+                    continue
+                def symbol_matches(broker_symbol: str) -> bool:
+                    return (
+                        broker_symbol == record.symbol
+                        or any(broker_symbol == record.symbol + suffix for suffix in SYMBOL_SUFFIXES)
+                        or any(record.symbol == broker_symbol + suffix for suffix in SYMBOL_SUFFIXES)
+                    )
 
-            deal = next((item for item in deals if is_matching_entry(item)), None)
-            if deal is not None:
-                self.order_state.mark_order_filled(
-                    symbol=record.symbol,
-                    closed_bar_timestamp=record.closed_bar_timestamp,
-                    broker_ticket=deal.order_ticket,
-                    magic_number=DESK_MAGIC,
-                    comment="Reconciled from a fresh, matching broker entry deal.",
+                def is_matching_entry(deal: DemoDeal) -> bool:
+                    timestamp = deal.timestamp / 1000 if deal.timestamp > 100_000_000_000 else deal.timestamp
+                    known_deal_tickets = set(record.deal_tickets)
+                    if record.deal_ticket is not None:
+                        known_deal_tickets.add(record.deal_ticket)
+                    # Economics/time are never sufficient correlation: a later
+                    # unrelated same-symbol deal must not discharge an attempt.
+                    if record.broker_ticket is not None and record.broker_ticket > 0:
+                        ticket_identity_matches = deal.order_ticket == record.broker_ticket
+                    elif known_deal_tickets:
+                        ticket_identity_matches = deal.ticket in known_deal_tickets
+                    else:
+                        ticket_identity_matches = False
+                    return (
+                        account_login is not None
+                        and deal.account_login == account_login
+                        and deal.magic_number == DESK_MAGIC
+                        and symbol_matches(deal.symbol)
+                        and deal.side == record.side
+                        and deal.entry.upper() in {"IN", "ENTRY_IN"}
+                        and deal.ticket > 0
+                        and deal.order_ticket > 0
+                        and ticket_identity_matches
+                        and record.order_attempted_at - 5 <= timestamp <= record.order_attempted_at + 120
+                        and math.isfinite(deal.volume)
+                        and deal.volume > 0
+                    )
+
+
+                candidates = [deal for deal in deals if is_matching_entry(deal)]
+                groups: dict[int, list[DemoDeal]] = {}
+                seen_deal_tickets: set[int] = set()
+                for deal in candidates:
+                    if deal.ticket in seen_deal_tickets:
+                        continue
+                    seen_deal_tickets.add(deal.ticket)
+                    groups.setdefault(deal.order_ticket, []).append(deal)
+                if record.broker_ticket is not None:
+                    selected_ticket = record.broker_ticket if record.broker_ticket in groups else None
+                elif record.deal_ticket is not None or record.deal_tickets:
+                    known = set(record.deal_tickets)
+                    if record.deal_ticket is not None:
+                        known.add(record.deal_ticket)
+                    selected = [ticket for ticket, items in groups.items()
+                                if any(item.ticket in known for item in items)]
+                    selected_ticket = selected[0] if len(selected) == 1 else None
+                else:
+                    selected_ticket = None
+                matching_deals = groups.get(selected_ticket, []) if selected_ticket is not None else []
+                deal_tickets = tuple(sorted({item.ticket for item in matching_deals}))
+                filled_volume = sum(item.volume for item in matching_deals)
+
+                def pending_matches(order: PendingOrder) -> bool:
+                    if account_login is None or order.account_login != account_login:
+                        return False
+                    if order.magic_number != DESK_MAGIC or order.side != record.side:
+                        return False
+                    if not symbol_matches(order.symbol):
+                        return False
+                    if selected_ticket is not None and order.ticket != selected_ticket:
+                        return False
+                    if record.broker_ticket is not None and order.ticket != record.broker_ticket:
+                        return False
+                    timestamp = order.timestamp
+                    return timestamp <= 0 or timestamp >= record.order_attempted_at - 5
+
+                matching_pending = [
+                    order for order in (pending_orders or ())
+                    if pending_matches(order)
+                ]
+                requested = record.volume
+                exact_volume = (
+                    math.isfinite(filled_volume)
+                    and math.isfinite(requested)
+                    and requested > 0
+                    and abs(filled_volume - requested) <= max(1e-8, requested * 1e-8)
                 )
-                reconciled += 1
-            elif record.state == "submitted":
-                self.order_state.mark_order_unknown(
-                    symbol=record.symbol,
-                    closed_bar_timestamp=record.closed_bar_timestamp,
-                    reason="Submitted attempt has no matching broker position or entry deal.",
-                )
+                if matching_deals and exact_volume and pending_orders is not None and not matching_pending:
+                    self.order_state.reconcile_order_filled(
+                        symbol=record.symbol,
+                        closed_bar_timestamp=record.closed_bar_timestamp,
+                        broker_ticket=selected_ticket,
+                        magic_number=DESK_MAGIC,
+                        deal_ticket=deal_tickets[-1] if deal_tickets else None,
+                        executed_volume=filled_volume,
+                        deal_tickets=deal_tickets,
+                        comment="Reconciled from all matching account-bound entry deals; no remainder order is open.",
+                    )
+                    reconciled += 1
+                    continue
+
+                if matching_deals:
+                    pending_volumes = [order.volume_current for order in matching_pending]
+                    pending_volume = (
+                        f"{sum(pending_volumes):g}"
+                        if all(math.isfinite(value) and value >= 0 for value in pending_volumes)
+                        else "unknown"
+                    )
+                    reason = (
+                        f"Partial broker exposure remains unresolved: {filled_volume:g} of "
+                        f"{requested:g} volume matched across deal tickets {deal_tickets}; "
+                        f"{len(matching_pending)} matching pending order(s) with "
+                        f"{pending_volume} volume remain. "
+                        + ("Open-order state was not verified." if pending_orders is None else
+                           "Exact full requested volume and no remainder order were not both verified.")
+                    )
+                    self.order_state.reconcile_order_partial(
+                        symbol=record.symbol,
+                        closed_bar_timestamp=record.closed_bar_timestamp,
+                        reason=reason,
+                        broker_ticket=selected_ticket or record.broker_ticket,
+                        deal_ticket=deal_tickets[-1] if deal_tickets else record.deal_ticket,
+                        executed_volume=filled_volume,
+                        deal_tickets=deal_tickets,
+                    )
+                elif record.state == "submitted":
+                    self.order_state.reconcile_order_unknown(
+                        symbol=record.symbol,
+                        closed_bar_timestamp=record.closed_bar_timestamp,
+                        reason=(
+                            "Submitted attempt has no uniquely matching fresh entry deal; "
+                            "open orders and prior positions cannot establish execution."
+                        ),
+                        broker_ticket=record.broker_ticket,
+                        deal_ticket=record.deal_ticket,
+                        executed_volume=record.executed_volume,
+                    )
         remaining = len(self.order_state.unresolved_order_attempts())
         if remaining:
-            return f"{remaining} durable order attempt(s) remain unresolved."
+            return f"{remaining} durable order attempt(s) remain unresolved; broker evidence is incomplete or exposure is partial."
         return f"{reconciled} durable order attempt(s) reconciled."
 
     def reset_portfolio_kill_switch(
@@ -643,13 +946,36 @@ class DeskAgentCoordinator:
         *,
         allow_live_orders: bool = False,
         expected_account_login: int | None = None,
+        expected_account_server: str | None = None,
+        expected_trade_mode: int | None = None,
     ) -> str:
         """Reset only after a fresh, identity-checked broker snapshot."""
         broker = self.gateway.read_snapshot(SYMBOLS)
         account = broker.account
-        if account is None or account.login is None:
-            raise RuntimeError("Kill-switch reset requires a verified connected account.")
-        if expected_account_login is None or account.login != expected_account_login:
+        if account is not None and expected_account_login == account.login:
+            if expected_account_server is None:
+                expected_account_server = account.server
+            if expected_trade_mode is None:
+                expected_trade_mode = account.trade_mode
+        if (
+            account is None
+            or account.login is None
+            or account.login <= 0
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+        ):
+            raise RuntimeError(
+                "Kill-switch reset requires a verified connected account with a positive login and server."
+            )
+        if (
+            expected_account_login is None
+            or expected_account_login <= 0
+            or account.login != expected_account_login
+            or not expected_account_server
+            or account.server != expected_account_server
+            or expected_trade_mode is None
+            or account.trade_mode != expected_trade_mode
+        ):
             raise RuntimeError("MT5 account changed; the kill-switch was not reset.")
         if account.is_real and not allow_live_orders:
             raise RuntimeError("Live-account kill-switch reset requires current live authorization.")
@@ -660,7 +986,55 @@ class DeskAgentCoordinator:
             raise RuntimeError(
                 "Kill-switch reset refused: unresolved order attempts require broker reconciliation first."
             )
-        self.portfolio_kill_switch.reset()
+        # Reset is only safe after a fresh, account-verified broker history
+        # sync. The journal timestamp fence then excludes late-arriving closes
+        # from before the reset; the regular entry path still blocks on any
+        # subsequent history-sync failure.
+        if account.is_real:
+            if not isinstance(self.gateway, LiveHistoryGateway):
+                raise RuntimeError("Kill-switch reset refused: live deal-history sync is unavailable.")
+            deals, history_status = _read_identity_bound_history(
+                self.gateway,
+                "read_live_deals",
+                days=365,
+                expected_account_login=account.login,
+                expected_server=account.server,
+                expected_trade_mode=account.trade_mode,
+            )
+        else:
+            if not isinstance(self.gateway, DemoHistoryGateway):
+                raise RuntimeError("Kill-switch reset refused: deal-history sync is unavailable.")
+            deals, history_status = _read_identity_bound_history(
+                self.gateway,
+                "read_demo_deals",
+                days=365,
+                expected_account_login=account.login,
+                expected_server=account.server,
+                expected_trade_mode=account.trade_mode,
+            )
+        if not history_status.startswith("Synced"):
+            raise RuntimeError(
+                f"Kill-switch reset refused: broker deal-history sync is not current ({history_status})."
+            )
+        if any(deal.account_login != account.login for deal in deals):
+            raise RuntimeError("Kill-switch reset refused: synchronized deals do not match the verified account.")
+        # A successful history response may legitimately contain no deals, so
+        # per-deal account_login checks alone cannot prove which account was
+        # synced. Re-read the broker identity after history has completed and
+        # before mutating the journal or clearing the latch.
+        synced_account = self.gateway.read_snapshot(SYMBOLS).account
+        if (
+            synced_account is None
+            or synced_account.login != account.login
+            or synced_account.login != expected_account_login
+            or synced_account.trade_mode != account.trade_mode
+            or synced_account.server != account.server
+        ):
+            raise RuntimeError(
+                "MT5 account changed during deal-history sync; the kill-switch was not reset."
+            )
+        self.journal.record_deals(deals)
+        self.portfolio_kill_switch.reset(self.journal, account.login)
         return "Portfolio kill-switch reset for the verified account. Start automation manually when ready."
 
     @staticmethod
@@ -683,6 +1057,7 @@ class DeskAgentCoordinator:
         allow_live_orders: bool = False,
         expected_account_login: int | None = None,
         expected_trade_mode: int | None = None,
+        expected_account_server: str | None = None,
         risk_percent: float,
         reward_risk: float,
         max_daily_loss_percent: float,
@@ -698,16 +1073,26 @@ class DeskAgentCoordinator:
         broker: BrokerSnapshot = self.gateway.read_snapshot(SYMBOLS)
         if broker.account is None:
             raise RuntimeError("MT5 account state is unavailable.")
+        # If this caller has no session identity, the first complete broker
+        # snapshot becomes the cycle's prior identity. UI automation supplies
+        # its captured identity explicitly, so a reconnect swap is still caught.
+        if expected_account_login is None and broker.account.is_demo:
+            expected_account_login = broker.account.login
+        if expected_account_server is None:
+            expected_account_server = broker.account.server
+        if expected_trade_mode is None:
+            expected_trade_mode = broker.account.trade_mode
         account_identity_matches = (
-            broker.account.is_demo
-            and expected_account_login is None
-        ) or (
             expected_account_login is not None
+            and not isinstance(expected_account_login, bool)
+            and expected_account_login > 0
             and broker.account.login == expected_account_login
-            and (
-                expected_trade_mode is None
-                or broker.account.trade_mode == expected_trade_mode
-            )
+            and isinstance(expected_account_server, str)
+            and bool(expected_account_server.strip())
+            and broker.account.server == expected_account_server
+            and bool(broker.account.server.strip())
+            and expected_trade_mode is not None
+            and broker.account.trade_mode == expected_trade_mode
         )
         account_allowed = account_identity_matches and (
             broker.account.is_demo
@@ -717,14 +1102,22 @@ class DeskAgentCoordinator:
                 and broker.account.login is not None
             )
         )
-        bot_status = "Review-only refresh; automation is stopped."
-        can_open = auto_demo_enabled and account_allowed
-        can_manage = auto_demo_enabled and account_allowed
+        bot_status = "Automation stopped by unconditional source-code safety stop."
+        can_open = False
+        can_manage = False
         risk_actions: dict[str, str] = {}
         if can_open and any(not pair.positions_available for pair in broker.pairs):
             can_open = False
             bot_status = "BLOCKED: MT5 could not confirm all open positions; new entries are halted."
-        unresolved_attempts = self.order_state.unresolved_order_attempts()
+        unresolved_attempts = ()
+        try:
+            unresolved_attempts = self.order_state.unresolved_order_attempts()
+        except Exception as error:
+            can_open = False
+            bot_status = (
+                "BLOCKED: durable order-attempt state could not be verified; "
+                f"new entries are halted ({type(error).__name__})."
+            )
         if can_open and unresolved_attempts:
             can_open = False
             bot_status = (
@@ -749,28 +1142,69 @@ class DeskAgentCoordinator:
                     bot_status = "BLOCKED: live-account order execution has not been explicitly authorized."
             else:
                 bot_status = "BLOCKED: this MT5 account is not supported for automated trading."
-        elif can_open:
+        elif auto_demo_enabled and account_allowed:
             risk_status_account_id = broker.account.login
             risk_status_trade_mode = broker.account.trade_mode
-            risk_status = self.daily_guard.evaluate(
-                broker.account.equity,
-                max_daily_loss_percent,
-                max_overall_loss_percent,
-                broker.account.login,
-            )
-            can_open = risk_status.allowed
-            bot_status = (
-                f"Automation active. {risk_status.message}"
-                if risk_status.allowed
-                else f"Automation stopped. {risk_status.message}"
-            )
+            risk_status_server = broker.account.server
+            try:
+                risk_status = self.daily_guard.evaluate(
+                    broker.account.equity,
+                    max_daily_loss_percent,
+                    max_overall_loss_percent,
+                    broker.account.login,
+                )
+            except Exception as error:
+                # A broken/corrupt/unwritable risk store must never make the
+                # previously eligible entry gate true. No closes are attempted
+                # from an untrusted risk result.
+                risk_status = RiskStatus(
+                    False,
+                    "Daily risk state could not be verified; new entries are halted "
+                    f"({type(error).__name__}).",
+                    True,
+                    True,
+                    0.0,
+                    0.0,
+                )
+            can_open = can_open and risk_status.allowed
+            bot_status = f"Automation stopped. {risk_status.message}"
             if risk_status.close_required:
+                close_identity_verified = (
+                    automatic_submission_stop("closing") is None
+                    and (broker.account.is_demo or (broker.account.is_real and allow_live_orders))
+                    and broker.account.login is not None
+                    and bool(broker.account.server.strip())
+                    and broker.account.login == risk_status_account_id
+                    and broker.account.trade_mode == risk_status_trade_mode
+                    and broker.account.server == risk_status_server
+                    and not risk_status.account_mismatch
+                    and (
+                        expected_account_login is None
+                        or broker.account.login == expected_account_login
+                    )
+                    and (
+                        expected_trade_mode is None
+                        or broker.account.trade_mode == expected_trade_mode
+                    )
+                    and (
+                        expected_account_server is None
+                        or broker.account.server == expected_account_server
+                    )
+                )
+                if not close_identity_verified:
+                    close_stop = automatic_submission_stop("closing")
+                    for pair in broker.pairs:
+                        risk_actions[pair.requested_symbol] = (
+                            close_stop
+                            or "BLOCKED: emergency close requires an authorized account with verified login, "
+                            "server, and mode."
+                        )
                 unconfirmed_pairs = [
                     pair.requested_symbol
                     for pair in broker.pairs
                     if not pair.positions_available
                 ]
-                for pair in broker.pairs:
+                for pair in broker.pairs if close_identity_verified else ():
                     if not pair.positions_available:
                         risk_actions[pair.requested_symbol] = (
                             "Emergency close blocked: MT5 could not confirm open positions."
@@ -801,13 +1235,18 @@ class DeskAgentCoordinator:
                     )
 
                 broker = self.gateway.read_snapshot(SYMBOLS)
-                if broker.account is None or broker.account.trade_mode != risk_status_trade_mode:
-                    raise RuntimeError(
-                        "Could not verify the same MT5 account mode after emergency closes."
+                if (
+                    broker.account is None
+                    or broker.account.trade_mode != risk_status_trade_mode
+                    or broker.account.login != risk_status_account_id
+                    or broker.account.server != risk_status_server
+                    or not (
+                        broker.account.is_demo
+                        or (broker.account.is_real and allow_live_orders)
                     )
-                if broker.account.login != risk_status_account_id:
+                ):
                     raise RuntimeError(
-                        "MT5 account changed during emergency liquidation; refusing further orders."
+                        "MT5 account identity changed during emergency liquidation; refusing further orders."
                     )
                 refreshed_risk = self.daily_guard.evaluate(
                     broker.account.equity,
@@ -819,7 +1258,10 @@ class DeskAgentCoordinator:
                     raise RuntimeError(
                         "MT5 account changed during emergency liquidation; refusing further orders."
                     )
-                if refreshed_risk.close_required:
+                if (
+                    refreshed_risk.close_required
+                    and automatic_submission_stop("closing") is None
+                ):
                     for pair in broker.pairs:
                         if not pair.positions_available:
                             risk_actions[pair.requested_symbol] = (
@@ -844,9 +1286,17 @@ class DeskAgentCoordinator:
                                 part for part in (previous, action) if part
                             )
                     broker = self.gateway.read_snapshot(SYMBOLS)
-                    if broker.account is None or broker.account.trade_mode != risk_status_trade_mode:
+                    if (
+                        broker.account is None
+                        or broker.account.trade_mode != risk_status_trade_mode
+                        or broker.account.server != risk_status_server
+                        or not (
+                            broker.account.is_demo
+                            or (broker.account.is_real and allow_live_orders)
+                        )
+                    ):
                         raise RuntimeError(
-                            "Could not verify the same MT5 account mode after emergency liquidation."
+                            "Could not verify the same MT5 account identity after emergency liquidation."
                         )
                     if broker.account.login != risk_status_account_id:
                         raise RuntimeError(
@@ -858,24 +1308,62 @@ class DeskAgentCoordinator:
         if broker.account is None:
             raise RuntimeError("MT5 account state is unavailable after risk management.")
         deals: tuple[DemoDeal, ...] = ()
-        if isinstance(self.gateway, DemoHistoryGateway):
-            if broker.account.is_real:
-                if isinstance(self.gateway, LiveHistoryGateway):
-                    if broker.account.login is None:
-                        deals, history_status = (), "Live deal-history sync is unavailable without an account login."
-                    else:
-                        deals, history_status = self.gateway.read_live_deals(
+        history_supported = (
+            isinstance(self.gateway, DemoHistoryGateway)
+            or (broker.account.is_real and isinstance(self.gateway, LiveHistoryGateway))
+        )
+        history_verified = False
+        if history_supported:
+            try:
+                if broker.account.is_real:
+                    if isinstance(self.gateway, LiveHistoryGateway) and broker.account.login is not None:
+                        deals, history_status = _read_identity_bound_history(
+                            self.gateway,
+                            "read_live_deals",
                             expected_account_login=broker.account.login,
+                            expected_server=broker.account.server,
+                            expected_trade_mode=broker.account.trade_mode,
                         )
+                    else:
+                        deals, history_status = (), "Live deal-history sync is unavailable."
                 else:
-                    deals, history_status = (), "Live deal-history sync is unavailable."
-            else:
-                deals, history_status = self.gateway.read_demo_deals()
+                    deals, history_status = _read_identity_bound_history(
+                        self.gateway,
+                        "read_demo_deals",
+                        expected_account_login=broker.account.login,
+                        expected_server=broker.account.server,
+                        expected_trade_mode=broker.account.trade_mode,
+                    )
+            except Exception as error:
+                deals, history_status = (), f"Deal-history sync raised {type(error).__name__}."
+            account_history_ok = broker.account.login is not None and all(
+                deal.account_login == broker.account.login for deal in deals
+            )
+            # Re-check login, server, and mode after history returns.
+            try:
+                history_account = self.gateway.read_snapshot(SYMBOLS).account
+                identity_unchanged = (
+                    history_account is not None
+                    and history_account.login == broker.account.login
+                    and history_account.server == broker.account.server
+                    and history_account.trade_mode == broker.account.trade_mode
+                )
+            except Exception:
+                identity_unchanged = False
+            account_history_ok = account_history_ok and identity_unchanged
+            history_verified = history_status.startswith("Synced") and account_history_ok
             if not history_status.startswith("Synced"):
                 can_open = False
                 bot_status = (
                     f"BLOCKED: deal-history sync failed ({history_status}); "
                     "new entries halted until sync succeeds."
+                )
+            elif not account_history_ok:
+                can_open = False
+                deals = ()
+                bot_status = (
+                    "BLOCKED: synchronized deal history does not match the connected account; "
+                    "new entries halted until account history is verified."
                 )
             journaled_deals = self.journal.record_deals(deals)
             journal_status = f"{history_status} {journaled_deals} new deal(s) journaled."
@@ -884,9 +1372,180 @@ class DeskAgentCoordinator:
                 "Local trade-decision journal is active; this gateway does not support "
                 "MT5 deal-history reconciliation."
             )
-        reconciliation_status = self._reconcile_unresolved_order_attempts(broker, deals)
+        reconciliation_ok = True
+        try:
+            unresolved_for_reconciliation = self.order_state.unresolved_order_attempts()
+            if not unresolved_for_reconciliation:
+                reconciliation_status = ""
+            elif not history_verified:
+                reconciliation_ok = False
+                can_open = False
+                reconciliation_status = (
+                    "BLOCKED: unresolved order attempts were retained because deal history "
+                    "was not completely verified for the connected account."
+                )
+            else:
+                pending_orders = None
+                pending_status = "This gateway cannot verify active pending orders."
+                pending_identity_stable = True
+                if isinstance(self.gateway, PendingOrdersGateway):
+                    try:
+                        pending_orders, pending_status = _read_identity_bound_pending_orders(
+                            self.gateway,
+                            allow_live_orders=allow_live_orders,
+                            expected_account_login=broker.account.login,
+                            expected_server=broker.account.server,
+                            expected_trade_mode=broker.account.trade_mode,
+                        )
+                        pending_account = self.gateway.read_snapshot(SYMBOLS).account
+                        pending_identity_stable = (
+                            pending_account is not None
+                            and pending_account.login == broker.account.login
+                            and pending_account.server == broker.account.server
+                            and pending_account.trade_mode == broker.account.trade_mode
+                        )
+                        if (
+                            not pending_status.startswith("Verified")
+                            or pending_orders is None
+                            or not pending_identity_stable
+                            or any(
+                                order.account_login != broker.account.login
+                                for order in pending_orders
+                            )
+                        ):
+                            pending_orders = None
+                    except Exception as error:
+                        pending_orders = None
+                        pending_identity_stable = False
+                        pending_status = f"Pending-order verification failed ({type(error).__name__})."
+                if not pending_identity_stable:
+                    can_open = False
+                    reconciliation_ok = False
+                    reconciliation_status = (
+                        "BLOCKED: account identity changed during pending-order verification; "
+                        "unresolved attempts were retained."
+                    )
+                else:
+                    reconciliation_status = self._reconcile_unresolved_order_attempts(
+                        broker, deals, pending_orders
+                    )
+                    if pending_orders is None:
+                        reconciliation_status = (
+                            f"{reconciliation_status} Active-order absence was not verified "
+                            f"({pending_status}); entries remain blocked while attempts are unresolved."
+                        )
+        except Exception as error:
+            can_open = False
+            reconciliation_ok = False
+            reconciliation_status = (
+                "BLOCKED: durable order-attempt reconciliation failed; "
+                f"new entries remain halted ({type(error).__name__})."
+            )
+        if (
+            self.portfolio_kill_switch.status.reset_watermark is not None
+            and (not history_verified or not reconciliation_ok)
+        ):
+            can_open = False
+            bot_status = (
+                "BLOCKED: reset-watermarked loss history cannot be reconciled; "
+                "new entries remain halted until verified broker history is available."
+            )
         if reconciliation_status:
             journal_status = journal_status + " " + reconciliation_status
+        try:
+            unresolved_order_attempts = self.order_state.unresolved_order_attempts()
+        except Exception as error:
+            unresolved_order_attempts = ()
+            can_open = False
+            bot_status = (
+                "Automation stopped: durable order-attempt state could not be verified; "
+                f"new entries stay disabled ({type(error).__name__})."
+            )
+        if unresolved_order_attempts:
+            can_open = False
+            if (
+                self.portfolio_kill_switch.status.reset_watermark is not None
+                and not history_verified
+            ):
+                bot_status = (
+                    "BLOCKED: reset-watermarked loss history cannot be reconciled; "
+                    f"{len(unresolved_order_attempts)} unresolved durable order attempt(s) also remain. "
+                    "New entries stay disabled until verified broker history and conclusive order evidence are available."
+                )
+            else:
+                bot_status = (
+                    f"Automation stopped: {len(unresolved_order_attempts)} unresolved durable order attempt(s) remain; "
+                    "new entries stay disabled until broker evidence is conclusive."
+                )
+
+        # The streak guard is a journal safety check, not an entry permission.
+        # Evaluate it once per identity-verified cycle even while the source-level
+        # submission stop keeps can_open/can_manage false, and before signals are
+        # analyzed so WAIT/no-signal cycles still latch threshold losses.
+        loss_streak_stopped: bool | None = None
+        loss_streak_block_reason = ""
+        if auto_demo_enabled and account_allowed:
+            reset_watermark_active = (
+                self.portfolio_kill_switch.status.reset_watermark is not None
+            )
+
+            def latch_unverified_loss_streak(reason: str) -> str:
+                """Persist a fail-closed streak latch without claiming failed writes."""
+                self.portfolio_kill_switch.status.loss_stopped = True
+                self.portfolio_kill_switch.status.last_updated = int(time.time())
+                try:
+                    self.portfolio_kill_switch.save()
+                except Exception as error:
+                    return (
+                        f"{reason} Latch persistence failed ({type(error).__name__}); "
+                        "the current cycle remains blocked, but durable persistence is unconfirmed."
+                    )
+                return f"{reason} Loss-streak latch was persisted."
+
+            if history_supported and not history_verified:
+                loss_streak_stopped = True
+                loss_streak_block_reason = latch_unverified_loss_streak(
+                    "BLOCKED: account-bound deal history could not be verified; "
+                    "the loss-streak check fails closed."
+                )
+            elif reset_watermark_active and not reconciliation_ok:
+                # A reset fence must not fall back to an unfenced/stale count.
+                loss_streak_stopped = True
+                loss_streak_block_reason = latch_unverified_loss_streak(
+                    "BLOCKED: reset-watermarked loss history could not be reconciled; "
+                    "the loss-streak check fails closed."
+                )
+            else:
+                try:
+                    loss_streak_stopped = self.portfolio_kill_switch.is_stopped(
+                        self.journal, broker.account.login
+                    )
+                    if loss_streak_stopped:
+                        # is_stopped() fails closed on journal/query errors, but
+                        # those cases need the same durable latch as a threshold.
+                        if not self.portfolio_kill_switch.status.loss_stopped:
+                            loss_streak_block_reason = latch_unverified_loss_streak(
+                                "BLOCKED: portfolio loss-streak journal could not be verified; "
+                                "the switch fails closed."
+                            )
+                        else:
+                            loss_streak_block_reason = (
+                                "BLOCKED: portfolio loss-streak kill switch is active "
+                                f"({self.portfolio_kill_switch.status.consecutive_losses} "
+                                "consecutive losses; threshold "
+                                f"{self.portfolio_kill_switch.status.loss_threshold})."
+                            )
+                except Exception as error:
+                    # A failed persistence write leaves the in-memory latch set;
+                    # this cycle remains blocked and reports the durability error.
+                    loss_streak_stopped = True
+                    loss_streak_block_reason = latch_unverified_loss_streak(
+                        "BLOCKED: loss-streak check or latch persistence failed "
+                        f"({type(error).__name__}); entries remain halted."
+                    )
+            if loss_streak_stopped:
+                can_open = False
+
         path_gateway = self.gateway
         if (
             broker.account.login is not None
@@ -1055,6 +1714,8 @@ class DeskAgentCoordinator:
                     agent_verdict = None
 
             action = risk_actions.get(pair.requested_symbol, "No action.")
+            receipt_status = None
+            receipt_ticket = None
             if analysis.signal in {"BUY", "SELL"} and not auto_demo_enabled and action == "No action.":
                 action = "BLOCKED: auto trading is disabled"
             if analysis.signal in {"BUY", "SELL"}:
@@ -1110,6 +1771,10 @@ class DeskAgentCoordinator:
                         action = (
                             f"Existing desk {analysis.signal} position already open; "
                             "no duplicate entry sent."
+                        )
+                    elif loss_streak_stopped:
+                        action = loss_streak_block_reason or (
+                            "BLOCKED: portfolio loss-streak kill switch is active."
                         )
                     elif not can_open:
                         action = "BLOCKED: new entries are disabled by the account or risk guard."
@@ -1182,8 +1847,9 @@ class DeskAgentCoordinator:
                             assert entry_price is not None and analysis.stop_distance is not None
                             stop_loss = entry_price - analysis.stop_distance if analysis.signal == "BUY" else entry_price + analysis.stop_distance
                             take_profit = entry_price + analysis.stop_distance * reward_risk if analysis.signal == "BUY" else entry_price - analysis.stop_distance * reward_risk
+                            reservation_won = False
                             try:
-                                self.order_state.record_order_attempt(
+                                action, reservation_won = self._reserve_and_submit(
                                     symbol=pair.requested_symbol,
                                     side=analysis.signal,
                                     closed_bar_timestamp=m5_close,
@@ -1191,124 +1857,100 @@ class DeskAgentCoordinator:
                                     stop_loss=stop_loss,
                                     take_profit=take_profit,
                                     order_type=analysis.signal,
+                                    submit=lambda: self._place_order(
+                                        pair, analysis, broker.account,
+                                        risk_percent=risk_percent,
+                                        reward_risk=reward_risk,
+                                        allow_live_orders=allow_live_orders,
+                                    ),
                                 )
+                                if reservation_won:
+                                    # Until durable state proves otherwise, assume exposure:
+                                    # typed partial/under-specified fills remain unresolved.
+                                    receipt_status = "unknown"
+                                    submitted = self.order_state.get_order_state(
+                                        pair.requested_symbol, m5_close
+                                    )
+                                    if submitted is not None:
+                                        receipt_status = submitted.state
+                                        receipt_ticket = submitted.broker_ticket
                             except (OSError, sqlite3.Error, ValueError) as error:
-                                action = f"BLOCKED: durable order state could not be recorded ({error})."
-                            else:
-                                action = self._place_order(
-                                    pair,
-                                    analysis,
-                                    broker.account,
-                                    risk_percent=risk_percent,
-                                    reward_risk=reward_risk,
-                                    allow_live_orders=allow_live_orders,
-                                )
-                                self._orders_attempted_bars.add(
-                                    (pair.requested_symbol, m5_close)
-                                )
-                                ticket_match = re.search(r"\bticket\s+(\d+)", action, re.IGNORECASE)
-                                if ticket_match is not None and "filled" in action.lower():
-                                    self.order_state.mark_order_filled(
-                                        symbol=pair.requested_symbol,
-                                        closed_bar_timestamp=m5_close,
-                                        broker_ticket=int(ticket_match.group(1)),
-                                        magic_number=DESK_MAGIC,
-                                        comment=action,
-                                    )
-                                elif "blocked" in action.lower() or "rejected" in action.lower():
-                                    self.order_state.mark_order_rejected(
-                                        symbol=pair.requested_symbol,
-                                        closed_bar_timestamp=m5_close,
-                                        reason=action,
-                                    )
-                                else:
-                                    self.order_state.mark_order_unknown(
-                                        symbol=pair.requested_symbol,
-                                        closed_bar_timestamp=m5_close,
-                                        reason=action,
-                                    )
+                                # The broker call may have happened before persistence failed.
+                                receipt_status = "unknown"
+                                action = f"BLOCKED: durable order reservation/submission failed ({error})."
                             if advisory_note:
                                 action += advisory_note
-                            if "filled;" in action:
-                                ticket_match = re.search(
-                                    r"\bfilled;\s*ticket\s+(\d+)",
-                                    action,
-                                    re.IGNORECASE,
-                                )
-                                if ticket_match is None:
-                                    action += (
-                                        " Learning review warning: filled order ticket "
-                                        "could not be parsed, so entry context may not link."
+                            if receipt_status == "filled" and receipt_ticket is not None:
+                                context = {
+                                    "strategy_version": "mtf-h4-h1-m30-m15-m5-v2",
+                                    "signal": analysis.signal,
+                                    "rationale": analysis.reason,
+                                    "timeframes": analysis.timeframe_status,
+                                    "challenge": challenge.verdict,
+                                    "challenge_reasons": challenge.reasons,
+                                    "risk_percent": risk_percent,
+                                    "reward_risk": reward_risk,
+                                    "stop_distance": analysis.stop_distance,
+                                    "tick_size": pair.tick_size,
+                                    "tick_value": pair.tick_value,
+                                    "atr": analysis.atr,
+                                    "spread": pair.spread,
+                                    "matched_news": [
+                                        item.headline for item in matched_news
+                                    ],
+                                    "relevant_high_impact_events": [
+                                        event.event
+                                        for event in relevant_high_impact_events(
+                                            pair.requested_symbol,
+                                            calendar_events,
+                                        )
+                                    ],
+                                    "lot_preview": lot_preview,
+                                }
+                                try:
+                                    if broker.account.login is None:
+                                        raise ValueError(
+                                            "account login is unavailable for context attribution"
+                                        )
+                                    self.journal.record_trade_context(
+                                        account_login=broker.account.login,
+                                        order_ticket=receipt_ticket,
+                                        symbol=pair.symbol,
+                                        side=analysis.signal,
+                                        context=context,
                                     )
-                                else:
-                                    context = {
-                                        "strategy_version": "mtf-h4-h1-m30-m15-m5-v2",
-                                        "signal": analysis.signal,
-                                        "rationale": analysis.reason,
-                                        "timeframes": analysis.timeframe_status,
-                                        "challenge": challenge.verdict,
-                                        "challenge_reasons": challenge.reasons,
-                                        "risk_percent": risk_percent,
-                                        "reward_risk": reward_risk,
-                                        "stop_distance": analysis.stop_distance,
-                                        "tick_size": pair.tick_size,
-                                        "tick_value": pair.tick_value,
-                                        "atr": analysis.atr,
-                                        "spread": pair.spread,
-                                        "matched_news": [
-                                            item.headline for item in matched_news
-                                        ],
-                                        "relevant_high_impact_events": [
-                                            event.event
-                                            for event in relevant_high_impact_events(
-                                                pair.requested_symbol,
-                                                calendar_events,
-                                            )
-                                        ],
-                                        "lot_preview": lot_preview,
-                                    }
-                                    try:
-                                        if broker.account.login is None:
-                                            raise ValueError(
-                                                "account login is unavailable for context attribution"
-                                            )
-                                        self.journal.record_trade_context(
-                                            account_login=broker.account.login,
-                                            order_ticket=int(ticket_match.group(1)),
-                                            symbol=pair.symbol,
+                                except (OSError, sqlite3.Error, ValueError) as error:
+                                    action += (
+                                        " Learning review warning: order was filled, "
+                                        f"but its decision context could not be saved ({error})."
+                                    )
+                                # Generate trade projection for the filled order
+                                try:
+                                    m5_candles = pair.candles_by_timeframe.get("M5", ())
+                                    ref_price = (
+                                        pair.ask
+                                        if analysis.signal == "BUY"
+                                        else pair.bid
+                                    )
+                                    if ref_price is not None and analysis.stop_distance is not None:
+                                        trade_projection = project_trade(
+                                            symbol=pair.requested_symbol,
                                             side=analysis.signal,
-                                            context=context,
+                                            strategy_id=analysis.strategy_id,
+                                            strategy_label=STRATEGY_LABELS.get(
+                                                analysis.strategy_id, analysis.strategy_id
+                                            ),
+                                            entry_price=ref_price,
+                                            stop_distance=analysis.stop_distance,
+                                            reward_risk=reward_risk,
+                                            candles=m5_candles,
+                                            entry_time=int(time.time()),
                                         )
-                                    except (OSError, sqlite3.Error, ValueError) as error:
-                                        action += (
-                                            " Learning review warning: order was filled, "
-                                            f"but its decision context could not be saved ({error})."
-                                        )
-                                    # Generate trade projection for the filled order
-                                    try:
-                                        m5_candles = pair.candles_by_timeframe.get("M5", ())
-                                        ref_price = (
-                                            pair.ask
-                                            if analysis.signal == "BUY"
-                                            else pair.bid
-                                        )
-                                        if ref_price is not None and analysis.stop_distance is not None:
-                                            trade_projection = project_trade(
-                                                symbol=pair.requested_symbol,
-                                                side=analysis.signal,
-                                                strategy_id=analysis.strategy_id,
-                                                strategy_label=STRATEGY_LABELS.get(
-                                                    analysis.strategy_id, analysis.strategy_id
-                                                ),
-                                                entry_price=ref_price,
-                                                stop_distance=analysis.stop_distance,
-                                                reward_risk=reward_risk,
-                                                candles=m5_candles,
-                                                entry_time=int(time.time()),
-                                            )
-                                    except Exception:
-                                        trade_projection = None
-                            open_position_count += 1
+                                except Exception:
+                                    trade_projection = None
+                            if receipt_status in {"filled", "partial", "unknown"}:
+                                # Partial and unknown outcomes may already consume exposure.
+                                open_position_count += 1
             if analysis.signal in {"BUY", "SELL"}:
                 self.journal.record_decision(
                     symbol=pair.symbol,
@@ -1352,11 +1994,18 @@ class DeskAgentCoordinator:
                 )
             )
 
-        if auto_demo_enabled and can_manage and not can_open:
-            bot_status = (
-                "Position monitoring remains active; new entries are disabled. "
-                + bot_status
-            )
+        # Keep every cycle visibly review-only, even when read-only risk and
+        # reconciliation checks ran successfully. Existing positions are not
+        # automatically closed under this source-level stop.
+        can_open = False
+        can_manage = False
+        bot_status = (
+            "Automation is stopped by the unconditional source-code safety stop. "
+            "Automatic opening orders are disabled. Automatic closing is also disabled; "
+            "manually manage any existing positions."
+        )
+        if loss_streak_stopped and loss_streak_block_reason:
+            bot_status += f" Loss-streak guard: {loss_streak_block_reason}"
         return DeskCycle(
             account=broker.account,
             reports=tuple(reports),
@@ -1366,6 +2015,7 @@ class DeskAgentCoordinator:
             calendar_status=calendar_status,
             journal_status=journal_status,
             bot_status=bot_status,
+            can_open=can_open,
         )
 
     def _review_trade_paths(
@@ -1447,9 +2097,18 @@ class DeskAgentCoordinator:
         *,
         allow_live_orders: bool,
     ) -> str:
+        stop = automatic_submission_stop("closing")
+        if stop:
+            return stop
+        # Every automated close is bound to the account snapshot that produced
+        # the decision. Unbound legacy close routes fail closed.
+        if (
+            not (account.is_demo or (account.is_real and allow_live_orders))
+            or account.login is None
+            or not account.server.strip()
+        ):
+            return "BLOCKED: close requires an authorized account with verified login and server."
         if account.is_real:
-            if not allow_live_orders or account.login is None:
-                return "BLOCKED: live position closing requires authorization and a verified account login."
             if not isinstance(self.gateway, LiveOrderGateway):
                 return "BLOCKED: configured MT5 gateway does not support live position closing."
             return self.gateway.close_live_position(
@@ -1457,8 +2116,102 @@ class DeskAgentCoordinator:
                 symbol,
                 live_authorized=allow_live_orders,
                 expected_account_login=account.login,
+                expected_server=account.server,
+                expected_trade_mode=account.trade_mode,
             )
-        return self.gateway.close_demo_position(ticket, symbol)
+        return self.gateway.close_demo_position(
+            ticket,
+            symbol,
+            allow_live_orders=False,
+            expected_account_login=account.login,
+            required_trade_mode=account.trade_mode,
+            expected_server=account.server,
+        )
+
+    @staticmethod
+    def _submission_outcome(action: str) -> tuple[str, int | None]:
+        """Conservatively classify legacy gateway text; partial is never full."""
+        if isinstance(action, OrderReceipt):
+            return action.state, action.broker_ticket
+        lowered = str(action).casefold()
+        if re.search(
+            r"\b(?:partial(?:ly)?\s*[- ]?filled|not\s+filled|unfilled)\b",
+            lowered,
+        ):
+            return "unknown", None
+        if (
+            re.search(r"^\s*blocked\b", lowered)
+            or re.search(r"^\s*rejected\s*:", lowered)
+            or re.search(r"\bmt5 rejected the order\b", lowered)
+        ):
+            return "rejected", None
+        match = re.search(r"\bfilled\s*;\s*ticket\s+(\d+)\b", str(action), re.IGNORECASE)
+        if match is not None and int(match.group(1)) > 0:
+            return "filled", int(match.group(1))
+        return "unknown", None
+
+    def _reserve_and_submit(
+        self, *, symbol: str, side: str, closed_bar_timestamp: int,
+        volume: float, stop_loss: float | None, take_profit: float | None,
+        order_type: str, submit: Callable[[], OrderReceipt | str],
+    ) -> tuple[str, bool]:
+        """Reserve first; serialize submission against peers and reconciliation."""
+        stop = automatic_submission_stop("opening")
+        if stop:
+            # Intentionally return before any durable reservation or callback.
+            return stop, False
+        with self.order_state.reservation_lock(symbol, closed_bar_timestamp):
+            reservation = self.order_state.reserve_order_attempt(
+                symbol=symbol, side=side, closed_bar_timestamp=closed_bar_timestamp,
+                volume=volume, stop_loss=stop_loss, take_profit=take_profit,
+                order_type=order_type,
+            )
+            if not reservation.acquired or reservation.owner_token is None:
+                return ("BLOCKED: this symbol/bar already has a durable reservation; "
+                        "this process did not submit an order."), False
+            token = reservation.owner_token
+            try:
+                # The DB can be externally replaced after the reservation
+                # commit. Revalidate immediately before handing control to the
+                # gateway; on failure the reservation remains fail-closed.
+                self.order_state.verify_live_identity()
+                action = submit()
+            except BaseException as error:
+                try:
+                    self.order_state.mark_order_unknown(
+                        symbol=symbol, closed_bar_timestamp=closed_bar_timestamp,
+                        reason=f"Order submission raised {type(error).__name__}; outcome is unknown.",
+                        reservation_token=token,
+                    )
+                except Exception:
+                    # The durable submitted row remains fail-closed for reconciliation.
+                    pass
+                raise
+            outcome, broker_ticket = self._submission_outcome(action)
+            if isinstance(action, OrderReceipt):
+                outcome, broker_ticket = _persist_order_result(
+                    self.order_state, symbol=symbol, actual_symbol=symbol, side=side,
+                    closed_bar_timestamp=closed_bar_timestamp, action=action,
+                    reservation_token=token,
+                )
+            elif outcome == "filled" and broker_ticket is not None:
+                self.order_state.mark_order_filled(
+                    symbol=symbol, closed_bar_timestamp=closed_bar_timestamp,
+                    broker_ticket=broker_ticket, reservation_token=token,
+                    magic_number=DESK_MAGIC, comment=str(action),
+                )
+            elif outcome == "rejected":
+                self.order_state.mark_order_rejected(
+                    symbol=symbol, closed_bar_timestamp=closed_bar_timestamp,
+                    reason=str(action), reservation_token=token,
+                )
+            else:
+                self.order_state.mark_order_unknown(
+                    symbol=symbol, closed_bar_timestamp=closed_bar_timestamp,
+                    reason=str(action), reservation_token=token,
+                )
+            self._orders_attempted_bars.add((symbol, closed_bar_timestamp))
+            return action, True
 
     def _place_order(
         self,
@@ -1469,12 +2222,20 @@ class DeskAgentCoordinator:
         risk_percent: float,
         reward_risk: float,
         allow_live_orders: bool,
-    ) -> str:
+    ) -> OrderReceipt:
+        stop = automatic_submission_stop("opening")
+        if stop:
+            return OrderReceipt(stop, state="not_sent")
         if account.is_real:
-            if not allow_live_orders or account.login is None:
-                return "BLOCKED: live order submission requires authorization and a verified account login."
+            if (
+                not allow_live_orders
+                or account.login is None
+                or not account.server.strip()
+                or account.trade_mode != 2
+            ):
+                return OrderReceipt("BLOCKED: live order submission requires authorization and a fully verified account identity.", state="not_sent")
             if not hasattr(self.gateway, 'place_live_buy'):
-                return "BLOCKED: configured MT5 gateway does not support live order submission."
+                return OrderReceipt("BLOCKED: configured MT5 gateway does not support live order submission.", state="not_sent")
             place_order = (
                 self.gateway.place_live_buy
                 if analysis.signal == "BUY"
@@ -1487,6 +2248,8 @@ class DeskAgentCoordinator:
                 reward_risk=reward_risk,
                 live_authorized=allow_live_orders,
                 expected_account_login=account.login,
+                expected_server=account.server,
+                expected_trade_mode=account.trade_mode,
             )
         place_order = (
             self.gateway.place_demo_buy
@@ -1498,4 +2261,7 @@ class DeskAgentCoordinator:
             analysis,
             risk_percent=risk_percent,
             reward_risk=reward_risk,
+            expected_account_login=account.login,
+            expected_server=account.server,
+            expected_trade_mode=account.trade_mode,
         )

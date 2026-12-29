@@ -1365,7 +1365,7 @@ class DemoJournalTests(unittest.TestCase):
             initialize=mock.Mock(return_value=True),
             shutdown=mock.Mock(),
             account_info=mock.Mock(
-                return_value=SimpleNamespace(trade_mode=0, login=77)
+                return_value=SimpleNamespace(trade_mode=0, login=77, server="Broker-Demo")
             ),
             history_deals_get=mock.Mock(return_value=(owned, external)),
             ACCOUNT_TRADE_MODE_DEMO=0,
@@ -1378,7 +1378,11 @@ class DemoJournalTests(unittest.TestCase):
         )
         gateway = MT5DemoGateway()
         gateway._module = mock.Mock(return_value=mt5)
-        deals, status = gateway.read_demo_deals()
+        deals, status = gateway.read_demo_deals(
+            expected_account_login=77,
+            expected_server="Broker-Demo",
+            expected_trade_mode=0,
+        )
         self.assertEqual(len(deals), 1)
         self.assertEqual(deals[0].ticket, 42)
         self.assertEqual(deals[0].side, "SELL")

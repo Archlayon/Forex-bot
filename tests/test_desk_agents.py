@@ -40,6 +40,7 @@ from mt5_demo import (
     BrokerSnapshot,
     DemoDeal,
     MT5DemoGateway,
+    OrderReceipt,
     PairSnapshot,
     PositionSnapshot,
 )
@@ -119,8 +120,17 @@ class DeskAgentTests(unittest.TestCase):
             switch.status.loss_stopped = True
             switch.save()
             self.assertTrue(switch.is_stopped())
-            switch.reset()
-            self.assertFalse(switch.is_stopped())
+            journal = mock.MagicMock()
+            journal.loss_streak_watermark.return_value = {
+                "account_login": 77,
+                "journal_id": "unit-test-journal",
+                "event_id": 0,
+                "reset_at_msc": time.time_ns() // 1_000_000,
+            }
+            journal.consecutive_losses_after.return_value = 0
+            switch.reset(journal, 77)
+            self.assertFalse(switch.is_stopped(journal, 77))
+            self.assertTrue(switch.is_stopped())
 
     def test_pair_agent_waits_for_enough_completed_candles(self):
         report = PairResearchAgent().analyze("EURUSD", [])
@@ -368,7 +378,7 @@ class DeskAgentTests(unittest.TestCase):
     def test_demo_trade_gate_rejects_real_account_before_order_send(self):
         mt5 = SimpleNamespace(
             initialize=mock.Mock(return_value=True),
-            account_info=mock.Mock(return_value=SimpleNamespace(trade_mode=2)),
+            account_info=mock.Mock(return_value=SimpleNamespace(trade_mode=2, login=77, server="Broker-Live")),
             ACCOUNT_TRADE_MODE_DEMO=0,
             shutdown=mock.Mock(),
             order_send=mock.Mock(),
@@ -423,25 +433,25 @@ class DeskAgentTests(unittest.TestCase):
 
             def read_snapshot(self, symbols):
                 _ = symbols
-                return BrokerSnapshot(AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000), (self.pair,))
+                return BrokerSnapshot(AccountSnapshot(10_000, 10_000, 2, "USD", 77, server="Broker-Demo", free_margin=8_000), (self.pair,))
 
             def calculate_demo_volume(self, pair, equity, risk_percent, stop_distance):
                 _ = pair, equity, risk_percent, stop_distance
                 return 0.01, "risk sized"
 
-            def place_demo_buy(self, pair, analysis, *, risk_percent, reward_risk):
+            def place_demo_buy(self, pair, analysis, *, risk_percent, reward_risk, **identity):
                 self.place_calls.append(("BUY", (pair, analysis), {
                     "risk_percent": risk_percent,
                     "reward_risk": reward_risk,
                 }))
-                return "LIVE BUY accepted"
+                return OrderReceipt("LIVE BUY accepted", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
-            def place_demo_sell(self, pair, analysis, *, risk_percent, reward_risk):
+            def place_demo_sell(self, pair, analysis, *, risk_percent, reward_risk, **identity):
                 self.place_calls.append(("SELL", (pair, analysis), {
                     "risk_percent": risk_percent,
                     "reward_risk": reward_risk,
                 }))
-                return "LIVE SELL accepted"
+                return OrderReceipt("LIVE SELL accepted", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
             def place_live_buy(
                 self,
@@ -452,14 +462,18 @@ class DeskAgentTests(unittest.TestCase):
                 reward_risk,
                 live_authorized,
                 expected_account_login,
+                expected_server,
+                expected_trade_mode,
             ):
                 self.place_calls.append(("BUY", (pair, analysis), {
                     "risk_percent": risk_percent,
                     "reward_risk": reward_risk,
                     "allow_live_orders": live_authorized,
                     "expected_account_login": expected_account_login,
+                    "expected_server": expected_server,
+                    "expected_trade_mode": expected_trade_mode,
                 }))
-                return "LIVE BUY accepted"
+                return OrderReceipt("LIVE BUY accepted", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
             def place_live_sell(
                 self,
@@ -470,23 +484,29 @@ class DeskAgentTests(unittest.TestCase):
                 reward_risk,
                 live_authorized,
                 expected_account_login,
+                expected_server,
+                expected_trade_mode,
             ):
                 self.place_calls.append(("SELL", (pair, analysis), {
                     "risk_percent": risk_percent,
                     "reward_risk": reward_risk,
                     "allow_live_orders": live_authorized,
                     "expected_account_login": expected_account_login,
+                    "expected_server": expected_server,
+                    "expected_trade_mode": expected_trade_mode,
                 }))
-                return "LIVE SELL accepted"
+                return OrderReceipt("LIVE SELL accepted", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
-            def close_demo_position(self, ticket: int, symbol: str) -> str:
-                _ = ticket, symbol
+            def close_demo_position(self, ticket: int, symbol: str, **identity) -> str:
+                _ = ticket, symbol, identity
                 return "closed"
 
             def close_live_position(
-                self, ticket, symbol, *, live_authorized, expected_account_login
+                self, ticket, symbol, *, live_authorized, expected_account_login,
+                expected_server, expected_trade_mode
             ):
                 _ = ticket, symbol, live_authorized, expected_account_login
+                _ = expected_server, expected_trade_mode
                 return "closed"
         class AvailableNews:
             def fetch(self):
@@ -581,11 +601,13 @@ class DeskAgentTests(unittest.TestCase):
             digits=2,
             trade_stops_level=1,
             point=0.01,
+            trade_exemode=2,
+            filling_mode=2,
         )
         order_request = {}
         mt5 = SimpleNamespace(
             initialize=mock.Mock(return_value=True),
-            account_info=mock.Mock(return_value=SimpleNamespace(trade_mode=0, equity=5_000)),
+            account_info=mock.Mock(return_value=SimpleNamespace(trade_mode=0, equity=5_000, login=77, server="Broker-Demo")),
             ACCOUNT_TRADE_MODE_DEMO=0,
             symbol_info=mock.Mock(return_value=symbol_info),
             symbol_info_tick=mock.Mock(
@@ -602,12 +624,20 @@ class DeskAgentTests(unittest.TestCase):
             ORDER_TYPE_SELL=1,
             ORDER_TIME_GTC=0,
             ORDER_FILLING_IOC=1,
+            ORDER_FILLING_FOK=0,
+            ORDER_FILLING_RETURN=2,
+            SYMBOL_FILLING_FOK=1,
+            SYMBOL_FILLING_IOC=2,
+            SYMBOL_TRADE_EXECUTION_MARKET=2,
+            SYMBOL_TRADE_EXECUTION_REQUEST=0,
+            SYMBOL_TRADE_EXECUTION_INSTANT=1,
+            SYMBOL_TRADE_EXECUTION_EXCHANGE=3,
             TRADE_RETCODE_DONE=10009,
             order_check=mock.Mock(return_value=SimpleNamespace(retcode=0, comment="Done")),
             order_send=mock.Mock(
                 side_effect=lambda request: (
                     order_request.update(request)
-                    or SimpleNamespace(retcode=10009, order=7, comment="Done")
+                    or SimpleNamespace(retcode=10009, order=7, deal=9, volume=request["volume"], comment="Done")
                 )
             ),
             shutdown=mock.Mock(),
@@ -636,6 +666,7 @@ class DeskAgentTests(unittest.TestCase):
             trade_mode=2,
             equity=5_000,
             login=77,
+            server="Broker-Live",
         )
         with mock.patch.object(gateway, "_module", return_value=mt5):
             live_result = gateway.place_live_buy(
@@ -645,6 +676,8 @@ class DeskAgentTests(unittest.TestCase):
                 reward_risk=2,
                 live_authorized=True,
                 expected_account_login=77,
+                expected_server="Broker-Live",
+                expected_trade_mode=2,
             )
         self.assertIn("BUY EURUSD filled", live_result)
         self.assertEqual(mt5.order_send.call_count, 2)
@@ -658,6 +691,8 @@ class DeskAgentTests(unittest.TestCase):
                 reward_risk=2,
                 live_authorized=True,
                 expected_account_login=77,
+                expected_server="Broker-Live",
+                expected_trade_mode=2,
             )
         self.assertIn("account changed", changed_account_result)
         self.assertEqual(mt5.order_send.call_count, 2)
@@ -674,11 +709,13 @@ class DeskAgentTests(unittest.TestCase):
             digits=2,
             trade_stops_level=1,
             point=0.01,
+            trade_exemode=2,
+            filling_mode=2,
         )
         order_request = {}
         mt5 = SimpleNamespace(
             initialize=mock.Mock(return_value=True),
-            account_info=mock.Mock(return_value=SimpleNamespace(trade_mode=0, equity=5_000)),
+            account_info=mock.Mock(return_value=SimpleNamespace(trade_mode=0, equity=5_000, login=77, server="Broker-Demo")),
             ACCOUNT_TRADE_MODE_DEMO=0,
             symbol_info=mock.Mock(return_value=symbol_info),
             symbol_info_tick=mock.Mock(
@@ -691,12 +728,20 @@ class DeskAgentTests(unittest.TestCase):
             ORDER_TYPE_SELL=1,
             ORDER_TIME_GTC=0,
             ORDER_FILLING_IOC=1,
+            ORDER_FILLING_FOK=0,
+            ORDER_FILLING_RETURN=2,
+            SYMBOL_FILLING_FOK=1,
+            SYMBOL_FILLING_IOC=2,
+            SYMBOL_TRADE_EXECUTION_MARKET=2,
+            SYMBOL_TRADE_EXECUTION_REQUEST=0,
+            SYMBOL_TRADE_EXECUTION_INSTANT=1,
+            SYMBOL_TRADE_EXECUTION_EXCHANGE=3,
             TRADE_RETCODE_DONE=10009,
             order_check=mock.Mock(return_value=SimpleNamespace(retcode=0, comment="Done")),
             order_send=mock.Mock(
                 side_effect=lambda request: (
                     order_request.update(request)
-                    or SimpleNamespace(retcode=10009, order=8, comment="Done")
+                    or SimpleNamespace(retcode=10009, order=8, deal=9, volume=request["volume"], comment="Done")
                 )
             ),
             shutdown=mock.Mock(),
@@ -731,39 +776,174 @@ class DeskAgentTests(unittest.TestCase):
         self.assertEqual(order_request["sl"], 100.1)
         self.assertEqual(order_request["tp"], 99.8)
 
-    def test_demo_close_gate_does_not_close_manual_positions(self):
+    def test_identity_bound_demo_close_rejects_account_reconnect_mismatches(self):
+        gateway = MT5DemoGateway()
+        for identity in (
+            SimpleNamespace(trade_mode=0, login=88, server="Practice-A"),
+            SimpleNamespace(trade_mode=0, login=77, server="Practice-B"),
+            SimpleNamespace(trade_mode=2, login=77, server="Practice-A"),
+        ):
+            with self.subTest(identity=identity):
+                mt5 = SimpleNamespace(
+                    initialize=mock.Mock(return_value=True),
+                    account_info=mock.Mock(return_value=identity),
+                    ACCOUNT_TRADE_MODE_DEMO=0,
+                    ACCOUNT_TRADE_MODE_REAL=2,
+                    positions_get=mock.Mock(return_value=[]),
+                    shutdown=mock.Mock(),
+                    order_send=mock.Mock(),
+                )
+                with mock.patch.object(gateway, "_module", return_value=mt5):
+                    result = gateway.close_demo_position(
+                        123,
+                        "EURUSD",
+                        expected_account_login=77,
+                        expected_server="Practice-A",
+                        required_trade_mode=0,
+                    )
+                self.assertIn("BLOCKED", result)
+                mt5.positions_get.assert_not_called()
+                mt5.order_send.assert_not_called()
+                mt5.shutdown.assert_called_once()
+
+    def test_identity_bound_demo_close_fails_when_positions_unverified(self):
         mt5 = SimpleNamespace(
             initialize=mock.Mock(return_value=True),
-            account_info=mock.Mock(return_value=SimpleNamespace(trade_mode=0)),
+            account_info=mock.Mock(
+                return_value=SimpleNamespace(trade_mode=0, login=77, server="Practice-A")
+            ),
             ACCOUNT_TRADE_MODE_DEMO=0,
-            positions_get=mock.Mock(return_value=[SimpleNamespace(magic=999)]),
+            positions_get=mock.Mock(return_value=None),
             shutdown=mock.Mock(),
             order_send=mock.Mock(),
         )
         gateway = MT5DemoGateway()
         with mock.patch.object(gateway, "_module", return_value=mt5):
-            result = gateway.close_demo_position(123, "EURUSD")
-        self.assertIn("was not opened by this desk", result)
+            result = gateway.close_demo_position(
+                123,
+                "EURUSD",
+                expected_account_login=77,
+                expected_server="Practice-A",
+                required_trade_mode=0,
+            )
+        self.assertIn("could not verify the position state", result)
         mt5.order_send.assert_not_called()
         mt5.shutdown.assert_called_once()
+
+    def test_demo_close_gate_does_not_close_manual_positions(self):
+        mt5 = SimpleNamespace(
+            initialize=mock.Mock(return_value=True),
+            account_info=mock.Mock(
+                return_value=SimpleNamespace(trade_mode=0, login=77, server="Practice-A")
+            ),
+            ACCOUNT_TRADE_MODE_DEMO=0,
+            positions_get=mock.Mock(return_value=[SimpleNamespace(
+                magic=999, ticket=123, symbol="EURUSD", type=0, volume=0.01
+            )]),
+            shutdown=mock.Mock(),
+            order_send=mock.Mock(),
+        )
+        gateway = MT5DemoGateway()
+        with mock.patch.object(gateway, "_module", return_value=mt5):
+            result = gateway.close_demo_position(
+                123, "EURUSD", expected_account_login=77,
+                expected_server="Practice-A", required_trade_mode=0,
+            )
+        self.assertIn("not opened by this desk", result)
+        mt5.order_send.assert_not_called()
+        mt5.shutdown.assert_called_once()
+
+    def test_close_revalidates_account_and_exact_position_after_precheck(self):
+        gateway = MT5DemoGateway()
+        original_account = SimpleNamespace(
+            trade_mode=0, login=77, server="Practice-A"
+        )
+        swapped_account = SimpleNamespace(
+            trade_mode=0, login=88, server="Practice-A"
+        )
+        original_position = SimpleNamespace(
+            magic=DESK_MAGIC, ticket=123, symbol="EURUSD", type=0, volume=0.01
+        )
+        replacement_position = SimpleNamespace(
+            magic=DESK_MAGIC, ticket=123, symbol="EURUSD", type=0, volume=0.02
+        )
+
+        for account_swap, position_swap in ((True, False), (False, True)):
+            with self.subTest(account_swap=account_swap, position_swap=position_swap):
+                mt5 = SimpleNamespace(
+                    initialize=mock.Mock(return_value=True),
+                    account_info=mock.Mock(
+                        side_effect=[
+                            original_account,
+                            swapped_account if account_swap else original_account,
+                        ]
+                    ),
+                    positions_get=mock.Mock(
+                        side_effect=[
+                            [original_position],
+                            [replacement_position if position_swap else original_position],
+                        ]
+                    ),
+                    POSITION_TYPE_BUY=0,
+                    TRADE_ACTION_DEAL=1,
+                    ORDER_TYPE_SELL=1,
+                    ORDER_TYPE_BUY=0,
+                    ORDER_TIME_GTC=0,
+                    ORDER_FILLING_IOC=1,
+            ORDER_FILLING_FOK=0,
+            ORDER_FILLING_RETURN=2,
+            SYMBOL_FILLING_FOK=1,
+            SYMBOL_FILLING_IOC=2,
+            SYMBOL_TRADE_EXECUTION_MARKET=2,
+            SYMBOL_TRADE_EXECUTION_REQUEST=0,
+            SYMBOL_TRADE_EXECUTION_INSTANT=1,
+            SYMBOL_TRADE_EXECUTION_EXCHANGE=3,
+                    symbol_info=mock.Mock(return_value=SimpleNamespace(trade_exemode=2, filling_mode=2)),
+                    symbol_info_tick=mock.Mock(
+                        return_value=SimpleNamespace(
+                            bid=1.1, ask=1.1001, time=int(time.time())
+                        )
+                    ),
+                    order_check=mock.Mock(
+                        return_value=SimpleNamespace(retcode=0, comment="Done")
+                    ),
+                    order_send=mock.Mock(),
+                    shutdown=mock.Mock(),
+                )
+                with mock.patch.object(gateway, "_module", return_value=mt5):
+                    result = gateway.close_demo_position(
+                        123,
+                        "EURUSD",
+                        expected_account_login=77,
+                        expected_server="Practice-A",
+                        required_trade_mode=0,
+                    )
+                self.assertIn("BLOCKED", result)
+                mt5.order_check.assert_called_once()
+                mt5.order_send.assert_not_called()
+                mt5.shutdown.assert_called_once()
 
     def test_live_close_requires_authorization_and_targets_desk_position(self):
         order_request = {}
         position = SimpleNamespace(
             magic=DESK_MAGIC,
             ticket=123,
+            symbol="EURUSD",
             type=0,
             volume=0.01,
         )
         mt5 = SimpleNamespace(
             initialize=mock.Mock(return_value=True),
             account_info=mock.Mock(
-                return_value=SimpleNamespace(trade_mode=2, login=77)
+                return_value=SimpleNamespace(
+                    trade_mode=2, login=77, server="Live-A"
+                )
             ),
             ACCOUNT_TRADE_MODE_DEMO=0,
             ACCOUNT_TRADE_MODE_REAL=2,
-            positions_get=mock.Mock(return_value=[position]),
+            positions_get=mock.Mock(side_effect=lambda **kwargs: [] if order_request else [position]),
             POSITION_TYPE_BUY=0,
+            symbol_info=mock.Mock(return_value=SimpleNamespace(trade_exemode=2, filling_mode=2)),
             symbol_info_tick=mock.Mock(
                 return_value=SimpleNamespace(
                     bid=1.1,
@@ -776,12 +956,20 @@ class DeskAgentTests(unittest.TestCase):
             ORDER_TYPE_BUY=0,
             ORDER_TIME_GTC=0,
             ORDER_FILLING_IOC=1,
+            ORDER_FILLING_FOK=0,
+            ORDER_FILLING_RETURN=2,
+            SYMBOL_FILLING_FOK=1,
+            SYMBOL_FILLING_IOC=2,
+            SYMBOL_TRADE_EXECUTION_MARKET=2,
+            SYMBOL_TRADE_EXECUTION_REQUEST=0,
+            SYMBOL_TRADE_EXECUTION_INSTANT=1,
+            SYMBOL_TRADE_EXECUTION_EXCHANGE=3,
             TRADE_RETCODE_DONE=10009,
             order_check=mock.Mock(return_value=SimpleNamespace(retcode=0, comment="Done")),
             order_send=mock.Mock(
                 side_effect=lambda request: (
                     order_request.update(request)
-                    or SimpleNamespace(retcode=10009, comment="Done")
+                    or SimpleNamespace(retcode=10009, volume=request["volume"], comment="Done")
                 )
             ),
             shutdown=mock.Mock(),
@@ -794,6 +982,8 @@ class DeskAgentTests(unittest.TestCase):
                 "EURUSD",
                 live_authorized=False,
                 expected_account_login=77,
+                expected_server="Live-A",
+                expected_trade_mode=2,
             )
         self.assertIn("not authorized", unauthorized)
         mt5.order_send.assert_not_called()
@@ -804,6 +994,8 @@ class DeskAgentTests(unittest.TestCase):
                 "EURUSD",
                 live_authorized=True,
                 expected_account_login=77,
+                expected_server="Live-A",
+                expected_trade_mode=2,
             )
         self.assertEqual(result, "Position 123 closed.")
         self.assertEqual(order_request["position"], 123)
@@ -820,6 +1012,8 @@ class DeskAgentTests(unittest.TestCase):
             digits=2,
             trade_stops_level=1,
             point=0.01,
+            trade_exemode=2,
+            filling_mode=2,
         )
         history = [
             {"time": index * 60, "open": 100.0, "high": 100.3, "low": 99.7, "close": 100.0}
@@ -963,7 +1157,7 @@ class DeskAgentTests(unittest.TestCase):
                     (),
                 )
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Broker-Demo", free_margin=8_000),
                     (pair,),
                 )
 
@@ -1193,6 +1387,9 @@ class DeskAgentTests(unittest.TestCase):
                 self.positions = [losing, winning, manual]
                 self.close_calls = []
                 self.read_count = 0
+                self.login = 7
+                self.server = "Practice-A"
+                self.trade_mode = 0
 
             def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
                 _ = symbols
@@ -1216,7 +1413,10 @@ class DeskAgentTests(unittest.TestCase):
                     tuple(self.positions),
                 )
                 return BrokerSnapshot(
-                    AccountSnapshot(self.equity, self.equity, 0, "USD", 7, free_margin=8_000),
+                    AccountSnapshot(
+                        self.equity, self.equity, self.trade_mode, "USD", self.login,
+                        free_margin=8_000, server=self.server,
+                    ),
                     (pair,),
                 )
 
@@ -1238,8 +1438,14 @@ class DeskAgentTests(unittest.TestCase):
                 _ = args, kwargs
                 return "unexpected sell"
 
-            def close_demo_position(self, ticket: int, symbol: str) -> str:
+            def close_demo_position(self, ticket: int, symbol: str, **identity) -> str:
                 _ = symbol
+                if (
+                    identity.get("expected_account_login") != self.login
+                    or identity.get("expected_server") != self.server
+                    or identity.get("required_trade_mode") != self.trade_mode
+                ):
+                    return "BLOCKED: demo identity changed."
                 self.close_calls.append(ticket)
                 self.positions = [position for position in self.positions if position.ticket != ticket]
                 return f"closed {ticket}"
@@ -1315,7 +1521,7 @@ class DeskAgentTests(unittest.TestCase):
                     server_time=server_time,
                 )
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Broker-Demo", free_margin=8_000),
                     (pair,),
                 )
 
@@ -1336,10 +1542,15 @@ class DeskAgentTests(unittest.TestCase):
                 *,
                 risk_percent: float,
                 reward_risk: float,
+                **identity: object,
             ) -> str:
                 _ = pair, analysis, risk_percent, reward_risk
                 self.orders.append("buy")
-                return "BUY EURUSD filled; ticket 345, volume 0.01, entry 1.1, SL 1.09, TP 1.12."
+                return OrderReceipt(
+                    "BUY EURUSD filled; ticket 345, volume 0.01, entry 1.1, SL 1.09, TP 1.12.",
+                    state="filled", broker_ticket=345,
+                    executed_volume=0.01, requested_volume=0.01,
+                )
 
             def place_demo_sell(
                 self,
@@ -1348,10 +1559,11 @@ class DeskAgentTests(unittest.TestCase):
                 *,
                 risk_percent: float,
                 reward_risk: float,
+                **identity: object,
             ) -> str:
                 _ = pair, analysis, risk_percent, reward_risk
                 self.orders.append("sell")
-                return "demo sell sent"
+                return OrderReceipt("demo sell sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
             def close_demo_position(self, ticket: int, symbol: str) -> str:
                 return f"closed {ticket} on {symbol}"
@@ -1382,7 +1594,8 @@ class DeskAgentTests(unittest.TestCase):
                 )
             self.assertIn("5 consecutive losses >= threshold 5", loss_paused.reports[0].action)
             self.assertIn("kill switch is active", loss_paused.reports[0].action.lower())
-            coordinator.portfolio_kill_switch.reset()
+            gateway.read_demo_deals = mock.Mock(return_value=((), "Synced fixture history"))
+            coordinator.reset_portfolio_kill_switch(expected_account_login=77)
 
             normal = coordinator.run_cycle(
                 auto_demo_enabled=True,
@@ -1529,7 +1742,7 @@ class DeskAgentTests(unittest.TestCase):
             def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
                 _ = symbols
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Broker-Demo", free_margin=8_000),
                     (pair,),
                 )
 
@@ -1550,10 +1763,11 @@ class DeskAgentTests(unittest.TestCase):
                 *,
                 risk_percent: float,
                 reward_risk: float,
+                **identity: object,
             ) -> str:
                 _ = pair, analysis, risk_percent, reward_risk
                 self.orders.append("buy")
-                return "demo buy sent"
+                return OrderReceipt("demo buy sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
             def place_demo_sell(
                 self,
@@ -1562,10 +1776,11 @@ class DeskAgentTests(unittest.TestCase):
                 *,
                 risk_percent: float,
                 reward_risk: float,
+                **identity: object,
             ) -> str:
                 _ = pair, analysis, risk_percent, reward_risk
                 self.orders.append("sell")
-                return "demo sell sent"
+                return OrderReceipt("demo sell sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
             def close_demo_position(self, ticket: int, symbol: str) -> str:
                 return f"closed {ticket} on {symbol}"
@@ -1620,7 +1835,7 @@ class DeskAgentTests(unittest.TestCase):
             def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
                 _ = symbols
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Broker-Demo", free_margin=8_000),
                     (pair,),
                 )
 
@@ -1641,10 +1856,11 @@ class DeskAgentTests(unittest.TestCase):
                 *,
                 risk_percent: float,
                 reward_risk: float,
+                **identity: object,
             ) -> str:
                 _ = pair, analysis, risk_percent, reward_risk
                 self.orders.append("buy")
-                return "demo buy sent"
+                return OrderReceipt("demo buy sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
             def place_demo_sell(
                 self,
@@ -1653,10 +1869,11 @@ class DeskAgentTests(unittest.TestCase):
                 *,
                 risk_percent: float,
                 reward_risk: float,
+                **identity: object,
             ) -> str:
                 _ = pair, analysis, risk_percent, reward_risk
                 self.orders.append("sell")
-                return "demo sell sent"
+                return OrderReceipt("demo sell sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
             def close_demo_position(self, ticket: int, symbol: str) -> str:
                 return f"closed {ticket} on {symbol}"
@@ -1716,7 +1933,7 @@ class DeskAgentTests(unittest.TestCase):
             def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
                 _ = symbols
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Broker-Demo", free_margin=8_000),
                     (pair,),
                 )
 
@@ -1737,10 +1954,11 @@ class DeskAgentTests(unittest.TestCase):
                 *,
                 risk_percent: float,
                 reward_risk: float,
+                **identity: object,
             ) -> str:
                 _ = pair, analysis, risk_percent, reward_risk
                 self.orders.append("buy")
-                return "demo buy sent"
+                return OrderReceipt("demo buy sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
             def place_demo_sell(
                 self,
@@ -1749,10 +1967,11 @@ class DeskAgentTests(unittest.TestCase):
                 *,
                 risk_percent: float,
                 reward_risk: float,
+                **identity: object,
             ) -> str:
                 _ = pair, analysis, risk_percent, reward_risk
                 self.orders.append("sell")
-                return "demo sell sent"
+                return OrderReceipt("demo sell sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
             def close_demo_position(self, ticket: int, symbol: str) -> str:
                 return f"closed {ticket} on {symbol}"
@@ -1875,7 +2094,7 @@ class DeskAgentTests(unittest.TestCase):
                     )
                     pairs.append(pair)
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Broker-Demo", free_margin=8_000),
                     tuple(pairs),
                 )
 
@@ -1892,14 +2111,14 @@ class DeskAgentTests(unittest.TestCase):
             def place_demo_buy(self, *args, **kwargs):
                 _ = args, kwargs
                 self.orders.append("buy")
-                return "demo buy sent"
+                return OrderReceipt("demo buy sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
             def place_demo_sell(self, *args, **kwargs):
                 _ = args, kwargs
                 self.orders.append("sell")
-                return "demo sell sent"
+                return OrderReceipt("demo sell sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
-            def close_demo_position(self, ticket, symbol):
+            def close_demo_position(self, ticket, symbol, **identity):
                 return f"closed {ticket} on {symbol}"
 
         class AvailableNews:
@@ -1948,7 +2167,7 @@ class DeskAgentTests(unittest.TestCase):
             def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
                 _ = symbols
                 return BrokerSnapshot(
-                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                    AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Broker-Demo", free_margin=8_000),
                     (pair,),
                 )
 
@@ -1969,10 +2188,11 @@ class DeskAgentTests(unittest.TestCase):
                 *,
                 risk_percent: float,
                 reward_risk: float,
+                **identity: object,
             ) -> str:
                 _ = pair, analysis, risk_percent, reward_risk
                 self.orders.append("buy")
-                return "demo buy sent"
+                return OrderReceipt("demo buy sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
             def place_demo_sell(
                 self,
@@ -1981,10 +2201,11 @@ class DeskAgentTests(unittest.TestCase):
                 *,
                 risk_percent: float,
                 reward_risk: float,
+                **identity: object,
             ) -> str:
                 _ = pair, analysis, risk_percent, reward_risk
                 self.orders.append("sell")
-                return "demo sell sent"
+                return OrderReceipt("demo sell sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
             def close_demo_position(self, ticket: int, symbol: str) -> str:
                 return f"closed {ticket} on {symbol}"
@@ -2094,7 +2315,7 @@ class FakeGatewayForSignalLog:
             server_time=1_700_000_000,
         )
         return BrokerSnapshot(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Broker-Demo", free_margin=8_000),
             (pair,),
         )
 
@@ -2115,9 +2336,10 @@ class FakeGatewayForSignalLog:
         *,
         risk_percent: float,
         reward_risk: float,
+        **identity: object,
     ) -> str:
         _ = pair, analysis, risk_percent, reward_risk
-        return "demo buy sent"
+        return OrderReceipt("demo buy sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
     def place_demo_sell(
         self,
@@ -2126,9 +2348,10 @@ class FakeGatewayForSignalLog:
         *,
         risk_percent: float,
         reward_risk: float,
+        **identity: object,
     ) -> str:
         _ = pair, analysis, risk_percent, reward_risk
-        return "demo sell sent"
+        return OrderReceipt("demo sell sent", state="filled", broker_ticket=987, executed_volume=0.01, requested_volume=0.01)
 
     def close_demo_position(self, ticket: int, symbol: str) -> str:
         return f"closed {ticket} on {symbol}"

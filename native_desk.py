@@ -32,6 +32,8 @@ from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from typing import Any, Callable
 
+from native_instance_guard import acquire_native_instance_guard
+
 from desk_agents import (
     FinanceCalendarAgent,
     NewsResearchAgent,
@@ -189,6 +191,8 @@ class NativeDesk:
         self.demo_order_test_requires_close = False
         self.demo_order_test_symbol: str | None = None
         self.demo_order_test_login: int | None = None
+        self.demo_order_test_server: str | None = None
+        self.demo_order_test_trade_mode: int | None = None
         self.telegram_worker: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.stop_event.set()
@@ -248,6 +252,7 @@ class NativeDesk:
         self.market_tracker_busy = False
         self.live_session_approved = False
         self.session_account_login: int | None = None
+        self.session_account_server: str | None = None
         self.session_trade_mode: int | None = None
         self.finnhub_key_var = tk.StringVar(value=self._load_finnhub_key())
         self.allow_live_var = tk.BooleanVar(value=False)
@@ -4505,6 +4510,7 @@ class NativeDesk:
         risk, reward, daily, overall = self._settings()
         live_authorized = self.live_session_approved if automatic else False
         expected_account_login = self.session_account_login if automatic else None
+        expected_account_server = self.session_account_server if automatic else None
         expected_trade_mode = self.session_trade_mode if automatic else None
         self.busy = True
         self.cycle_busy = True
@@ -4516,6 +4522,7 @@ class NativeDesk:
                     allow_live_orders=live_authorized,
                     expected_account_login=expected_account_login,
                     expected_trade_mode=expected_trade_mode,
+                    expected_account_server=expected_account_server,
                     risk_percent=risk,
                     reward_risk=reward,
                     max_daily_loss_percent=daily,
@@ -4569,7 +4576,14 @@ class NativeDesk:
             )
             return
         account = self.last_cycle.account if self.last_cycle is not None else None
-        if account is None or not account.is_demo or account.login is None:
+        if (
+            account is None
+            or not account.is_demo
+            or account.login is None
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+            or account.trade_mode is None
+        ):
             messagebox.showerror(
                 "Verified demo account required",
                 "Refresh MT5 and confirm the app is connected to a demo account before testing. "
@@ -4596,7 +4610,7 @@ class NativeDesk:
         frame.grid(row=0, column=0, sticky="nsew")
         ttk.Label(
             frame,
-            text=f"Verified demo account: {account.login}",
+            text=f"Verified demo account: {account.login} · {account.server}",
             font=("Segoe UI", 9, "bold"),
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
         ttk.Label(frame, text="Symbol").grid(row=1, column=0, sticky="w", padx=(0, 12))
@@ -4673,7 +4687,14 @@ class NativeDesk:
             )
             return
         account = self.last_cycle.account if self.last_cycle is not None else None
-        if account is None or not account.is_demo or account.login is None:
+        if (
+            account is None
+            or not account.is_demo
+            or account.login is None
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+            or account.trade_mode is None
+        ):
             messagebox.showerror(
                 "Verified demo account required",
                 "Refresh MT5 and verify the demo account before testing. No order was sent.",
@@ -4694,7 +4715,7 @@ class NativeDesk:
             "Confirm demo order test",
             (
                 f"Send one {side} test order for {symbol} on verified DEMO account "
-                f"{account.login}? The order uses a 0.1% risk cap, an ATR-based stop "
+                f"{account.login} on {account.server}? The order uses a 0.1% risk cap, an ATR-based stop "
                 "and 1:1 target, and will be closed immediately if MT5 confirms the "
                 "position. Demo spread or commission may still be recorded. "
                 "No strategy settings will change."
@@ -4709,6 +4730,8 @@ class NativeDesk:
         self.demo_order_test_busy = True
         self.demo_order_test_symbol = symbol
         self.demo_order_test_login = account.login
+        self.demo_order_test_server = account.server
+        self.demo_order_test_trade_mode = account.trade_mode
         self.demo_order_test_button.configure(state="disabled")
         self.start_button.configure(state="disabled")
         self.bot_status.set(f"Sending one {side} demo test order for {symbol}…")
@@ -4719,6 +4742,8 @@ class NativeDesk:
                     symbol,
                     side,
                     expected_account_login=account.login,
+                    expected_server=account.server,
+                    expected_trade_mode=account.trade_mode,
                 )
                 self.events.put(("demo_order_test", result))
             except Exception as error:
@@ -4735,6 +4760,8 @@ class NativeDesk:
             self.demo_order_test_busy = False
             self.demo_order_test_symbol = None
             self.demo_order_test_login = None
+            self.demo_order_test_server = None
+            self.demo_order_test_trade_mode = None
             self.demo_order_test_button.configure(state="normal")
             self.start_button.configure(state="normal")
             LOGGER.exception("Could not start the one-shot demo order test.")
@@ -4803,10 +4830,15 @@ class NativeDesk:
                 parent=self.root,
             )
             return
-        if account.login is None:
+        if (
+            account.login is None
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+            or account.trade_mode is None
+        ):
             messagebox.showerror(
-                "Account login unavailable",
-                "Automation is blocked because the connected account login could not be verified.",
+                "Account identity unavailable",
+                "Automation is blocked because the connected account login, server, and mode must all be verified.",
                 parent=self.root,
             )
             return
@@ -4852,6 +4884,7 @@ class NativeDesk:
                 f"Starting on verified DEMO account {account.login}…"
             )
         self.session_account_login = account.login
+        self.session_account_server = account.server
         self.session_trade_mode = account.trade_mode
         self.stop_event.clear()
         self.start_button.configure(state="disabled")
@@ -4902,6 +4935,7 @@ class NativeDesk:
         self.forward_test_active = False
         self.live_session_approved = False
         self.session_account_login = None
+        self.session_account_server = None
         self.session_trade_mode = None
         if self.auto_after_id is not None:
             self.root.after_cancel(self.auto_after_id)
@@ -5276,6 +5310,8 @@ class NativeDesk:
                     if not self.demo_order_test_requires_close:
                         self.demo_order_test_symbol = None
                         self.demo_order_test_login = None
+                        self.demo_order_test_server = None
+                        self.demo_order_test_trade_mode = None
                     self.bot_status.set(value)
                     if value.startswith("TEST COMPLETE:"):
                         messagebox.showinfo(
@@ -5531,12 +5567,18 @@ class NativeDesk:
         if self.busy:
             return
         account = self.last_cycle.account if self.last_cycle else None
-        if account is None or account.login is None or not (
-            account.is_demo
-            or (
-                account.is_real
-                and account.login is not None
-                and self.allow_live_var.get()
+        if (
+            account is None
+            or account.login is None
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+            or account.trade_mode is None
+            or not (
+                account.is_demo
+                or (
+                    account.is_real
+                    and self.allow_live_var.get()
+                )
             )
         ):
             messagebox.showerror(
@@ -5560,12 +5602,16 @@ class NativeDesk:
         self._set_baseline_buttons("disabled")
         allow_live_orders = self.allow_live_var.get()
         expected_account_login = account.login
+        expected_account_server = account.server
+        expected_trade_mode = account.trade_mode
 
         def work() -> None:
             try:
                 message = self.coordinator.reset_overall_baseline(
                     allow_live_orders=allow_live_orders,
                     expected_account_login=expected_account_login,
+                    expected_account_server=expected_account_server,
+                    expected_trade_mode=expected_trade_mode,
                 )
                 self.events.put(("reset", message))
             except Exception as error:
@@ -5585,11 +5631,15 @@ class NativeDesk:
         if self.busy:
             return
         account = self.last_cycle.account if self.last_cycle else None
-        if account is None or account.login is None or not (
-            account.is_demo
-            or (
-                account.is_real
-                and self.allow_live_var.get()
+        if (
+            account is None
+            or account.login is None
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+            or account.trade_mode is None
+            or not (
+                account.is_demo
+                or (account.is_real and self.allow_live_var.get())
             )
         ):
             messagebox.showerror(
@@ -5614,12 +5664,16 @@ class NativeDesk:
         self._set_baseline_buttons("disabled")
         allow_live_orders = self.allow_live_var.get()
         expected_account_login = account.login
+        expected_account_server = account.server
+        expected_trade_mode = account.trade_mode
 
         def work() -> None:
             try:
                 message = self.coordinator.reset_portfolio_kill_switch(
                     allow_live_orders=allow_live_orders,
                     expected_account_login=expected_account_login,
+                    expected_account_server=expected_account_server,
+                    expected_trade_mode=expected_trade_mode,
                 )
                 self.events.put(("reset", message))
             except Exception as error:
@@ -5725,6 +5779,7 @@ class NativeDesk:
                 not self.stop_event.is_set()
                 and (
                     account.login != self.session_account_login
+                    or account.server != self.session_account_server
                     or account.trade_mode != self.session_trade_mode
                 )
             )
@@ -6198,10 +6253,13 @@ class NativeDesk:
         widget.configure(state="disabled")
 
 def main() -> None:
-    _configure_runtime_logging()
-    root = tk.Tk()
-    NativeDesk(root)
-    root.mainloop()
+    # Acquire before any UI/runtime objects can load or mutate application state.
+    # This is cooperative startup protection, not a guard for alternate launchers.
+    with acquire_native_instance_guard():
+        _configure_runtime_logging()
+        root = tk.Tk()
+        NativeDesk(root)
+        root.mainloop()
 
 
 if __name__ == "__main__":

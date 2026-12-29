@@ -1,5 +1,6 @@
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -78,15 +79,37 @@ class KillSwitchJournalBackedTests(unittest.TestCase):
 
 
 class KillSwitchResetTests(unittest.TestCase):
-    def test_reset_clears_latch_and_allows_entries(self):
+    def _reset_journal(self):
+        journal = mock.MagicMock()
+        journal.loss_streak_watermark.return_value = {
+            "account_login": 77,
+            "journal_id": "test-journal",
+            "event_id": 0,
+            "reset_at_msc": time.time_ns() // 1_000_000,
+        }
+        journal.consecutive_losses_after.return_value = 0
+        return journal
+
+    def test_reset_clears_latch_only_with_journal_fence(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "kill-switch.json"
             switch = PortfolioKillSwitch(path)
             switch.status.loss_stopped = True
             switch.save()
             self.assertTrue(switch.is_stopped())
-            switch.reset()
-            self.assertFalse(switch.is_stopped())
+            journal = self._reset_journal()
+            switch.reset(journal, 77)
+            self.assertFalse(switch.is_stopped(journal, 77))
+            self.assertTrue(switch.is_stopped())
+
+    def test_reset_without_journal_does_not_clear_latch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            switch = PortfolioKillSwitch(Path(temporary) / "kill-switch.json")
+            switch.status.loss_stopped = True
+            switch.save()
+            with self.assertRaisesRegex(RuntimeError, "requires a verified journal"):
+                switch.reset()
+            self.assertTrue(switch.is_stopped())
 
     def test_reset_persists_to_disk(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -97,10 +120,12 @@ class KillSwitchResetTests(unittest.TestCase):
             # New instance reads from disk
             switch2 = PortfolioKillSwitch(path)
             self.assertTrue(switch2.is_stopped())
-            switch2.reset()
+            journal = self._reset_journal()
+            switch2.reset(journal, 77)
             # New instance after reset
             switch3 = PortfolioKillSwitch(path)
-            self.assertFalse(switch3.is_stopped())
+            self.assertTrue(switch3.is_stopped())
+            self.assertFalse(switch3.is_stopped(journal, 77))
 
 
 if __name__ == "__main__":
