@@ -35,7 +35,7 @@ class PortfolioKillSwitchUITests(unittest.TestCase):
         desk.auto_after_id = None
         desk.busy = False
         desk.last_cycle = SimpleNamespace(
-            account=SimpleNamespace(login=77, is_demo=True, is_real=False)
+            account=SimpleNamespace(login=77, server="Practice-A", trade_mode=0, is_demo=True, is_real=False)
         )
         desk.allow_live_var = Value(False)
         desk.root = object()
@@ -56,6 +56,8 @@ class PortfolioKillSwitchUITests(unittest.TestCase):
         desk.coordinator.reset_portfolio_kill_switch.assert_called_once_with(
             allow_live_orders=False,
             expected_account_login=77,
+            expected_account_server="Practice-A",
+            expected_trade_mode=0,
         )
         desk.events.put.assert_called_once_with(
             ("reset", "Portfolio kill-switch reset.")
@@ -68,7 +70,7 @@ class PortfolioKillSwitchUITests(unittest.TestCase):
         desk.auto_after_id = None
         desk.busy = False
         desk.last_cycle = SimpleNamespace(
-            account=SimpleNamespace(login=77, is_demo=True, is_real=False)
+            account=SimpleNamespace(login=77, server="Practice-A", trade_mode=0, is_demo=True, is_real=False)
         )
         desk.allow_live_var = Value(False)
         desk.root = object()

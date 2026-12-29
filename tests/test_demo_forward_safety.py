@@ -552,7 +552,9 @@ class DefaultDenyTests(unittest.TestCase):
         # Reset performs a fresh broker-history sync and captures the journal
         # fence before re-enabling entries.
         gateway.read_demo_deals = mock.Mock(return_value=((), "Synced fixture history"))
-        coordinator.reset_portfolio_kill_switch(expected_account_login=77)
+        coordinator.reset_portfolio_kill_switch(
+            expected_account_login=77, expected_account_server="Practice-A", expected_trade_mode=0
+        )
         reports3 = coordinator.run_cycle(
             auto_demo_enabled=True,
             risk_percent=0.5,

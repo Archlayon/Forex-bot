@@ -5,6 +5,7 @@ import importlib
 import math
 import threading
 import time
+from numbers import Integral
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -20,6 +21,11 @@ MAX_TRADE_PATH_TICKS = 250_000
 MAX_TRADE_PATH_DAYS = 90
 # An unconditional stop: there is intentionally no setting or mutable toggle.
 _MT5_API_LOCK = threading.RLock()
+
+
+def _strict_integral(value: object) -> bool:
+    """Accept genuine integral values only; bool is an int subclass, but not identity."""
+    return isinstance(value, Integral) and not isinstance(value, bool)
 
 
 def automatic_submission_stop(action: str) -> str:
@@ -273,6 +279,7 @@ class DemoDeal:
     position_id: int
     order_ticket: int = 0
     account_login: int | None = None
+    account_server: str | None = None
     magic_number: int = 0
 
 
@@ -516,11 +523,8 @@ class MT5DemoGateway:
                     reason=str(getattr(deal, "reason", "")),
                     position_id=int(getattr(deal, "position_id", 0)),
                     order_ticket=int(getattr(deal, "order", 0)),
-                    account_login=(
-                        int(account.login)
-                        if getattr(account, "login", None) is not None
-                        else None
-                    ),
+                    account_login=login,
+                    account_server=server,
                     magic_number=int(getattr(deal, "magic", 0) or 0),
                 )
                 for deal in history
@@ -1427,6 +1431,7 @@ class MT5DemoGateway:
             or required_trade_mode not in {0, 2}
             or not isinstance(expected_server, str)
             or not expected_server.strip()
+            or not _strict_integral(ticket)
             or ticket <= 0
             or not symbol
         ):
@@ -1466,20 +1471,40 @@ class MT5DemoGateway:
                     else f"BLOCKED: MT5 did not return exactly one verified position for {ticket}."
                 )
             position = positions[0]
+            raw_position_ticket = getattr(position, "ticket", None)
+            raw_position_magic = getattr(position, "magic", None)
+            raw_position_type = getattr(position, "type", None)
+            if not all(_strict_integral(value) for value in (
+                raw_position_ticket, raw_position_magic, raw_position_type,
+            )):
+                return f"BLOCKED: MT5 position identity or side was not strictly integral for {ticket}; no close was sent."
+            try:
+                position_ticket = int(raw_position_ticket)
+                position_symbol = str(getattr(position, "symbol", ""))
+                position_magic = int(raw_position_magic)
+                position_type = int(raw_position_type)
+                position_volume = float(getattr(position, "volume", float("nan")))
+            except (TypeError, ValueError, OverflowError):
+                return f"BLOCKED: MT5 position data was invalid for {ticket}; no close was sent."
             if (
-                int(getattr(position, "ticket", -1)) != ticket
-                or str(getattr(position, "symbol", "")) != symbol
-                or float(getattr(position, "volume", 0) or 0) <= 0
+                position_ticket != ticket
+                or position_symbol != symbol
+                or not math.isfinite(position_volume)
+                or position_volume <= 0
             ):
-                return f"BLOCKED: MT5 position identity did not match {ticket}; no close was sent."
-            if int(getattr(position, "magic", -1)) != DESK_MAGIC:
+                return f"BLOCKED: MT5 position identity or volume was invalid for {ticket}; no close was sent."
+            if position_magic != DESK_MAGIC:
                 return f"BLOCKED: position {ticket} was not opened by this desk."
+            buy_type = int(mt5.POSITION_TYPE_BUY)
+            sell_type = int(mt5.POSITION_TYPE_SELL)
+            if position_type not in {buy_type, sell_type}:
+                return f"BLOCKED: MT5 position side was unsupported for {ticket}; no close was sent."
             original_position_identity = (
-                int(position.ticket),
-                str(position.symbol),
-                int(position.magic),
-                int(position.type),
-                float(position.volume),
+                position_ticket,
+                position_symbol,
+                position_magic,
+                position_type,
+                position_volume,
             )
             info = mt5.symbol_info(symbol)
             tick = mt5.symbol_info_tick(symbol)
@@ -1488,14 +1513,20 @@ class MT5DemoGateway:
             quote_age = _quote_age_seconds(tick, expected_server)
             if quote_age > 120 or quote_age < -30:
                 return f"Cannot close {ticket}: live MT5 quote is stale or has an invalid timestamp."
-            is_buy = int(position.type) == mt5.POSITION_TYPE_BUY
+            is_buy = position_type == buy_type
+            try:
+                close_price = float(tick.bid if is_buy else tick.ask)
+            except (TypeError, ValueError, OverflowError):
+                return f"BLOCKED: MT5 close price was invalid for {ticket}; no close was sent."
+            if not math.isfinite(close_price) or close_price <= 0:
+                return f"BLOCKED: MT5 close price was not finite and positive for {ticket}; no close was sent."
             request = {
                 "action": mt5.TRADE_ACTION_DEAL,
                 "symbol": symbol,
                 "position": ticket,
                 "volume": original_position_identity[4],
                 "type": mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY,
-                "price": float(tick.bid if is_buy else tick.ask),
+                "price": close_price,
                 "deviation": 20,
                 "magic": DESK_MAGIC,
                 "comment": "ForexDesk crossover exit",
@@ -1514,15 +1545,30 @@ class MT5DemoGateway:
             if final_positions is None or len(final_positions) != 1:
                 return f"BLOCKED: exact position {ticket} could not be reverified before close submission."
             final_position = final_positions[0]
-            final_identity = (
-                int(getattr(final_position, "ticket", -1)),
-                str(getattr(final_position, "symbol", "")),
-                int(getattr(final_position, "magic", -1)),
-                int(getattr(final_position, "type", -1)),
-                float(getattr(final_position, "volume", 0) or 0),
-            )
-            if final_identity != original_position_identity:
-                return f"BLOCKED: exact position {ticket} changed before close submission."
+            raw_final_ticket = getattr(final_position, "ticket", None)
+            raw_final_magic = getattr(final_position, "magic", None)
+            raw_final_type = getattr(final_position, "type", None)
+            if not all(_strict_integral(value) for value in (
+                raw_final_ticket, raw_final_magic, raw_final_type,
+            )):
+                return f"BLOCKED: exact position {ticket} identity or side was not strictly integral before close submission."
+            try:
+                final_identity = (
+                    int(raw_final_ticket),
+                    str(getattr(final_position, "symbol", "")),
+                    int(raw_final_magic),
+                    int(raw_final_type),
+                    float(getattr(final_position, "volume", float("nan"))),
+                )
+            except (TypeError, ValueError, OverflowError):
+                return f"BLOCKED: exact position {ticket} could not be validated before close submission."
+            if (
+                final_identity[3] not in {buy_type, sell_type}
+                or not math.isfinite(final_identity[4])
+                or final_identity[4] <= 0
+                or final_identity != original_position_identity
+            ):
+                return f"BLOCKED: exact position {ticket} changed or became invalid before close submission."
             stop = automatic_submission_stop("closing")
             if stop:
                 return stop

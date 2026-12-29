@@ -52,14 +52,16 @@ class ResetIdentityRegressionTests(unittest.TestCase):
         gateway = FakeDemoHistoryGateway([account, account])
         coordinator = make_coordinator(gateway)
 
-        result = coordinator.reset_portfolio_kill_switch(expected_account_login=77)
+        result = coordinator.reset_portfolio_kill_switch(
+            expected_account_login=77, expected_account_server="Practice-A", expected_trade_mode=0
+        )
 
         self.assertIn("reset for the verified account", result)
         self.assertEqual(gateway.history_calls, [(365, 77)])
         self.assertEqual(len(gateway.snapshot_calls), 2)
-        coordinator.journal.record_deals.assert_called_once_with(())
+        coordinator.journal.record_deals.assert_called_once_with((), account_server="Practice-A")
         coordinator.portfolio_kill_switch.reset.assert_called_once_with(
-            coordinator.journal, 77
+            coordinator.journal, 77, "Practice-A"
         )
 
     def test_empty_history_cannot_hide_account_switch_during_sync(self):
@@ -67,7 +69,11 @@ class ResetIdentityRegressionTests(unittest.TestCase):
         coordinator = make_coordinator(gateway)
 
         with self.assertRaisesRegex(RuntimeError, "account changed during deal-history sync"):
-            coordinator.reset_portfolio_kill_switch(expected_account_login=77)
+            coordinator.reset_portfolio_kill_switch(
+                expected_account_login=77,
+                expected_account_server="Practice-A",
+                expected_trade_mode=0,
+            )
 
         self.assertEqual(gateway.history_calls, [(365, 77)])
         self.assertEqual(len(gateway.snapshot_calls), 2)
@@ -81,7 +87,11 @@ class ResetIdentityRegressionTests(unittest.TestCase):
         coordinator = make_coordinator(gateway)
 
         with self.assertRaisesRegex(RuntimeError, "account changed during deal-history sync"):
-            coordinator.reset_portfolio_kill_switch(expected_account_login=77)
+            coordinator.reset_portfolio_kill_switch(
+                expected_account_login=77,
+                expected_account_server="Practice-A",
+                expected_trade_mode=0,
+            )
 
         coordinator.journal.record_deals.assert_not_called()
         coordinator.portfolio_kill_switch.reset.assert_not_called()

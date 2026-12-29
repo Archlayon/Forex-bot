@@ -20,7 +20,17 @@ class FakeGateway:
         account = self.accounts.pop(0)
         return SimpleNamespace(account=account)
 
-    def read_demo_deals(self, days=30, *, expected_account_login=None):
+    def read_demo_deals(self, days=30, *, expected_account_login=None, expected_server=None, expected_trade_mode=None):
+        self.history_calls.append((days, expected_account_login))
+        if expected_server is not None and expected_server != "Practice-A":
+            return (), "BLOCKED: server mismatch"
+        if expected_trade_mode is not None and expected_trade_mode != 0:
+            return (), "BLOCKED: mode mismatch"
+        return self.deals, self.status
+
+
+class FakeLiveGateway(FakeGateway):
+    def read_live_deals(self, days=30, *, expected_account_login, expected_server, expected_trade_mode):
         self.history_calls.append((days, expected_account_login))
         return self.deals, self.status
 
@@ -78,7 +88,9 @@ class StrictResetIdentityTests(unittest.TestCase):
                 target = coordinator(FakeGateway([invalid_account]))
                 with self.assertRaises(RuntimeError):
                     target.reset_portfolio_kill_switch(
-                        expected_account_login=expected_login
+                        expected_account_login=expected_login,
+                        expected_account_server="Practice-A",
+                        expected_trade_mode=0,
                     )
                 target.journal.record_deals.assert_not_called()
                 target.portfolio_kill_switch.reset.assert_not_called()
@@ -89,8 +101,26 @@ class StrictResetIdentityTests(unittest.TestCase):
                 target = coordinator(FakeGateway([account()]))
                 with self.assertRaises(RuntimeError):
                     target.reset_portfolio_kill_switch(
-                        expected_account_login=expected_login
+                        expected_account_login=expected_login,
+                        expected_account_server="Practice-A",
+                        expected_trade_mode=0,
                     )
+                target.journal.record_deals.assert_not_called()
+                target.portfolio_kill_switch.reset.assert_not_called()
+
+    def test_initial_expected_server_and_trade_mode_must_match_snapshot(self):
+        cases = (
+            {"expected_account_server": "Practice-B", "expected_trade_mode": 0},
+            {"expected_account_server": "Practice-A", "expected_trade_mode": 2},
+        )
+        for identity in cases:
+            with self.subTest(identity=identity):
+                target = coordinator(FakeGateway([account(), account()]))
+                with self.assertRaisesRegex(RuntimeError, "MT5 account changed"):
+                    target.reset_portfolio_kill_switch(
+                        expected_account_login=77, **identity
+                    )
+                self.assertEqual(len(target.gateway.accounts), 1)
                 target.journal.record_deals.assert_not_called()
                 target.portfolio_kill_switch.reset.assert_not_called()
 
@@ -100,9 +130,93 @@ class StrictResetIdentityTests(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(RuntimeError, "account changed during deal-history sync"):
-            target.reset_portfolio_kill_switch(expected_account_login=77)
+            target.reset_portfolio_kill_switch(
+                expected_account_login=77, expected_account_server="Practice-A", expected_trade_mode=0
+            )
 
         self.assertEqual(target.gateway.history_calls, [(365, 77)])
+        target.journal.record_deals.assert_not_called()
+        target.portfolio_kill_switch.reset.assert_not_called()
+
+    def test_kill_switch_rejects_missing_expected_server_and_mode_without_adopting_snapshot(self):
+        for missing in ("server", "mode"):
+            with self.subTest(missing=missing):
+                target = coordinator(FakeGateway([account(), account()]))
+                kwargs = {"expected_account_login": 77}
+                if missing != "server":
+                    kwargs["expected_account_server"] = "Practice-A"
+                if missing != "mode":
+                    kwargs["expected_trade_mode"] = 0
+                with self.assertRaisesRegex(RuntimeError, "expected positive login, server, and trade mode"):
+                    target.reset_portfolio_kill_switch(**kwargs)
+                self.assertEqual(target.gateway.accounts, [account(), account()])
+                target.journal.record_deals.assert_not_called()
+                target.portfolio_kill_switch.reset.assert_not_called()
+
+    def test_kill_switch_requires_actual_bool_live_authorization(self):
+        for value in ("false", "true", 0, 1, None):
+            with self.subTest(value=value):
+                target = coordinator(FakeGateway([account(), account()]))
+                with self.assertRaisesRegex(RuntimeError, "explicit boolean"):
+                    target.reset_portfolio_kill_switch(
+                        allow_live_orders=value,
+                        expected_account_login=77,
+                        expected_account_server="Practice-A",
+                        expected_trade_mode=0,
+                    )
+                target.journal.record_deals.assert_not_called()
+                target.portfolio_kill_switch.reset.assert_not_called()
+
+    def test_real_account_requires_literal_true_live_authorization(self):
+        for value in (False,):
+            with self.subTest(value=value):
+                target = coordinator(FakeGateway([account(mode=2)]))
+                with self.assertRaisesRegex(RuntimeError, "requires current live authorization"):
+                    target.reset_portfolio_kill_switch(
+                        allow_live_orders=value,
+                        expected_account_login=77,
+                        expected_account_server="Practice-A",
+                        expected_trade_mode=2,
+                    )
+                target.journal.record_deals.assert_not_called()
+                target.portfolio_kill_switch.reset.assert_not_called()
+
+    def test_literal_true_allows_verified_real_account_reset_path(self):
+        target = coordinator(FakeLiveGateway([account(mode=2), account(mode=2)]))
+        result = target.reset_portfolio_kill_switch(
+            allow_live_orders=True,
+            expected_account_login=77,
+            expected_account_server="Practice-A",
+            expected_trade_mode=2,
+        )
+        self.assertIn("reset for the verified account", result)
+        self.assertEqual(target.gateway.history_calls, [(365, 77)])
+        target.journal.record_deals.assert_called_once_with((), account_server="Practice-A")
+        target.portfolio_kill_switch.reset.assert_called_once_with(
+            target.journal, 77, "Practice-A"
+        )
+
+    def test_missing_server_on_synced_deal_rejects_reset(self):
+        deal = SimpleNamespace(account_login=77, account_server=None)
+        target = coordinator(FakeGateway([account(), account()], deals=(deal,)))
+        with self.assertRaisesRegex(RuntimeError, "must carry the verified account server"):
+            target.reset_portfolio_kill_switch(
+                expected_account_login=77,
+                expected_account_server="Practice-A",
+                expected_trade_mode=0,
+            )
+        target.journal.record_deals.assert_not_called()
+        target.portfolio_kill_switch.reset.assert_not_called()
+
+    def test_mismatched_server_on_synced_deal_rejects_reset(self):
+        deal = SimpleNamespace(account_login=77, account_server="Practice-B")
+        target = coordinator(FakeGateway([account(), account()], deals=(deal,)))
+        with self.assertRaisesRegex(RuntimeError, "must carry the verified account server"):
+            target.reset_portfolio_kill_switch(
+                expected_account_login=77,
+                expected_account_server="Practice-A",
+                expected_trade_mode=0,
+            )
         target.journal.record_deals.assert_not_called()
         target.portfolio_kill_switch.reset.assert_not_called()
 
@@ -110,13 +224,14 @@ class StrictResetIdentityTests(unittest.TestCase):
         target = coordinator(FakeGateway([account(), account()]))
 
         result = target.reset_portfolio_kill_switch(
-            allow_live_orders=False, expected_account_login=77
+            allow_live_orders=False, expected_account_login=77,
+            expected_account_server="Practice-A", expected_trade_mode=0,
         )
 
         self.assertIn("reset for the verified account", result)
         self.assertEqual(target.gateway.history_calls, [(365, 77)])
-        target.journal.record_deals.assert_called_once_with(())
-        target.portfolio_kill_switch.reset.assert_called_once_with(target.journal, 77)
+        target.journal.record_deals.assert_called_once_with((), account_server="Practice-A")
+        target.portfolio_kill_switch.reset.assert_called_once_with(target.journal, 77, "Practice-A")
 
 
 if __name__ == "__main__":

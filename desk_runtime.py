@@ -950,17 +950,29 @@ class DeskAgentCoordinator:
         expected_trade_mode: int | None = None,
     ) -> str:
         """Reset only after a fresh, identity-checked broker snapshot."""
+        if type(allow_live_orders) is not bool:
+            raise RuntimeError("Kill-switch reset requires an explicit boolean live-authorization value.")
+        if (
+            isinstance(expected_account_login, bool)
+            or not isinstance(expected_account_login, int)
+            or expected_account_login <= 0
+            or not isinstance(expected_account_server, str)
+            or not expected_account_server.strip()
+            or isinstance(expected_trade_mode, bool)
+            or not isinstance(expected_trade_mode, int)
+        ):
+            raise RuntimeError(
+                "Kill-switch reset requires the expected positive login, server, and trade mode."
+            )
         broker = self.gateway.read_snapshot(SYMBOLS)
         account = broker.account
-        if account is not None and expected_account_login == account.login:
-            if expected_account_server is None:
-                expected_account_server = account.server
-            if expected_trade_mode is None:
-                expected_trade_mode = account.trade_mode
         if (
             account is None
-            or account.login is None
+            or isinstance(account.login, bool)
+            or not isinstance(account.login, int)
             or account.login <= 0
+            or isinstance(account.trade_mode, bool)
+            or not isinstance(account.trade_mode, int)
             or not isinstance(account.server, str)
             or not account.server.strip()
         ):
@@ -977,7 +989,7 @@ class DeskAgentCoordinator:
             or account.trade_mode != expected_trade_mode
         ):
             raise RuntimeError("MT5 account changed; the kill-switch was not reset.")
-        if account.is_real and not allow_live_orders:
+        if account.is_real and allow_live_orders is not True:
             raise RuntimeError("Live-account kill-switch reset requires current live authorization.")
         if not (account.is_demo or account.is_real):
             raise RuntimeError("This MT5 account mode is not eligible for a kill-switch reset.")
@@ -1033,8 +1045,12 @@ class DeskAgentCoordinator:
             raise RuntimeError(
                 "MT5 account changed during deal-history sync; the kill-switch was not reset."
             )
-        self.journal.record_deals(deals)
-        self.portfolio_kill_switch.reset(self.journal, account.login)
+        if any(deal.account_server != account.server for deal in deals):
+            raise RuntimeError(
+                "Kill-switch reset refused: synchronized deals must carry the verified account server."
+            )
+        self.journal.record_deals(deals, account_server=account.server)
+        self.portfolio_kill_switch.reset(self.journal, account.login, account.server)
         return "Portfolio kill-switch reset for the verified account. Start automation manually when ready."
 
     @staticmethod
@@ -1365,7 +1381,9 @@ class DeskAgentCoordinator:
                     "BLOCKED: synchronized deal history does not match the connected account; "
                     "new entries halted until account history is verified."
                 )
-            journaled_deals = self.journal.record_deals(deals)
+            journaled_deals = self.journal.record_deals(
+                deals, account_server=broker.account.server
+            )
             journal_status = f"{history_status} {journaled_deals} new deal(s) journaled."
         else:
             journal_status = (
@@ -1518,7 +1536,7 @@ class DeskAgentCoordinator:
             else:
                 try:
                     loss_streak_stopped = self.portfolio_kill_switch.is_stopped(
-                        self.journal, broker.account.login
+                        self.journal, broker.account.login, broker.account.server
                     )
                     if loss_streak_stopped:
                         # is_stopped() fails closed on journal/query errors, but
@@ -1796,7 +1814,9 @@ class DeskAgentCoordinator:
                     elif lot_preview is None:
                         action = f"BLOCKED: {lot_note}"
                     elif self.portfolio_kill_switch.is_stopped(
-                        self.journal, broker.account.login if broker.account else None
+                        self.journal,
+                        broker.account.login if broker.account else None,
+                        broker.account.server if broker.account else None,
                     ):
                         action = (
                             "BLOCKED: portfolio kill switch is active "

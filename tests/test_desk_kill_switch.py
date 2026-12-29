@@ -42,7 +42,7 @@ class KillSwitchJournalBackedTests(unittest.TestCase):
             path = Path(temporary) / "kill-switch.json"
             switch = PortfolioKillSwitch(path)
             journal = self._make_journal(consecutive_losses=5, account_login=77)
-            self.assertTrue(switch.is_stopped(journal, 77))
+            self.assertTrue(switch.is_stopped(journal, 77, "Broker-A"))
             self.assertTrue(switch.status.loss_stopped)
 
     def test_journal_consecutive_losses_below_threshold_allows(self):
@@ -50,7 +50,7 @@ class KillSwitchJournalBackedTests(unittest.TestCase):
             path = Path(temporary) / "kill-switch.json"
             switch = PortfolioKillSwitch(path)
             journal = self._make_journal(consecutive_losses=2, account_login=77)
-            self.assertFalse(switch.is_stopped(journal, 77))
+            self.assertFalse(switch.is_stopped(journal, 77, "Broker-A"))
 
     def test_unreadable_journal_blocks_entries(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -58,7 +58,7 @@ class KillSwitchJournalBackedTests(unittest.TestCase):
             switch = PortfolioKillSwitch(path)
             journal = mock.MagicMock()
             journal.consecutive_losses.side_effect = sqlite3.Error("disk I/O error")
-            self.assertTrue(switch.is_stopped(journal, 77))
+            self.assertTrue(switch.is_stopped(journal, 77, "Broker-A"))
 
     def test_invalid_account_login_blocks_entries(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -68,7 +68,7 @@ class KillSwitchJournalBackedTests(unittest.TestCase):
             journal.consecutive_losses.side_effect = ValueError(
                 "A valid MT5 account login is required."
             )
-            self.assertTrue(switch.is_stopped(journal, 0))
+            self.assertTrue(switch.is_stopped(journal, 0, "Broker-A"))
 
     def test_no_journal_or_login_uses_persisted_latch_only(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -83,6 +83,7 @@ class KillSwitchResetTests(unittest.TestCase):
         journal = mock.MagicMock()
         journal.loss_streak_watermark.return_value = {
             "account_login": 77,
+            "account_server": "Broker-A",
             "journal_id": "test-journal",
             "event_id": 0,
             "reset_at_msc": time.time_ns() // 1_000_000,
@@ -98,8 +99,8 @@ class KillSwitchResetTests(unittest.TestCase):
             switch.save()
             self.assertTrue(switch.is_stopped())
             journal = self._reset_journal()
-            switch.reset(journal, 77)
-            self.assertFalse(switch.is_stopped(journal, 77))
+            switch.reset(journal, 77, "Broker-A")
+            self.assertFalse(switch.is_stopped(journal, 77, "Broker-A"))
             self.assertTrue(switch.is_stopped())
 
     def test_reset_without_journal_does_not_clear_latch(self):
@@ -121,11 +122,11 @@ class KillSwitchResetTests(unittest.TestCase):
             switch2 = PortfolioKillSwitch(path)
             self.assertTrue(switch2.is_stopped())
             journal = self._reset_journal()
-            switch2.reset(journal, 77)
+            switch2.reset(journal, 77, "Broker-A")
             # New instance after reset
             switch3 = PortfolioKillSwitch(path)
             self.assertTrue(switch3.is_stopped())
-            self.assertFalse(switch3.is_stopped(journal, 77))
+            self.assertFalse(switch3.is_stopped(journal, 77, "Broker-A"))
 
 
 if __name__ == "__main__":

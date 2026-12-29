@@ -165,6 +165,7 @@ class LossStreakStopIndependenceTests(unittest.TestCase):
     def test_valid_reset_watermark_uses_fenced_count_not_unfenced_count(self):
         watermark = {
             "account_login": 77,
+            "account_server": "Practice-A",
             "journal_id": "fixture-journal",
             "event_id": 7,
             "reset_at_msc": time.time_ns() // 1_000_000,
@@ -177,7 +178,7 @@ class LossStreakStopIndependenceTests(unittest.TestCase):
 
         self.loss_query.assert_not_called()
         self.losses_after_query.assert_called_once_with(
-            77, watermark, limit=5,
+            77, "Practice-A", watermark, limit=5,
         )
         self.assertFalse(self.coordinator.portfolio_kill_switch.status.loss_stopped)
         self._assert_fake_broker_untouched()

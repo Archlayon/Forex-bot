@@ -70,10 +70,12 @@ class PortfolioKillSwitch:
         if not isinstance(value, dict):
             return False
         account = value.get("account_login")
+        server = value.get("account_server")
         journal_id = value.get("journal_id")
         event_id = value.get("event_id")
         return (
             isinstance(account, int) and not isinstance(account, bool) and account > 0
+            and isinstance(server, str) and bool(server.strip())
             and isinstance(journal_id, str) and bool(journal_id)
             and isinstance(event_id, int) and not isinstance(event_id, bool) and event_id >= 0
             and isinstance(value.get("reset_at_msc"), int)
@@ -107,11 +109,13 @@ class PortfolioKillSwitch:
             tmp.replace(self.path)
 
     @staticmethod
-    def _capture_watermark(journal: object, account_login: int) -> dict[str, int | str]:
+    def _capture_watermark(
+        journal: object, account_login: int, account_server: str
+    ) -> dict[str, int | str]:
         capture = getattr(journal, "loss_streak_watermark", None)
         if not callable(capture):
             raise RuntimeError("Journal cannot provide a safe reset watermark; entries remain blocked.")
-        watermark = capture(account_login)
+        watermark = capture(account_login, account_server)
         if not PortfolioKillSwitch._valid_watermark(watermark):
             raise RuntimeError("Journal returned an invalid reset watermark; entries remain blocked.")
         return dict(watermark)
@@ -120,8 +124,9 @@ class PortfolioKillSwitch:
         self,
         journal: object | None = None,
         account_login: int | None = None,
+        account_server: str | None = None,
     ) -> bool:
-        """Check persisted latch and account-scoped completed-position losses."""
+        """Check persisted latch and full-identity completed-position losses."""
         if self.status.loss_stopped:
             return True
         if self.status.reset_pending:
@@ -129,14 +134,26 @@ class PortfolioKillSwitch:
             # authorize entries. An explicit journal-backed reset is required.
             return True
         watermark = self.status.reset_watermark
-        if watermark is not None and (journal is None or account_login is None):
+        if watermark is not None and (
+            journal is None or account_login is None or account_server is None
+        ):
             return True
-        if journal is None or account_login is None:
+        if journal is None:
             return False
+        if (
+            account_login is None or isinstance(account_login, bool)
+            or not isinstance(account_login, int) or account_login <= 0
+            or not isinstance(account_server, str) or not account_server.strip()
+        ):
+            return True
         try:
             watermark = self.status.reset_watermark
             if watermark is not None:
-                if not self._valid_watermark(watermark) or watermark["account_login"] != account_login:
+                if (
+                    not self._valid_watermark(watermark)
+                    or watermark["account_login"] != account_login
+                    or watermark["account_server"] != account_server
+                ):
                     self.status.loss_stopped = True
                     self.status.last_updated = int(time.time())
                     self.save()
@@ -145,11 +162,12 @@ class PortfolioKillSwitch:
                 if not callable(count_after):
                     return True
                 journal_losses = count_after(
-                    account_login, watermark, limit=self.status.loss_threshold
+                    account_login, account_server, watermark,
+                    limit=self.status.loss_threshold
                 )
             else:
                 journal_losses = journal.consecutive_losses(
-                    account_login, limit=self.status.loss_threshold
+                    account_login, account_server, limit=self.status.loss_threshold
                 )
         except Exception:
             # Any journal/query failure means the loss streak cannot be
@@ -188,13 +206,18 @@ class PortfolioKillSwitch:
         self,
         journal: object | None = None,
         account_login: int | None = None,
+        account_server: str | None = None,
     ) -> None:
-        """Reset only after an account-scoped journal fence is captured now."""
-        if journal is None or account_login is None:
+        """Reset only after a full-identity journal fence is captured now."""
+        if (
+            journal is None or account_login is None or isinstance(account_login, bool)
+            or not isinstance(account_login, int) or account_login <= 0
+            or not isinstance(account_server, str) or not account_server.strip()
+        ):
             raise RuntimeError(
-                "Kill-switch reset requires a verified journal and account; entries remain blocked."
+                "Kill-switch reset requires a verified journal and full account identity; entries remain blocked."
             )
-        watermark = self._capture_watermark(journal, account_login)
+        watermark = self._capture_watermark(journal, account_login, account_server)
         previous_status = replace(self.status)
         self.status.loss_stopped = False
         self.status.consecutive_losses = 0

@@ -102,7 +102,7 @@ class DeskAgentTests(unittest.TestCase):
             switch = PortfolioKillSwitch(path)
             journal = mock.MagicMock()
             journal.consecutive_losses.return_value = 5
-            self.assertTrue(switch.is_stopped(journal, 77))
+            self.assertTrue(switch.is_stopped(journal, 77, "Broker-A"))
             self.assertTrue(switch.status.loss_stopped)
 
     def test_portfolio_kill_switch_journal_below_threshold_allows(self):
@@ -111,7 +111,7 @@ class DeskAgentTests(unittest.TestCase):
             switch = PortfolioKillSwitch(path)
             journal = mock.MagicMock()
             journal.consecutive_losses.return_value = 2
-            self.assertFalse(switch.is_stopped(journal, 77))
+            self.assertFalse(switch.is_stopped(journal, 77, "Broker-A"))
 
     def test_portfolio_kill_switch_reset_clears_latch(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -123,13 +123,14 @@ class DeskAgentTests(unittest.TestCase):
             journal = mock.MagicMock()
             journal.loss_streak_watermark.return_value = {
                 "account_login": 77,
+                "account_server": "Broker-A",
                 "journal_id": "unit-test-journal",
                 "event_id": 0,
                 "reset_at_msc": time.time_ns() // 1_000_000,
             }
             journal.consecutive_losses_after.return_value = 0
-            switch.reset(journal, 77)
-            self.assertFalse(switch.is_stopped(journal, 77))
+            switch.reset(journal, 77, "Broker-A")
+            self.assertFalse(switch.is_stopped(journal, 77, "Broker-A"))
             self.assertTrue(switch.is_stopped())
 
     def test_pair_agent_waits_for_enough_completed_candles(self):
@@ -1472,7 +1473,11 @@ class DeskAgentTests(unittest.TestCase):
             self.assertIn("5 consecutive losses >= threshold 5", loss_paused.reports[0].action)
             self.assertIn("kill switch is active", loss_paused.reports[0].action.lower())
             gateway.read_demo_deals = mock.Mock(return_value=((), "Synced fixture history"))
-            coordinator.reset_portfolio_kill_switch(expected_account_login=77)
+            coordinator.reset_portfolio_kill_switch(
+                expected_account_login=77,
+                expected_account_server="Practice-A",
+                expected_trade_mode=0,
+            )
 
             normal = coordinator.run_cycle(
                 auto_demo_enabled=True,

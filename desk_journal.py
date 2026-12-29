@@ -157,7 +157,8 @@ class DemoTradeJournal:
                         details TEXT NOT NULL,
                         order_ticket INTEGER,
                         position_id INTEGER,
-                        account_login INTEGER
+                        account_login INTEGER,
+                        account_server TEXT
                     )
                     """
                 )
@@ -182,6 +183,12 @@ class DemoTradeJournal:
                 if "account_login" not in columns:
                     connection.execute(
                         "ALTER TABLE journal_events ADD COLUMN account_login INTEGER"
+                    )
+                if "account_server" not in columns:
+                    # Historical rows are deliberately left NULL: a login-only
+                    # record cannot be safely assigned to a broker server.
+                    connection.execute(
+                        "ALTER TABLE journal_events ADD COLUMN account_server TEXT"
                     )
                 unique_ticket_index = False
                 for index_row in connection.execute(
@@ -218,7 +225,8 @@ class DemoTradeJournal:
                             details TEXT NOT NULL,
                             order_ticket INTEGER,
                             position_id INTEGER,
-                            account_login INTEGER
+                            account_login INTEGER,
+                            account_server TEXT
                         )
                         """
                     )
@@ -227,10 +235,10 @@ class DemoTradeJournal:
                         INSERT INTO journal_events_rebuild
                             (id, timestamp, timestamp_msc, kind, symbol, side, ticket, price, volume,
                              pnl, signal, challenge, action, details, order_ticket,
-                             position_id, account_login)
+                             position_id, account_login, account_server)
                         SELECT id, timestamp, timestamp_msc, kind, symbol, side, ticket, price, volume,
                                pnl, signal, challenge, action, details, order_ticket,
-                               position_id, account_login
+                               position_id, account_login, account_server
                         FROM journal_events
                         """
                     )
@@ -263,11 +271,15 @@ class DemoTradeJournal:
                     WHERE kind = 'deal' AND account_login IS NULL
                     """
                 )
+                # Login-only uniqueness merges tickets from distinct broker
+                # servers. Retire it and scope deal deduplication by full identity.
+                connection.execute("DROP INDEX IF EXISTS journal_events_account_ticket")
                 connection.execute(
                     """
-                    CREATE UNIQUE INDEX IF NOT EXISTS journal_events_account_ticket
-                    ON journal_events(account_login, ticket)
+                    CREATE UNIQUE INDEX IF NOT EXISTS journal_events_account_server_ticket
+                    ON journal_events(account_login, account_server, ticket)
                     WHERE kind = 'deal' AND ticket IS NOT NULL
+                      AND account_login IS NOT NULL AND account_server IS NOT NULL
                     """
                 )
                 connection.execute(
@@ -430,18 +442,36 @@ class DemoTradeJournal:
                 (timestamp, symbol, signal, reason, action, ""),
             )
 
-    def record_deals(self, deals: Sequence[DemoDeal]) -> int:
+    def record_deals(
+        self, deals: Sequence[DemoDeal], *, account_server: str | None = None
+    ) -> int:
+        """Persist deals with verified server identity when available.
+
+        Serverless legacy/test rows remain explicitly unknown and are never
+        assigned to an active server by inference.
+        """
         self._require_write_mode()
+        if account_server is not None and (
+            not isinstance(account_server, str) or not account_server.strip()
+        ):
+            raise ValueError("A non-empty MT5 account server is required.")
         inserted = 0
         with self._connect() as connection:
             for deal in deals:
+                server = account_server if account_server is not None else deal.account_server
+                if server is not None and (
+                    not isinstance(server, str) or not server.strip()
+                ):
+                    raise ValueError("A non-empty MT5 account server is required.")
+                if account_server is not None and deal.account_server not in (None, account_server):
+                    raise ValueError("Deal server does not match the verified account server.")
                 cursor = connection.execute(
                     """
                     INSERT OR IGNORE INTO journal_events
                         (timestamp, timestamp_msc, kind, symbol, side, ticket, price, volume, pnl,
                          signal, challenge, action, details, order_ticket, position_id,
-                         account_login)
-                    VALUES (?, ?, 'deal', ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?)
+                         account_login, account_server)
+                    VALUES (?, ?, 'deal', ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         deal.timestamp // 1000,
@@ -461,6 +491,7 @@ class DemoTradeJournal:
                         deal.order_ticket,
                         deal.position_id,
                         deal.account_login if deal.account_login is not None else -1,
+                        server,
                     ),
                 )
                 inserted += cursor.rowcount
@@ -1306,12 +1337,29 @@ class DemoTradeJournal:
             average_net=float(row[4]),
         )
 
-    def consecutive_losses(self, account_login: int, limit: int = 3) -> int:
-        if account_login <= 0:
+    def consecutive_losses(
+        self, account_login: int, account_server: str, limit: int = 3
+    ) -> int:
+        if isinstance(account_login, bool) or not isinstance(account_login, int) or account_login <= 0:
             raise ValueError("A valid MT5 account login is required.")
+        if not isinstance(account_server, str) or not account_server.strip():
+            raise ValueError("A verified MT5 account server is required.")
         if not 1 <= limit <= 100:
             raise ValueError("Loss-streak lookback must be between 1 and 100 positions.")
         with self._connect() as connection:
+            unknown = connection.execute(
+                """
+                SELECT 1 FROM journal_events
+                WHERE kind = 'deal' AND account_server IS NULL
+                  AND (account_login = ? OR account_login IS NULL OR account_login <= 0)
+                LIMIT 1
+                """,
+                (account_login,),
+            ).fetchone()
+            if unknown is not None:
+                raise RuntimeError(
+                    "Unscoped legacy deal history exists; account server attribution is unknown."
+                )
             rows = connection.execute(
                 """
                 WITH position_totals AS (
@@ -1331,6 +1379,7 @@ class DemoTradeJournal:
                     FROM journal_events
                     WHERE kind = 'deal'
                       AND account_login = ?
+                      AND account_server = ?
                       AND position_id IS NOT NULL
                       AND position_id > 0
                     GROUP BY position_id, symbol
@@ -1342,7 +1391,7 @@ class DemoTradeJournal:
                 ORDER BY closed_at_msc DESC, last_close_event_id DESC, position_id DESC
                 LIMIT ?
                 """,
-                (account_login, limit),
+                (account_login, account_server, limit),
             ).fetchall()
         streak = 0
         for (net_pnl,) in rows:
@@ -1351,12 +1400,25 @@ class DemoTradeJournal:
             streak += 1
         return streak
 
-    def loss_streak_watermark(self, account_login: int) -> dict[str, int | str]:
+    def loss_streak_watermark(self, account_login: int, account_server: str) -> dict[str, int | str]:
         """Return the durable journal/event fence and reset-time cutoff."""
-        if account_login <= 0:
+        if isinstance(account_login, bool) or not isinstance(account_login, int) or account_login <= 0:
             raise ValueError("A valid MT5 account login is required.")
+        if not isinstance(account_server, str) or not account_server.strip():
+            raise ValueError("A verified MT5 account server is required.")
         with self._connect() as connection:
             connection.execute("BEGIN")
+            unknown = connection.execute(
+                """SELECT 1 FROM journal_events
+                   WHERE kind = 'deal' AND account_server IS NULL
+                     AND (account_login = ? OR account_login IS NULL OR account_login <= 0)
+                   LIMIT 1""",
+                (account_login,),
+            ).fetchone()
+            if unknown is not None:
+                raise RuntimeError(
+                    "Unscoped legacy deal history exists; account server attribution is unknown."
+                )
             identity = connection.execute(
                 "SELECT value FROM journal_metadata WHERE key = 'journal_id'"
             ).fetchone()
@@ -1370,6 +1432,7 @@ class DemoTradeJournal:
             raise RuntimeError("Journal event watermark is unavailable; entries must remain blocked.")
         return {
             "account_login": account_login,
+            "account_server": account_server,
             "journal_id": identity[0],
             "event_id": maximum[0],
             "reset_at_msc": reset_at_msc,
@@ -1378,16 +1441,20 @@ class DemoTradeJournal:
     def consecutive_losses_after(
         self,
         account_login: int,
+        account_server: str,
         watermark: dict[str, int | str],
         limit: int = 3,
     ) -> int:
         """Count consecutive closed-position losses after a reset event fence."""
-        if account_login <= 0:
+        if isinstance(account_login, bool) or not isinstance(account_login, int) or account_login <= 0:
             raise ValueError("A valid MT5 account login is required.")
+        if not isinstance(account_server, str) or not account_server.strip():
+            raise ValueError("A verified MT5 account server is required.")
         if not 1 <= limit <= 100:
             raise ValueError("Loss-streak lookback must be between 1 and 100 positions.")
-        if watermark.get("account_login") != account_login:
-            raise ValueError("Loss-streak reset watermark belongs to another account.")
+        if (watermark.get("account_login") != account_login
+                or watermark.get("account_server") != account_server):
+            raise ValueError("Loss-streak reset watermark belongs to another account identity.")
         journal_id = watermark.get("journal_id")
         event_id = watermark.get("event_id")
         reset_at_msc = watermark.get("reset_at_msc")
@@ -1410,6 +1477,17 @@ class DemoTradeJournal:
                 raise RuntimeError("Trade journal changed since kill-switch reset.")
             if maximum is None or int(maximum[0]) < event_id:
                 raise RuntimeError("Trade journal was reset or truncated since kill-switch reset.")
+            unknown = connection.execute(
+                """SELECT 1 FROM journal_events
+                   WHERE kind = 'deal' AND account_server IS NULL
+                     AND (account_login = ? OR account_login IS NULL OR account_login <= 0)
+                   LIMIT 1""",
+                (account_login,),
+            ).fetchone()
+            if unknown is not None:
+                raise RuntimeError(
+                    "Unscoped deal history exists; account identity is unknown."
+                )
             boundary = connection.execute(
                 """
                 WITH position_totals AS (
@@ -1431,6 +1509,7 @@ class DemoTradeJournal:
                     FROM journal_events
                     WHERE kind = 'deal'
                       AND account_login = ?
+                      AND account_server = ?
                       AND position_id IS NOT NULL
                       AND position_id > 0
                     GROUP BY position_id, symbol
@@ -1441,7 +1520,7 @@ class DemoTradeJournal:
                 WHERE last_close_event_id > ? AND closed_at_msc = ?
                 LIMIT 1
                 """,
-                (account_login, event_id, reset_at_msc),
+                (account_login, account_server, event_id, reset_at_msc),
             ).fetchone()
             if boundary is not None:
                 raise RuntimeError(
@@ -1463,6 +1542,7 @@ class DemoTradeJournal:
                     FROM journal_events
                     WHERE kind = 'deal'
                       AND account_login = ?
+                      AND account_server = ?
                       AND position_id IS NOT NULL
                       AND position_id > 0
                     GROUP BY position_id, symbol
@@ -1472,7 +1552,7 @@ class DemoTradeJournal:
                   AND exit_volume > entry_volume + 0.00000001
                 LIMIT 1
                 """,
-                (reset_at_msc, account_login),
+                (reset_at_msc, account_login, account_server),
             ).fetchone()
             if incomplete is not None:
                 raise RuntimeError(
@@ -1484,12 +1564,13 @@ class DemoTradeJournal:
                 SELECT 1 FROM journal_events
                 WHERE kind = 'deal'
                   AND account_login = ?
+                  AND account_server = ?
                   AND action IN ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
                   AND COALESCE(timestamp_msc, timestamp * 1000) > ?
                   AND (position_id IS NULL OR position_id <= 0)
                 LIMIT 1
                 """,
-                (account_login, reset_at_msc),
+                (account_login, account_server, reset_at_msc),
             ).fetchone()
             if unassigned_exit is not None:
                 raise RuntimeError(
@@ -1517,6 +1598,7 @@ class DemoTradeJournal:
                     FROM journal_events
                     WHERE kind = 'deal'
                       AND account_login = ?
+                      AND account_server = ?
                       AND position_id IS NOT NULL
                       AND position_id > 0
                     GROUP BY position_id, symbol
@@ -1533,7 +1615,7 @@ class DemoTradeJournal:
                 HAVING COUNT(*) > 1
                 LIMIT 1
                 """,
-                (account_login, event_id, reset_at_msc),
+                (account_login, account_server, event_id, reset_at_msc),
             ).fetchone()
             if ambiguous_order is not None:
                 raise RuntimeError(
@@ -1559,6 +1641,7 @@ class DemoTradeJournal:
                     FROM journal_events
                     WHERE kind = 'deal'
                       AND account_login = ?
+                      AND account_server = ?
                       AND position_id IS NOT NULL
                       AND position_id > 0
                     GROUP BY position_id, symbol
@@ -1572,7 +1655,7 @@ class DemoTradeJournal:
                 ORDER BY closed_at_msc DESC, last_close_event_id DESC, position_id DESC
                 LIMIT ?
                 """,
-                (account_login, event_id, reset_at_msc, limit),
+                (account_login, account_server, event_id, reset_at_msc, limit),
             ).fetchall()
         streak = 0
         for (net_pnl,) in rows:
