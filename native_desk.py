@@ -81,6 +81,33 @@ LOGGER = logging.getLogger(__name__)
 RUNTIME_LOG_PATH = APP_DATA_DIRECTORY.parent / "logs" / "native_desk_runtime.log"
 
 
+def _fresh_demo_snapshot_matches(snapshot: object, expected_account: object) -> bool:
+    """Require a just-read snapshot to confirm the cached DEMO identity."""
+    actual = getattr(snapshot, "account", None)
+    expected_login = getattr(expected_account, "login", None)
+    expected_server = getattr(expected_account, "server", None)
+    expected_mode = getattr(expected_account, "trade_mode", None)
+    actual_login = getattr(actual, "login", None)
+    actual_server = getattr(actual, "server", None)
+    actual_mode = getattr(actual, "trade_mode", None)
+    return (
+        type(expected_login) is int
+        and expected_login > 0
+        and type(expected_mode) is int
+        and isinstance(expected_server, str)
+        and bool(expected_server.strip())
+        and type(actual_login) is int
+        and actual_login > 0
+        and type(actual_mode) is int
+        and getattr(actual, "is_demo", None) is True
+        and isinstance(actual_server, str)
+        and bool(actual_server.strip())
+        and actual_login == expected_login
+        and actual_server.strip() == expected_server.strip()
+        and actual_mode == expected_mode
+    )
+
+
 def _configure_runtime_logging() -> None:
     if any(isinstance(handler, RotatingFileHandler) for handler in LOGGER.handlers):
         return
@@ -243,7 +270,7 @@ class NativeDesk:
         self.forward_test_active = False
         self.forward_test_started_at: int | None = None
         self.forward_test_status = tk.StringVar(
-            value="Stopped. Forward testing is available on a verified MT5 demo account only."
+            value="Stopped. Read-only forward monitoring is available; the unconditional safety stop blocks all automatic orders."
         )
         self.market_tracker_snapshot: MarketTrackerSnapshot | None = None
         self.market_tracker_status = tk.StringVar(
@@ -2730,8 +2757,8 @@ class NativeDesk:
         account = self.last_cycle.account
         if self.forward_test_active:
             self.forward_test_status.set(
-                f"Active on verified DEMO account {account.login}; "
-                f"last broker sync: {datetime.now(timezone.utc):%H:%M:%S} UTC."
+                f"Monitoring session active; last-cycle account {account.login} @ {account.server} (cached identity). "
+                f"last broker sync: {datetime.now(timezone.utc):%H:%M:%S} UTC. Automatic orders remain disabled by the source safety stop."
             )
         for report in self.last_cycle.reports:
             for position in report.snapshot.positions:
@@ -2755,7 +2782,7 @@ class NativeDesk:
             or not account.server.strip()
         ):
             self.forward_test_status.set(
-                "Could not load forward-test journal: verified MT5 login/server unavailable."
+                "Could not load forward-test journal: complete login/server unavailable in the last-cycle account record."
             )
             return
         try:
@@ -3489,10 +3516,54 @@ class NativeDesk:
         threading.Thread(target=work, name="desk-llm-trader-decision", daemon=True).start()
 
     def review_learning_memory(self) -> None:
-        self.learning_llm_review_status.set(
-            "Unavailable: local reflections are keyed by login only, not server; "
-            "no trade data was sent to the local model."
-        )
+        if self.learning_review_busy:
+            return
+        cycle = self.last_cycle
+        account = getattr(cycle, "account", None)
+        login = getattr(account, "login", None)
+        server = getattr(account, "server", None)
+        if (isinstance(login, bool) or not isinstance(login, int) or login <= 0
+                or not isinstance(server, str) or not server.strip()):
+            self.learning_llm_review_status.set(
+                "Unavailable: no complete login/server identity in the last cycle; no trade data was sent."
+            )
+            return
+        self.learning_review_busy = True
+        self._mark_background_task_started("learning_review", "Account-scoped trade review")
+        self.learning_llm_review_status.set("Loading reflections for the last-cycle account identity…")
+
+        def work() -> None:
+            try:
+                reflections = self.coordinator.journal.recent_trade_reflections(
+                    limit=20, account_login=login, account_server=server.strip()
+                )
+                if not reflections:
+                    result = "No server-scoped completed-trade reflections are available for this account."
+                else:
+                    reviewer = getattr(self.coordinator, "local_llm_reviewer", None)
+                    if reviewer is None:
+                        raise RuntimeError("Local trade-learning reviewer is unavailable.")
+                    evidence = [{
+                        "symbol": row.symbol, "side": row.side, "strategy": row.strategy_id,
+                        "session": row.session, "regime": row.market_regime,
+                        "high_impact_event": row.high_impact_event,
+                        "net_r": row.actual_net_r,
+                    } for row in reflections]
+                    advisory = reviewer.review({"completed_trade_reflections": evidence}, purpose="trade_learning")
+                    result = advisory.summary or advisory.status
+                    if advisory.cautions:
+                        result += "\nCautions: " + "; ".join(advisory.cautions)
+                    result += "\nShadow-only review; no strategy or order control changed."
+                self.events.put(("llm_learning_review", result))
+            except Exception as error:
+                self.events.put(("llm_learning_review_error", error))
+
+        try:
+            threading.Thread(target=work, name="desk-llm-learning-review", daemon=True).start()
+        except RuntimeError as error:
+            self.learning_review_busy = False
+            self._mark_background_task_finished("learning_review", error)
+            self.learning_llm_review_status.set(f"Trade review could not start: {error}")
 
     def _on_live_authorization_change(self) -> None:
         if self.allow_live_var.get():
@@ -4743,14 +4814,29 @@ class NativeDesk:
             messagebox.showerror("Invalid risk settings", str(error), parent=self.root)
             return
         account = self.last_cycle.account
-        if demo_forward_test and not account.is_demo:
-            messagebox.showerror(
-                "Demo account required",
-                "Forward testing is disabled unless MT5 confirms a demo account. "
-                "No live orders were started.",
-                parent=self.root,
-            )
-            return
+        if demo_forward_test:
+            try:
+                fresh_snapshot = self.coordinator.gateway.read_snapshot(SYMBOLS)
+            except Exception as error:
+                fresh_snapshot = None
+                fresh_error = f" Fresh account verification failed ({type(error).__name__})."
+            else:
+                fresh_error = ""
+            if not _fresh_demo_snapshot_matches(fresh_snapshot, account):
+                self.forward_test_active = False
+                self.forward_test_started_at = None
+                self.forward_test_status.set(
+                    "Monitor blocked: a fresh broker snapshot must confirm the exact last-cycle "
+                    "login/server and DEMO mode before monitoring starts."
+                    + fresh_error
+                )
+                messagebox.showerror(
+                    "Fresh demo verification required",
+                    "The current broker snapshot does not verify the same DEMO login and server "
+                    "as the last cycle. No monitor was started.",
+                    parent=self.root,
+                )
+                return
         if not (account.is_demo or account.is_real):
             messagebox.showerror(
                 "Account not supported",
@@ -4759,10 +4845,11 @@ class NativeDesk:
             )
             return
         if (
-            account.login is None
+            type(account.login) is not int
+            or account.login <= 0
             or not isinstance(account.server, str)
             or not account.server.strip()
-            or account.trade_mode is None
+            or type(account.trade_mode) is not int
         ):
             messagebox.showerror(
                 "Account identity unavailable",
@@ -4781,8 +4868,9 @@ class NativeDesk:
             return
         confirmation = (
             (
-                "This forward test will use the verified MT5 DEMO account only. "
-                "The existing strategy can submit demo BUY/SELL orders, with ATR stops, "
+                "This starts read-only monitoring against the captured MT5 DEMO account. "
+                "The unconditional source-code safety stop blocks all automatic orders. "
+                "The existing strategy would otherwise use ATR stops, "
                 "configured risk limits, and the three-position cap. "
                 "It will not run on a live account. Start the demo forward test?"
             )
@@ -4809,7 +4897,7 @@ class NativeDesk:
         if demo_forward_test:
             self.forward_test_started_at = int(datetime.now(timezone.utc).timestamp())
             self.forward_test_status.set(
-                f"Starting on verified DEMO account {account.login}…"
+                f"Starting read-only monitor; last-cycle identity {account.login} @ {account.server}. Automatic orders remain disabled by the source safety stop."
             )
         self.session_account_login = account.login
         self.session_account_server = account.server
@@ -6155,13 +6243,26 @@ class NativeDesk:
             self._mark_background_task_finished("backtest", error)
 
     def _open_journal(self) -> None:
+        account = getattr(self.last_cycle, "account", None)
+        login = getattr(account, "login", None)
+        server = getattr(account, "server", None)
+        if (isinstance(login, bool) or not isinstance(login, int) or login <= 0
+                or not isinstance(server, str) or not server.strip()):
+            messagebox.showwarning(
+                "Journal unavailable",
+                "No account-and-server identity is available from the last cycle. Unscoped journal rows are hidden.",
+                parent=self.root,
+            )
+            return
         try:
-            entries = self.coordinator.journal.recent(300)
+            entries = self.coordinator.journal.recent_deals_for_account(
+                account_login=login, account_server=server.strip(), since_timestamp=0, limit=300
+            )
         except Exception as error:
             messagebox.showerror("Journal unavailable", str(error), parent=self.root)
             return
         dialog = tk.Toplevel(self.root)
-        dialog.title("Persistent trade journal")
+        dialog.title(f"Scoped closed-deal journal · last-cycle account {login} @ {server.strip()}")
         dialog.geometry("900x550")
         text = self._text_area(dialog)
         text.tag_configure("pnl_positive", foreground=COLORS["green"])
@@ -6172,28 +6273,17 @@ class NativeDesk:
             stamp = datetime.fromtimestamp(entry.timestamp, timezone.utc).strftime(
                 "%Y-%m-%d %H:%M:%S UTC"
             )
-            if entry.kind == "deal":
-                volume = f"{entry.volume:g}" if entry.volume is not None else "N/A"
-                price = f"{entry.price:g}" if entry.price is not None else "N/A"
-                pnl = f"{entry.pnl:+.2f}" if entry.pnl is not None else "N/A"
-                text.insert(
-                    "end",
-                    f"{stamp} · MT5 DEAL · {entry.symbol} · {entry.side} · "
-                    f"{volume} lot · {price} · net ",
-                )
-                if entry.pnl is None:
-                    text.insert("end", pnl)
-                else:
-                    text.insert("end", pnl, pnl_tag(entry.pnl))
-                text.insert("end", f" · {entry.action}\n{entry.details}\n\n")
+            volume = f"{entry.volume:g}" if entry.volume is not None else "N/A"
+            price = f"{entry.price:g}" if entry.price is not None else "N/A"
+            pnl = f"{entry.pnl:+.2f}" if entry.pnl is not None else "N/A"
+            text.insert("end", f"{stamp} · SCOPED MT5 DEAL · {entry.symbol} · {entry.side} · {volume} lot · {price} · net ")
+            if entry.pnl is None:
+                text.insert("end", pnl)
             else:
-                text.insert(
-                    "end",
-                    f"{stamp} · DECISION · {entry.symbol} · {entry.signal} · "
-                    f"{entry.challenge} · {entry.action}\n{entry.details}\n\n",
-                )
+                text.insert("end", pnl, pnl_tag(entry.pnl))
+            text.insert("end", f" · {entry.action}\n{entry.details}\n\n")
         if not entries:
-            text.insert("end", "No trades or signal decisions have been recorded yet.")
+            text.insert("end", f"No closed deals saved for login {login} on {server.strip()}.\n")
         text.configure(state="disabled")
 
     def _show_validation_report(self, report: str) -> None:

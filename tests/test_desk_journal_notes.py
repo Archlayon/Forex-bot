@@ -42,30 +42,55 @@ class DailyJournalTests(unittest.TestCase):
                 (
                     DemoDeal(
                         1, timestamp_ms("2026-11-02T03:00:00"), "EURUSD", "BUY",
-                        "IN", 0.1, 1.1, 0, 0, 0, 0, "EXPERT", 10, 11, 99,
+                        "IN", 0.1, 1.1, 0, 0, 0, 0, "EXPERT", 10, 11, 99, "Broker-Demo",
                     ),
                     DemoDeal(
                         2, timestamp_ms("2026-11-02T18:00:00"), "EURUSD", "SELL",
-                        "OUT", 0.1, 1.11, 12, -1, 0, 0, "TP", 10, 12, 99,
+                        "OUT", 0.1, 1.11, 12, -1, 0, 0, "TP", 10, 12, 99, "Broker-Demo",
                     ),
                     DemoDeal(
                         3, timestamp_ms("2026-11-03T00:00:00"), "GBPUSD", "SELL",
-                        "OUT", 0.1, 1.2, -4, 0, 0, 0, "SL", 20, 13, 99,
+                        "OUT", 0.1, 1.2, -4, 0, 0, 0, "SL", 20, 13, 99, "Broker-Demo",
                     ),
                     DemoDeal(
                         4, timestamp_ms("2026-12-01T00:00:00"), "GBPUSD", "SELL",
-                        "OUT", 0.1, 1.2, 100, 0, 0, 0, "TP", 30, 14, 99,
+                        "OUT", 0.1, 1.2, 100, 0, 0, 0, "TP", 30, 14, 99, "Broker-Demo",
+                    ),
+                    DemoDeal(
+                        5, timestamp_ms("2026-11-02T19:00:00"), "USDJPY", "SELL",
+                        "OUT", 0.1, 1.2, 900, 0, 0, 0, "TP", 40, 15, 99, "Broker-Other",
                     ),
                 )
             )
 
-            self.assertEqual(journal.daily_pnl_for_month(2026, 11), {2: 11.0, 3: -4.0})
+            self.assertEqual(
+                journal.daily_pnl_for_month(
+                    2026, 11, account_login=99, account_server="Broker-Demo"
+                ),
+                {2: 11.0, 3: -4.0},
+            )
+
+    def test_scoped_calendar_and_recent_reports_require_login_and_server(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            journal = DemoTradeJournal(Path(temporary) / "journal.sqlite3")
+            with self.assertRaises(TypeError):
+                journal.daily_pnl_for_month(2026, 11)
+            with self.assertRaises(TypeError):
+                journal.daily_pnl_for_month(2026, 11, account_login=99)
+            with self.assertRaises(TypeError):
+                journal.daily_pnl_for_month(2026, 11, account_server="Broker-Demo")
+            with self.assertRaises(TypeError):
+                journal.recent_deals_for_account(99)
+            with self.assertRaises(TypeError):
+                journal.recent_deals_for_account(account_server="Broker-Demo")
 
     def test_month_pnl_rejects_invalid_month(self):
         with tempfile.TemporaryDirectory() as temporary:
             journal = DemoTradeJournal(Path(temporary) / "journal.sqlite3")
             with self.assertRaises(ValueError):
-                journal.daily_pnl_for_month(2026, 13)
+                journal.daily_pnl_for_month(
+                    2026, 13, account_login=99, account_server="Broker-Demo"
+                )
 
     def test_recent_deals_filter_by_account_and_start_time(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -74,21 +99,26 @@ class DailyJournalTests(unittest.TestCase):
                 (
                     DemoDeal(
                         1, timestamp_ms("2026-11-02T03:00:00"), "EURUSD", "BUY",
-                        "IN", 0.1, 1.1, 0, 0, 0, 0, "EXPERT", 10, 11, 99,
+                        "IN", 0.1, 1.1, 0, 0, 0, 0, "EXPERT", 10, 11, 99, "Broker-Demo",
                     ),
                     DemoDeal(
                         2, timestamp_ms("2026-11-03T03:00:00"), "EURUSD", "SELL",
-                        "OUT", 0.1, 1.11, 12, 0, 0, 0, "TP", 10, 12, 99,
+                        "OUT", 0.1, 1.11, 12, 0, 0, 0, "TP", 10, 12, 99, "Broker-Demo",
                     ),
                     DemoDeal(
                         3, timestamp_ms("2026-11-03T03:00:00"), "GBPUSD", "SELL",
-                        "OUT", 0.1, 1.2, 20, 0, 0, 0, "TP", 20, 13, 100,
+                        "OUT", 0.1, 1.2, 20, 0, 0, 0, "TP", 20, 13, 100, "Broker-Demo",
+                    ),
+                    DemoDeal(
+                        4, timestamp_ms("2026-11-03T03:00:00"), "USDJPY", "SELL",
+                        "OUT", 0.1, 1.2, 900, 0, 0, 0, "TP", 30, 14, 99, "Broker-Other",
                     ),
                 )
             )
 
             recent = journal.recent_deals_for_account(
-                99,
+                account_login=99,
+                account_server="Broker-Demo",
                 since_timestamp=int(
                     datetime(2026, 11, 3, tzinfo=timezone.utc).timestamp()
                 ),

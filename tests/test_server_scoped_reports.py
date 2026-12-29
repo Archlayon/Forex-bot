@@ -64,11 +64,21 @@ def test_reports_refuse_missing_or_malformed_scope(tmp_path):
                 method(*args, **scope)
 
 
-def test_unscoped_sidecars_are_unavailable(tmp_path):
+def test_sidecars_require_scope_and_keep_servers_separate(tmp_path):
     journal = populated(tmp_path)
-    with pytest.raises(RuntimeError, match='disabled'):
-        journal.reflect_completed_trades(account_login=77, account_server='A')
-    with pytest.raises(RuntimeError, match='disabled'):
-        journal.pending_path_reviews(account_login=77, account_server='A')
-    with pytest.raises(RuntimeError, match='disabled'):
-        journal.recent_trade_reflections(account_login=77, account_server='A')
+    for server, label in [('A', 'alpha'), ('B', 'beta')]:
+        journal.record_trade_context(
+            account_login=77, account_server=server, order_ticket=100,
+            symbol='EURUSD', side='BUY', context={'rationale': label},
+            timestamp=1800000000,
+        )
+    a = journal.learning_report(account_login=77, account_server='A')
+    b = journal.learning_report(account_login=77, account_server='B')
+    assert 'alpha' in a.recent_trades[0].decision_context
+    assert 'beta' not in a.recent_trades[0].decision_context
+    assert 'beta' in b.recent_trades[0].decision_context
+    assert 'alpha' not in b.recent_trades[0].decision_context
+    for method in (journal.reflect_completed_trades, journal.pending_path_reviews,
+                   journal.recent_trade_reflections):
+        with pytest.raises(TypeError):
+            method(account_login=77)

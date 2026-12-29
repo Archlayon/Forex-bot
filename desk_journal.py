@@ -63,6 +63,7 @@ class CompletedTradeReview:
     mfe_time_seconds: int | None = None
     mae_time_seconds: int | None = None
     alternatives_json: str = "[]"
+    account_server: str = ""
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ class TradePathCandidate:
     stop_distance: float | None
     net_pnl: float
     risk_cash: float | None
+    account_server: str = ""
 
 
 @dataclass(frozen=True)
@@ -115,6 +117,7 @@ class TradeReflection:
     actual_net_r: float | None
     closed_at: int
     reflection: str
+    account_server: str = ""
 
 
 @dataclass(frozen=True)
@@ -344,6 +347,70 @@ class DemoTradeJournal:
                 )
                 connection.execute(
                     """
+                    CREATE TABLE IF NOT EXISTS trade_contexts_v2 (
+                        account_login INTEGER NOT NULL,
+                        account_server TEXT NOT NULL,
+                        order_ticket INTEGER NOT NULL,
+                        symbol TEXT NOT NULL,
+                        side TEXT NOT NULL,
+                        timestamp INTEGER NOT NULL,
+                        context_json TEXT NOT NULL,
+                        PRIMARY KEY (account_login, account_server, order_ticket)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS trade_path_reviews_v2 (
+                        account_login INTEGER NOT NULL,
+                        account_server TEXT NOT NULL,
+                        position_id INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        tick_count INTEGER NOT NULL,
+                        mfe_r REAL,
+                        mae_r REAL,
+                        mfe_time_seconds INTEGER,
+                        mae_time_seconds INTEGER,
+                        actual_net_r REAL,
+                        alternatives_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (account_login, account_server, position_id)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS trade_reflections_v2 (
+                        account_login INTEGER NOT NULL,
+                        account_server TEXT NOT NULL,
+                        position_id INTEGER NOT NULL,
+                        symbol TEXT NOT NULL,
+                        side TEXT NOT NULL,
+                        strategy_id TEXT NOT NULL,
+                        strategy_version TEXT NOT NULL,
+                        session TEXT NOT NULL,
+                        market_regime TEXT NOT NULL,
+                        high_impact_event INTEGER NOT NULL,
+                        net_pnl REAL NOT NULL,
+                        actual_net_r REAL,
+                        closed_at INTEGER NOT NULL,
+                        reflection TEXT NOT NULL,
+                        PRIMARY KEY (account_login, account_server, position_id)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS trade_reflections_v2_memory_lookup
+                    ON trade_reflections_v2(
+                        account_login, account_server, symbol, strategy_id, side,
+                        market_regime, session, high_impact_event, closed_at DESC
+                    )
+                    """
+                )
+                connection.execute(
+                    """
                     CREATE TABLE IF NOT EXISTS daily_journal_notes (
                         journal_date TEXT PRIMARY KEY,
                         note TEXT NOT NULL,
@@ -410,6 +477,13 @@ class DemoTradeJournal:
             raise ValueError("A positive verified MT5 account login is required.")
         if not isinstance(account_server, str) or not account_server.strip():
             raise ValueError("A non-empty verified MT5 account server is required.")
+
+    @staticmethod
+    def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (name,),
+        ).fetchone() is not None
 
     def record_decision(
         self,
@@ -542,37 +616,32 @@ class DemoTradeJournal:
         timestamp: int | None = None,
     ) -> None:
         self._validate_account_identity(account_login, account_server)
-        raise RuntimeError(
-            "Trade-context storage is disabled until its schema is server-scoped."
-        )
         self._require_write_mode()
-        if account_login <= 0:
-            raise ValueError("A valid MT5 account login is required for trade context.")
-        if order_ticket <= 0:
+        if isinstance(order_ticket, bool) or not isinstance(order_ticket, int) or order_ticket <= 0:
             raise ValueError("A valid MT5 entry order ticket is required.")
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError("Trade context requires a symbol.")
         if side not in {"BUY", "SELL"}:
             raise ValueError("Trade context side must be BUY or SELL.")
-        context_json = json.dumps(context, ensure_ascii=False, sort_keys=True)
+        if not isinstance(context, dict):
+            raise ValueError("Trade context must be a JSON-compatible object.")
+        context_json = json.dumps(context, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        if timestamp is not None and (isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0):
+            raise ValueError("Trade context timestamp must be a non-negative integer.")
         with self._connect() as connection:
             connection.execute(
                 """
-                INSERT INTO trade_contexts
-                    (account_login, order_ticket, symbol, side, timestamp, context_json)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(account_login, order_ticket) DO UPDATE SET
+                INSERT INTO trade_contexts_v2
+                    (account_login, account_server, order_ticket, symbol, side, timestamp, context_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_login, account_server, order_ticket) DO UPDATE SET
                     symbol = excluded.symbol,
                     side = excluded.side,
                     timestamp = excluded.timestamp,
                     context_json = excluded.context_json
                 """,
-                (
-                    account_login,
-                    order_ticket,
-                    symbol,
-                    side,
-                    int(time.time()) if timestamp is None else timestamp,
-                    context_json,
-                ),
+                (account_login, account_server, order_ticket, symbol, side,
+                 int(time.time()) if timestamp is None else timestamp, context_json),
             )
 
     def account_logins(self) -> list[tuple[int, str]]:
@@ -642,10 +711,34 @@ class DemoTradeJournal:
                 """,
                 (account_login, account_server),
             ).fetchall()
-            # These sidecar tables are keyed by login only. A matching login
-            # cannot establish which server owns the context or path metrics.
-            contexts: dict[tuple[int, int], str] = {}
-            path_reviews: dict[tuple[int, int], tuple[object, ...]] = {}
+            contexts: dict[tuple[int, str, int], str] = {}
+            path_reviews: dict[tuple[int, str, int], tuple[object, ...]] = {}
+            if self._table_exists(connection, "trade_contexts_v2"):
+                contexts = {
+                    (int(login), str(server), int(ticket)): str(context_json)
+                    for login, server, ticket, context_json in connection.execute(
+                        """
+                        SELECT account_login, account_server, order_ticket, context_json
+                        FROM trade_contexts_v2
+                        WHERE account_login = ? AND account_server = ?
+                        """,
+                        (account_login, account_server),
+                    ).fetchall()
+                }
+            if self._table_exists(connection, "trade_path_reviews_v2"):
+                path_reviews = {
+                    (int(login), str(server), int(position_id)): tuple(values)
+                    for login, server, position_id, *values in connection.execute(
+                        """
+                        SELECT account_login, account_server, position_id, status, message,
+                               tick_count, mfe_r, mae_r, mfe_time_seconds, mae_time_seconds,
+                               actual_net_r, alternatives_json
+                        FROM trade_path_reviews_v2
+                        WHERE account_login = ? AND account_server = ?
+                        """,
+                        (account_login, account_server),
+                    ).fetchall()
+                }
 
         reviews = tuple(
             CompletedTradeReview(
@@ -658,64 +751,65 @@ class DemoTradeJournal:
                 net_pnl=float(row[6] or 0),
                 exit_reasons=str(row[9] or "Exit reason unavailable"),
                 decision_context=(
-                    contexts.get((int(row[2]), int(row[10] or 0)), "")
+                    contexts.get((int(row[2]), account_server, int(row[10] or 0)), "")
                     if row[2] is not None
                     else ""
                 ),
                 actual_net_r=(
-                    path_reviews[(int(row[2]), int(row[0]))][7]
+                    path_reviews[(int(row[2]), account_server, int(row[0]))][7]
                     if row[2] is not None
-                    and (int(row[2]), int(row[0])) in path_reviews
+                    and (int(row[2]), account_server, int(row[0])) in path_reviews
                     else None
                 ),
                 path_status=(
-                    str(path_reviews[(int(row[2]), int(row[0]))][0])
+                    str(path_reviews[(int(row[2]), account_server, int(row[0]))][0])
                     if row[2] is not None
-                    and (int(row[2]), int(row[0])) in path_reviews
+                    and (int(row[2]), account_server, int(row[0])) in path_reviews
                     else "UNAVAILABLE"
                 ),
                 path_message=(
-                    str(path_reviews[(int(row[2]), int(row[0]))][1])
+                    str(path_reviews[(int(row[2]), account_server, int(row[0]))][1])
                     if row[2] is not None
-                    and (int(row[2]), int(row[0])) in path_reviews
+                    and (int(row[2]), account_server, int(row[0])) in path_reviews
                     else "Tick-path analysis is unavailable until path-review storage is server-scoped."
                 ),
                 tick_count=(
-                    int(path_reviews[(int(row[2]), int(row[0]))][2])
+                    int(path_reviews[(int(row[2]), account_server, int(row[0]))][2])
                     if row[2] is not None
-                    and (int(row[2]), int(row[0])) in path_reviews
+                    and (int(row[2]), account_server, int(row[0])) in path_reviews
                     else 0
                 ),
                 mfe_r=(
-                    path_reviews[(int(row[2]), int(row[0]))][3]
+                    path_reviews[(int(row[2]), account_server, int(row[0]))][3]
                     if row[2] is not None
-                    and (int(row[2]), int(row[0])) in path_reviews
+                    and (int(row[2]), account_server, int(row[0])) in path_reviews
                     else None
                 ),
                 mae_r=(
-                    path_reviews[(int(row[2]), int(row[0]))][4]
+                    path_reviews[(int(row[2]), account_server, int(row[0]))][4]
                     if row[2] is not None
-                    and (int(row[2]), int(row[0])) in path_reviews
+                    and (int(row[2]), account_server, int(row[0])) in path_reviews
                     else None
                 ),
                 mfe_time_seconds=(
-                    path_reviews[(int(row[2]), int(row[0]))][5]
+                    path_reviews[(int(row[2]), account_server, int(row[0]))][5]
                     if row[2] is not None
-                    and (int(row[2]), int(row[0])) in path_reviews
+                    and (int(row[2]), account_server, int(row[0])) in path_reviews
                     else None
                 ),
                 mae_time_seconds=(
-                    path_reviews[(int(row[2]), int(row[0]))][6]
+                    path_reviews[(int(row[2]), account_server, int(row[0]))][6]
                     if row[2] is not None
-                    and (int(row[2]), int(row[0])) in path_reviews
+                    and (int(row[2]), account_server, int(row[0])) in path_reviews
                     else None
                 ),
                 alternatives_json=(
-                    str(path_reviews[(int(row[2]), int(row[0]))][8])
+                    str(path_reviews[(int(row[2]), account_server, int(row[0]))][8])
                     if row[2] is not None
-                    and (int(row[2]), int(row[0])) in path_reviews
+                    and (int(row[2]), account_server, int(row[0])) in path_reviews
                     else "[]"
                 ),
+                account_server=account_server,
             )
             for row in groups
         )
@@ -761,9 +855,7 @@ class DemoTradeJournal:
         self, *, account_login: int, account_server: str
     ) -> int:
         self._validate_account_identity(account_login, account_server)
-        raise RuntimeError(
-            "Trade reflections are disabled until reflection storage is server-scoped."
-        )
+        self._require_write_mode()
         report = self.learning_report(
             limit=100, account_login=account_login, account_server=account_server
         )
@@ -772,7 +864,7 @@ class DemoTradeJournal:
             for trade in report.recent_trades:
                 try:
                     context = json.loads(trade.decision_context)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError):
                     context = {}
                 if not isinstance(context, dict):
                     context = {}
@@ -780,25 +872,13 @@ class DemoTradeJournal:
                 strategy_version = context.get("strategy_version")
                 session = context.get("session")
                 market_regime = context.get("market_regime")
-                high_impact_event = context.get("high_impact_event")
+                high_impact_event = context.get("high_impact_event") is True
                 strategy_id = strategy_id if isinstance(strategy_id, str) else ""
-                strategy_version = (
-                    strategy_version if isinstance(strategy_version, str) else ""
-                )
+                strategy_version = strategy_version if isinstance(strategy_version, str) else ""
                 session = session if isinstance(session, str) else ""
                 market_regime = market_regime if isinstance(market_regime, str) else ""
-                high_impact_event = high_impact_event is True
-                outcome = (
-                    "positive"
-                    if trade.net_pnl > 0
-                    else "negative"
-                    if trade.net_pnl < 0
-                    else "breakeven"
-                )
-                details = [
-                    f"Observed {outcome} net P/L {trade.net_pnl:+.2f}",
-                    f"exit reason: {trade.exit_reasons}",
-                ]
+                outcome = "positive" if trade.net_pnl > 0 else "negative" if trade.net_pnl < 0 else "breakeven"
+                details = [f"Observed {outcome} net P/L {trade.net_pnl:+.2f}", f"exit reason: {trade.exit_reasons}"]
                 if strategy_id:
                     details.append(f"strategy: {strategy_id}")
                 if trade.actual_net_r is not None:
@@ -808,85 +888,54 @@ class DemoTradeJournal:
                     details.append(f"entry rationale: {rationale}")
                 challenge_reasons = context.get("challenge_reasons")
                 if isinstance(challenge_reasons, (list, tuple)):
-                    notes = [
-                        item for item in challenge_reasons if isinstance(item, str) and item
-                    ]
+                    notes = [item for item in challenge_reasons if isinstance(item, str) and item]
                     if notes:
                         details.append("entry challenge notes: " + ", ".join(notes))
                 if high_impact_event:
                     event_names = context.get("relevant_high_impact_events")
-                    if isinstance(event_names, (list, tuple)):
-                        names = [
-                            item for item in event_names if isinstance(item, str) and item
-                        ]
-                        if names:
-                            details.append("relevant high-impact events: " + ", ".join(names))
-                        else:
-                            details.append("entry context included a relevant high-impact event")
-                    else:
-                        details.append("entry context included a relevant high-impact event")
+                    names = [item for item in event_names if isinstance(item, str) and item] if isinstance(event_names, (list, tuple)) else []
+                    details.append("relevant high-impact events: " + ", ".join(names) if names else "entry context included a relevant high-impact event")
                 committee = context.get("agent_committee")
                 if isinstance(committee, str) and committee:
                     details.append(f"committee review: {committee}")
                 if session or market_regime:
-                    details.append(
-                        f"market tags: session={session or 'unknown'}, "
-                        f"regime={market_regime or 'unknown'}"
-                    )
+                    details.append(f"market tags: session={session or 'unknown'}, regime={market_regime or 'unknown'}")
                 if trade.mfe_r is not None and trade.mae_r is not None:
-                    details.append(
-                        f"observed path MFE {trade.mfe_r:+.2f}R / MAE {trade.mae_r:+.2f}R"
-                    )
-                reflection = (
-                    "; ".join(details)
-                    + ". Observation only; a single trade does not establish causation."
-                )
+                    details.append(f"observed path MFE {trade.mfe_r:+.2f}R / MAE {trade.mae_r:+.2f}R")
+                reflection = "; ".join(details) + ". Observation only; a single trade does not establish causation."
                 cursor = connection.execute(
                     """
-                    INSERT INTO trade_reflections
-                        (account_login, position_id, symbol, side, strategy_id,
-                         strategy_version, session, market_regime, high_impact_event,
-                         net_pnl, actual_net_r, closed_at, reflection)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(account_login, position_id) DO UPDATE SET
+                    INSERT INTO trade_reflections_v2
+                        (account_login, account_server, position_id, symbol, side, strategy_id,
+                         strategy_version, session, market_regime, high_impact_event, net_pnl,
+                         actual_net_r, closed_at, reflection)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(account_login, account_server, position_id) DO UPDATE SET
+                        symbol = excluded.symbol,
+                        side = excluded.side,
                         strategy_id = excluded.strategy_id,
                         strategy_version = excluded.strategy_version,
                         session = excluded.session,
                         market_regime = excluded.market_regime,
                         high_impact_event = excluded.high_impact_event,
                         net_pnl = excluded.net_pnl,
-                        actual_net_r = COALESCE(
-                            excluded.actual_net_r, trade_reflections.actual_net_r
-                        ),
+                        actual_net_r = COALESCE(excluded.actual_net_r, trade_reflections_v2.actual_net_r),
                         closed_at = excluded.closed_at,
                         reflection = excluded.reflection
-                    WHERE strategy_id IS NOT excluded.strategy_id
+                    WHERE symbol IS NOT excluded.symbol OR side IS NOT excluded.side
+                       OR strategy_id IS NOT excluded.strategy_id
                        OR strategy_version IS NOT excluded.strategy_version
                        OR session IS NOT excluded.session
                        OR market_regime IS NOT excluded.market_regime
                        OR high_impact_event IS NOT excluded.high_impact_event
                        OR net_pnl IS NOT excluded.net_pnl
-                       OR actual_net_r IS NOT COALESCE(
-                           excluded.actual_net_r, trade_reflections.actual_net_r
-                       )
+                       OR actual_net_r IS NOT COALESCE(excluded.actual_net_r, trade_reflections_v2.actual_net_r)
                        OR closed_at IS NOT excluded.closed_at
                        OR reflection IS NOT excluded.reflection
                     """,
-                    (
-                        account_login,
-                        trade.position_id,
-                        trade.symbol,
-                        trade.side,
-                        strategy_id,
-                        strategy_version,
-                        session,
-                        market_regime,
-                        int(high_impact_event),
-                        trade.net_pnl,
-                        trade.actual_net_r,
-                        trade.closed_at,
-                        reflection,
-                    ),
+                    (account_login, account_server, trade.position_id, trade.symbol, trade.side,
+                     strategy_id, strategy_version, session, market_regime, int(high_impact_event),
+                     trade.net_pnl, trade.actual_net_r, trade.closed_at, reflection),
                 )
                 reflected += cursor.rowcount > 0
         return reflected
@@ -906,9 +955,6 @@ class DemoTradeJournal:
         limit: int = 10,
     ) -> TradeMemoryReview:
         self._validate_account_identity(account_login, account_server)
-        raise RuntimeError(
-            "Trade-memory lookup is disabled until reflection storage is server-scoped."
-        )
         if not symbol or side not in {"BUY", "SELL"} or not strategy_id:
             raise ValueError("Memory lookup requires a symbol, strategy, and directional signal.")
         if not 1 <= limit <= 20:
@@ -916,75 +962,44 @@ class DemoTradeJournal:
         if not market_regime:
             return TradeMemoryReview()
         with self._connect() as connection:
+            if not self._table_exists(connection, "trade_reflections_v2"):
+                return TradeMemoryReview()
             rows = connection.execute(
                 """
                 SELECT actual_net_r, net_pnl, session, high_impact_event, reflection
-                FROM trade_reflections
-                WHERE account_login = ?
-                  AND symbol = ?
-                  AND side = ?
-                  AND strategy_id = ?
-                  AND strategy_version = ?
-                  AND market_regime = ?
-                ORDER BY (session = ?) DESC,
-                         (high_impact_event = ?) DESC,
-                         closed_at DESC
+                FROM trade_reflections_v2
+                WHERE account_login = ? AND account_server = ?
+                  AND symbol = ? AND side = ? AND strategy_id = ?
+                  AND strategy_version = ? AND market_regime = ?
+                ORDER BY (session = ?) DESC, (high_impact_event = ?) DESC, closed_at DESC
                 LIMIT ?
                 """,
-                (
-                    account_login,
-                    symbol,
-                    side,
-                    strategy_id,
-                    strategy_version,
-                    market_regime,
-                    session,
-                    int(high_impact_event),
-                    limit,
-                ),
+                (account_login, account_server, symbol, side, strategy_id,
+                 strategy_version, market_regime, session, int(high_impact_event), limit),
             ).fetchall()
-        scored = [
-            float(row[0])
-            for row in rows
-            if row[0] is not None and math.isfinite(float(row[0]))
-        ]
+        scored = [float(row[0]) for row in rows if row[0] is not None and math.isfinite(float(row[0]))]
         if not scored:
             if not rows:
                 return TradeMemoryReview()
-            return TradeMemoryReview(
-                similar_positions=len(rows),
-                message=(
-                    f"Found {len(rows)} similar completed setup(s), but none have "
-                    "a verified net-R result; memory remains advisory."
-                ),
-            )
+            return TradeMemoryReview(similar_positions=len(rows), message=(
+                f"Found {len(rows)} similar completed setup(s), but none have "
+                "a verified net-R result; memory remains advisory."
+            ))
         losses = sum(value < 0 for value in scored)
         wins = sum(value > 0 for value in scored)
         net_r = sum(scored)
         average_net_r = net_r / len(scored)
-        blocks_entry = (
-            len(scored) >= 5
-            and losses / len(scored) >= 0.8
-            and net_r < 0
-        )
+        blocks_entry = len(scored) >= 5 and losses / len(scored) >= 0.8 and net_r < 0
         verdict = (
             "Memory critic veto: at least five same-pair, same-strategy, same-side "
             "and same-regime outcomes show >=80% losses and negative total R."
-            if blocks_entry
-            else "Memory is advisory; the evidence threshold for a veto was not met."
+            if blocks_entry else "Memory is advisory; the evidence threshold for a veto was not met."
         )
         return TradeMemoryReview(
-            similar_positions=len(rows),
-            scored_positions=len(scored),
-            wins=wins,
-            losses=losses,
-            net_r=net_r,
-            average_net_r=average_net_r,
-            blocks_entry=blocks_entry,
-            message=(
-                f"{len(scored)} scored similar setup(s): {wins} wins / {losses} losses, "
-                f"net {net_r:+.2f}R, average {average_net_r:+.2f}R. {verdict}"
-            ),
+            similar_positions=len(rows), scored_positions=len(scored), wins=wins, losses=losses,
+            net_r=net_r, average_net_r=average_net_r, blocks_entry=blocks_entry,
+            message=(f"{len(scored)} scored similar setup(s): {wins} wins / {losses} losses, "
+                     f"net {net_r:+.2f}R, average {average_net_r:+.2f}R. {verdict}"),
         )
 
     def recent_trade_reflections(
@@ -995,38 +1010,31 @@ class DemoTradeJournal:
         account_server: str,
     ) -> tuple[TradeReflection, ...]:
         self._validate_account_identity(account_login, account_server)
-        raise RuntimeError(
-            "Trade-reflection reads are disabled until reflection storage is server-scoped."
-        )
+        if not 1 <= limit <= 100:
+            raise ValueError("Trade-reflection limit must be between 1 and 100.")
         with self._connect() as connection:
+            if not self._table_exists(connection, "trade_reflections_v2"):
+                return ()
             rows = connection.execute(
                 """
-                SELECT account_login, position_id, symbol, side, strategy_id, session,
-                       market_regime, high_impact_event, net_pnl, actual_net_r,
+                SELECT account_login, account_server, position_id, symbol, side, strategy_id,
+                       session, market_regime, high_impact_event, net_pnl, actual_net_r,
                        closed_at, reflection
-                FROM trade_reflections
-                WHERE (? IS NULL OR account_login = ?)
+                FROM trade_reflections_v2
+                WHERE account_login = ? AND account_server = ?
                 ORDER BY closed_at DESC
                 LIMIT ?
                 """,
-                (account_login, account_login, limit),
+                (account_login, account_server, limit),
             ).fetchall()
         return tuple(
             TradeReflection(
-                account_login=int(row[0]),
-                position_id=int(row[1]),
-                symbol=str(row[2]),
-                side=str(row[3]),
-                strategy_id=str(row[4]),
-                session=str(row[5]),
-                market_regime=str(row[6]),
-                high_impact_event=bool(row[7]),
-                net_pnl=float(row[8]),
-                actual_net_r=float(row[9]) if row[9] is not None else None,
-                closed_at=int(row[10]),
-                reflection=str(row[11]),
-            )
-            for row in rows
+                account_login=int(row[0]), account_server=str(row[1]), position_id=int(row[2]),
+                symbol=str(row[3]), side=str(row[4]), strategy_id=str(row[5]), session=str(row[6]),
+                market_regime=str(row[7]), high_impact_event=bool(row[8]), net_pnl=float(row[9]),
+                actual_net_r=float(row[10]) if row[10] is not None else None,
+                closed_at=int(row[11]), reflection=str(row[12]),
+            ) for row in rows
         )
 
     def pending_path_reviews(
@@ -1038,125 +1046,77 @@ class DemoTradeJournal:
         retry_after_seconds: int = 6 * 60 * 60,
     ) -> tuple[TradePathCandidate, ...]:
         self._validate_account_identity(account_login, account_server)
-        raise RuntimeError(
-            "Path-review retrieval is disabled until path-review storage is server-scoped."
-        )
         if not 1 <= limit <= 20 or retry_after_seconds < 0:
             raise ValueError("Trade-path review batch or retry interval is invalid.")
         retry_before = int(time.time()) - retry_after_seconds
         with self._connect() as connection:
+            has_reviews = self._table_exists(connection, "trade_path_reviews_v2")
+            review_filter = """AND NOT EXISTS (
+                    SELECT 1 FROM trade_path_reviews_v2 review
+                    WHERE review.account_login = p.account_login
+                      AND review.account_server = p.account_server
+                      AND review.position_id = p.position_id
+                      AND (review.status = 'COMPLETE' OR review.updated_at > ?)
+                )""" if has_reviews else ""
+            params: tuple[object, ...] = (account_login, account_server, retry_before, limit) if has_reviews else (account_login, account_server, limit)
             rows = connection.execute(
-                """
+                f"""
                 SELECT p.position_id, p.symbol,
                        MIN(CASE WHEN p.action = 'MT5 deal IN' THEN p.side END),
                        MIN(CASE WHEN p.action = 'MT5 deal IN' THEN p.timestamp_msc END),
-                       MAX(p.timestamp_msc),
-                       SUM(p.pnl),
+                       MAX(p.timestamp_msc), SUM(p.pnl),
                        SUM(CASE WHEN p.action = 'MT5 deal IN' THEN p.volume ELSE 0 END),
-                       SUM(CASE WHEN p.action IN
-                           ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
-                           THEN p.volume ELSE 0 END),
+                       SUM(CASE WHEN p.action IN ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT') THEN p.volume ELSE 0 END),
                        MIN(CASE WHEN p.action = 'MT5 deal IN' THEN p.order_ticket END),
-                       SUM(CASE WHEN p.action = 'MT5 deal IN'
-                           THEN p.price * p.volume ELSE 0 END)
-                           / NULLIF(SUM(CASE WHEN p.action = 'MT5 deal IN'
-                               THEN p.volume ELSE 0 END), 0)
+                       SUM(CASE WHEN p.action = 'MT5 deal IN' THEN p.price * p.volume ELSE 0 END)
+                           / NULLIF(SUM(CASE WHEN p.action = 'MT5 deal IN' THEN p.volume ELSE 0 END), 0)
                 FROM journal_events p
-                WHERE p.kind = 'deal' AND p.account_login = ?
-                    AND p.position_id IS NOT NULL AND p.position_id > 0
-                GROUP BY p.account_login, p.position_id, p.symbol
+                WHERE p.kind = 'deal' AND p.account_login = ? AND p.account_server = ?
+                  AND p.position_id IS NOT NULL AND p.position_id > 0
+                GROUP BY p.account_login, p.account_server, p.position_id, p.symbol
                 HAVING SUM(CASE WHEN p.action = 'MT5 deal IN' THEN p.volume ELSE 0 END) > 0
-                   AND SUM(CASE WHEN p.action IN
-                       ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
-                       THEN p.volume ELSE 0 END)
+                   AND SUM(CASE WHEN p.action IN ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT') THEN p.volume ELSE 0 END)
                        >= SUM(CASE WHEN p.action = 'MT5 deal IN' THEN p.volume ELSE 0 END) - 0.00000001
-                   AND NOT EXISTS (
-                       SELECT 1 FROM trade_path_reviews review
-                       WHERE review.account_login = p.account_login
-                         AND review.position_id = p.position_id
-                         AND (
-                             review.status = 'COMPLETE'
-                             OR review.updated_at > ?
-                         )
-                   )
-                ORDER BY MAX(p.timestamp) DESC
-                LIMIT ?
+                {review_filter}
+                ORDER BY MAX(p.timestamp) DESC LIMIT ?
                 """,
-                (account_login, retry_before, limit),
+                params,
             ).fetchall()
-            contexts = {
-                int(order_ticket): context_json
-                for order_ticket, context_json in connection.execute(
-                    """
-                    SELECT order_ticket, context_json FROM trade_contexts
-                    WHERE account_login = ?
-                    """,
-                    (account_login,),
-                ).fetchall()
-            }
-
+            contexts: dict[int, str] = {}
+            if self._table_exists(connection, "trade_contexts_v2"):
+                contexts = {
+                    int(ticket): str(context_json)
+                    for ticket, context_json in connection.execute(
+                        """SELECT order_ticket, context_json FROM trade_contexts_v2
+                           WHERE account_login = ? AND account_server = ?""",
+                        (account_login, account_server),
+                    ).fetchall()
+                }
         candidates = []
         for row in rows:
-            order_ticket = int(row[8] or 0)
-            raw_context = contexts.get(order_ticket, "")
             try:
-                context = json.loads(raw_context) if raw_context else {}
-            except json.JSONDecodeError:
+                context = json.loads(contexts.get(int(row[8] or 0), "{}"))
+            except (json.JSONDecodeError, TypeError):
+                context = {}
+            if not isinstance(context, dict):
                 context = {}
             raw_stop_distance = context.get("stop_distance")
-            stop_distance = (
-                float(raw_stop_distance)
-                if isinstance(raw_stop_distance, (int, float))
-                and not isinstance(raw_stop_distance, bool)
-                and math.isfinite(raw_stop_distance)
-                and raw_stop_distance > 0
-                else None
-            )
+            stop_distance = float(raw_stop_distance) if isinstance(raw_stop_distance, (int, float)) and not isinstance(raw_stop_distance, bool) and math.isfinite(raw_stop_distance) and raw_stop_distance > 0 else None
             entry_volume = float(row[6] or 0)
-            raw_tick_size = context.get("tick_size")
-            raw_tick_value = context.get("tick_value")
+            raw_tick_size, raw_tick_value = context.get("tick_size"), context.get("tick_value")
             risk_cash = None
-            if (
-                stop_distance is not None
-                and isinstance(raw_tick_size, (int, float))
-                and not isinstance(raw_tick_size, bool)
-                and isinstance(raw_tick_value, (int, float))
-                and not isinstance(raw_tick_value, bool)
-                and math.isfinite(raw_tick_size)
-                and math.isfinite(raw_tick_value)
-                and raw_tick_size > 0
-                and raw_tick_value > 0
-            ):
-                risk_cash = (
-                    stop_distance / raw_tick_size * raw_tick_value * entry_volume
-                )
-            if (
-                risk_cash is not None
-                and (not math.isfinite(risk_cash) or risk_cash <= 0)
-            ):
-                risk_cash = None
-            if (
-                row[1] is None
-                or row[2] not in {"BUY", "SELL"}
-                or row[3] is None
-                or row[4] is None
-                or row[9] is None
-            ):
+            if stop_distance is not None and isinstance(raw_tick_size, (int, float)) and not isinstance(raw_tick_size, bool) and isinstance(raw_tick_value, (int, float)) and not isinstance(raw_tick_value, bool) and math.isfinite(raw_tick_size) and math.isfinite(raw_tick_value) and raw_tick_size > 0 and raw_tick_value > 0:
+                risk_cash = stop_distance / raw_tick_size * raw_tick_value * entry_volume
+                if not math.isfinite(risk_cash) or risk_cash <= 0:
+                    risk_cash = None
+            if row[1] is None or row[2] not in {"BUY", "SELL"} or row[3] is None or row[4] is None or row[9] is None:
                 continue
-            candidates.append(
-                TradePathCandidate(
-                    account_login=account_login,
-                    position_id=int(row[0]),
-                    symbol=str(row[1]),
-                    side=str(row[2]),
-                    opened_at_msc=int(row[3]),
-                    closed_at_msc=int(row[4]),
-                    entry_price=float(row[9]),
-                    stop_distance=stop_distance,
-                    net_pnl=float(row[5] or 0),
-                    risk_cash=risk_cash,
-                )
-            )
+            candidates.append(TradePathCandidate(
+                account_login=account_login, account_server=account_server,
+                position_id=int(row[0]), symbol=str(row[1]), side=str(row[2]),
+                opened_at_msc=int(row[3]), closed_at_msc=int(row[4]), entry_price=float(row[9]),
+                stop_distance=stop_distance, net_pnl=float(row[5] or 0), risk_cash=risk_cash,
+            ))
         return tuple(candidates)
 
     def record_path_review(
@@ -1169,52 +1129,34 @@ class DemoTradeJournal:
         actual_net_r: float | None,
     ) -> None:
         self._validate_account_identity(account_login, account_server)
-        raise RuntimeError(
-            "Path-review storage is disabled until its schema is server-scoped."
-        )
         self._require_write_mode()
+        if isinstance(position_id, bool) or not isinstance(position_id, int) or position_id <= 0:
+            raise ValueError("A valid MT5 position ID is required.")
+        if actual_net_r is not None and (isinstance(actual_net_r, bool) or not isinstance(actual_net_r, (int, float)) or not math.isfinite(actual_net_r)):
+            raise ValueError("Actual net R must be finite or None.")
         alternatives = [
-            {
-                "name": item.name,
-                "gross_r": item.gross_r,
-                "exit_reason": item.exit_reason,
-            }
+            {"name": item.name, "gross_r": item.gross_r, "exit_reason": item.exit_reason}
             for item in metrics.alternatives
         ]
+        alternatives_json = json.dumps(alternatives, ensure_ascii=False, allow_nan=False)
         with self._connect() as connection:
             connection.execute(
                 """
-                INSERT INTO trade_path_reviews
-                    (account_login, position_id, status, message, tick_count,
-                     mfe_r, mae_r, mfe_time_seconds, mae_time_seconds,
-                     actual_net_r, alternatives_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(account_login, position_id) DO UPDATE SET
-                    status = excluded.status,
-                    message = excluded.message,
-                    tick_count = excluded.tick_count,
-                    mfe_r = excluded.mfe_r,
-                    mae_r = excluded.mae_r,
-                    mfe_time_seconds = excluded.mfe_time_seconds,
-                    mae_time_seconds = excluded.mae_time_seconds,
-                    actual_net_r = excluded.actual_net_r,
-                    alternatives_json = excluded.alternatives_json,
+                INSERT INTO trade_path_reviews_v2
+                    (account_login, account_server, position_id, status, message, tick_count,
+                     mfe_r, mae_r, mfe_time_seconds, mae_time_seconds, actual_net_r,
+                     alternatives_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_login, account_server, position_id) DO UPDATE SET
+                    status = excluded.status, message = excluded.message, tick_count = excluded.tick_count,
+                    mfe_r = excluded.mfe_r, mae_r = excluded.mae_r,
+                    mfe_time_seconds = excluded.mfe_time_seconds, mae_time_seconds = excluded.mae_time_seconds,
+                    actual_net_r = excluded.actual_net_r, alternatives_json = excluded.alternatives_json,
                     updated_at = excluded.updated_at
                 """,
-                (
-                    account_login,
-                    position_id,
-                    metrics.status,
-                    metrics.message,
-                    metrics.tick_count,
-                    metrics.mfe_r,
-                    metrics.mae_r,
-                    metrics.mfe_time_seconds,
-                    metrics.mae_time_seconds,
-                    actual_net_r,
-                    json.dumps(alternatives, ensure_ascii=False),
-                    int(time.time()),
-                ),
+                (account_login, account_server, position_id, metrics.status, metrics.message,
+                 metrics.tick_count, metrics.mfe_r, metrics.mae_r, metrics.mfe_time_seconds,
+                 metrics.mae_time_seconds, actual_net_r, alternatives_json, int(time.time())),
             )
 
     def recent(self, limit: int = 300) -> tuple[JournalEntry, ...]:
@@ -1406,6 +1348,48 @@ class DemoTradeJournal:
             average_net=float(row[4]),
         )
 
+    @staticmethod
+    def _assert_loss_history_identity_known(
+        connection: sqlite3.Connection, account_login: int, account_server: str
+    ) -> None:
+        """Fail closed if a deal may belong to this account but is not fully scoped.
+
+        Legacy rows can contain NULL, non-integer, or non-positive logins and
+        NULL/blank/non-text servers. A bad login paired with this server is
+        potentially relevant; a bad server paired with this login is too. If
+        both identity parts are invalid, the row is ambiguous for every scope.
+        Fully valid identities for other accounts/servers do not block this one.
+        """
+        unknown = connection.execute(
+            """
+            SELECT 1 FROM journal_events
+            WHERE kind = 'deal'
+              AND (
+                    (
+                        (typeof(account_login) != 'integer' OR account_login <= 0)
+                        AND (
+                            typeof(account_server) != 'text'
+                            OR length(trim(account_server)) = 0
+                            OR trim(account_server) = trim(?)
+                        )
+                    )
+                    OR (
+                        account_login = ?
+                        AND (
+                            typeof(account_server) != 'text'
+                            OR length(trim(account_server)) = 0
+                        )
+                    )
+              )
+            LIMIT 1
+            """,
+            (account_server, account_login),
+        ).fetchone()
+        if unknown is not None:
+            raise RuntimeError(
+                "Unscoped deal history has incomplete account identity; attribution is unknown and loss-streak safety is blocked."
+            )
+
     def consecutive_losses(
         self, account_login: int, account_server: str, limit: int = 3
     ) -> int:
@@ -1416,19 +1400,9 @@ class DemoTradeJournal:
         if not 1 <= limit <= 100:
             raise ValueError("Loss-streak lookback must be between 1 and 100 positions.")
         with self._connect() as connection:
-            unknown = connection.execute(
-                """
-                SELECT 1 FROM journal_events
-                WHERE kind = 'deal' AND account_server IS NULL
-                  AND (account_login = ? OR account_login IS NULL OR account_login <= 0)
-                LIMIT 1
-                """,
-                (account_login,),
-            ).fetchone()
-            if unknown is not None:
-                raise RuntimeError(
-                    "Unscoped legacy deal history exists; account server attribution is unknown."
-                )
+            self._assert_loss_history_identity_known(
+                connection, account_login, account_server
+            )
             rows = connection.execute(
                 """
                 WITH position_totals AS (
@@ -1477,17 +1451,9 @@ class DemoTradeJournal:
             raise ValueError("A verified MT5 account server is required.")
         with self._connect() as connection:
             connection.execute("BEGIN")
-            unknown = connection.execute(
-                """SELECT 1 FROM journal_events
-                   WHERE kind = 'deal' AND account_server IS NULL
-                     AND (account_login = ? OR account_login IS NULL OR account_login <= 0)
-                   LIMIT 1""",
-                (account_login,),
-            ).fetchone()
-            if unknown is not None:
-                raise RuntimeError(
-                    "Unscoped legacy deal history exists; account server attribution is unknown."
-                )
+            self._assert_loss_history_identity_known(
+                connection, account_login, account_server
+            )
             identity = connection.execute(
                 "SELECT value FROM journal_metadata WHERE key = 'journal_id'"
             ).fetchone()
@@ -1546,17 +1512,9 @@ class DemoTradeJournal:
                 raise RuntimeError("Trade journal changed since kill-switch reset.")
             if maximum is None or int(maximum[0]) < event_id:
                 raise RuntimeError("Trade journal was reset or truncated since kill-switch reset.")
-            unknown = connection.execute(
-                """SELECT 1 FROM journal_events
-                   WHERE kind = 'deal' AND account_server IS NULL
-                     AND (account_login = ? OR account_login IS NULL OR account_login <= 0)
-                   LIMIT 1""",
-                (account_login,),
-            ).fetchone()
-            if unknown is not None:
-                raise RuntimeError(
-                    "Unscoped deal history exists; account identity is unknown."
-                )
+            self._assert_loss_history_identity_known(
+                connection, account_login, account_server
+            )
             boundary = connection.execute(
                 """
                 WITH position_totals AS (

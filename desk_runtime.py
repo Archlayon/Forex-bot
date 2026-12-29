@@ -235,6 +235,29 @@ class LiveHistoryGateway(Protocol):
     ) -> tuple[tuple[DemoDeal, ...], str]: ...
 
 
+def _history_deals_match_account(account: Any, deals: Any) -> bool:
+    login = getattr(account, "login", None)
+    server = getattr(account, "server", None)
+    mode = getattr(account, "trade_mode", None)
+    if (
+        type(login) is not int
+        or login <= 0
+        or not isinstance(server, str)
+        or not server.strip()
+        or type(mode) is not int
+    ):
+        return False
+    try:
+        return all(
+            type(deal.account_login) is int
+            and deal.account_login > 0
+            and deal.account_login == login
+            for deal in deals
+        )
+    except (AttributeError, TypeError):
+        return False
+
+
 def _read_identity_bound_history(gateway: Any, method_name: str, **kwargs: Any):
     """Call modern gateways with full identity; legacy support is test-fixture only.
 
@@ -242,6 +265,16 @@ def _read_identity_bound_history(gateway: Any, method_name: str, **kwargs: Any):
     so old offline fixtures can keep their login-only signature without making
     a production history response eligible for the journal.
     """
+    login = kwargs.get("expected_account_login")
+    server = kwargs.get("expected_server")
+    mode = kwargs.get("expected_trade_mode")
+    if (
+        type(login) is not int or login <= 0
+        or not isinstance(server, str) or not server.strip()
+        or type(mode) is not int
+    ):
+        raise RuntimeError("History read requires a complete positive login, server, and trade mode.")
+    kwargs["expected_server"] = server.strip()
     method = getattr(gateway, method_name)
     signature = inspect.signature(method)
     parameters = signature.parameters
@@ -1352,22 +1385,27 @@ class DeskAgentCoordinator:
                     )
             except Exception as error:
                 deals, history_status = (), f"Deal-history sync raised {type(error).__name__}."
-            account_history_ok = broker.account.login is not None and all(
-                deal.account_login == broker.account.login for deal in deals
-            )
+            account_history_ok = _history_deals_match_account(broker.account, deals)
             # Re-check login, server, and mode after history returns.
             try:
                 history_account = self.gateway.read_snapshot(SYMBOLS).account
                 identity_unchanged = (
                     history_account is not None
+                    and type(history_account.login) is int
+                    and history_account.login > 0
+                    and isinstance(history_account.server, str)
+                    and bool(history_account.server.strip())
+                    and type(history_account.trade_mode) is int
                     and history_account.login == broker.account.login
-                    and history_account.server == broker.account.server
+                    and history_account.server.strip() == broker.account.server.strip()
                     and history_account.trade_mode == broker.account.trade_mode
                 )
             except Exception:
                 identity_unchanged = False
             account_history_ok = account_history_ok and identity_unchanged
-            history_verified = history_status.startswith("Synced") and account_history_ok
+            identity_verified = history_status.startswith("Synced") and account_history_ok
+            history_verified = identity_verified
+            history_persisted = False
             if not history_status.startswith("Synced"):
                 can_open = False
                 bot_status = (
@@ -1381,10 +1419,43 @@ class DeskAgentCoordinator:
                     "BLOCKED: synchronized deal history does not match the connected account; "
                     "new entries halted until account history is verified."
                 )
-            journaled_deals = self.journal.record_deals(
-                deals, account_server=broker.account.server
-            )
+            if identity_verified:
+                try:
+                    journaled_deals = self.journal.record_deals(
+                        deals, account_server=broker.account.server.strip()
+                    )
+                except Exception as error:
+                    history_verified = False
+                    can_open = False
+                    journaled_deals = 0
+                    journal_status_error = type(error).__name__
+                    bot_status = (
+                        "BLOCKED: account identity and history were verified, but journal "
+                        f"persistence failed ({journal_status_error}); new entries are halted."
+                    )
+                else:
+                    history_persisted = True
+                    journal_status_error = None
+            else:
+                journaled_deals = 0
+                journal_status_error = None
             journal_status = f"{history_status} {journaled_deals} new deal(s) journaled."
+            if not identity_verified:
+                journal_status += " Unverified or incomplete account history was not persisted."
+            elif not history_persisted:
+                journal_status += " Account identity/history verified, but journal persistence failed."
+            if history_verified:
+                try:
+                    reflected = self.journal.reflect_completed_trades(
+                        account_login=broker.account.login,
+                        account_server=broker.account.server.strip(),
+                    )
+                    journal_status += f" {reflected} completed trade reflection(s) refreshed."
+                except Exception as error:
+                    journal_status += (
+                        " Completed-trade reflection refresh failed; no learning evidence "
+                        f"was assumed ({type(error).__name__})."
+                    )
         else:
             journal_status = (
                 "Local trade-decision journal is active; this gateway does not support "
@@ -1736,6 +1807,36 @@ class DeskAgentCoordinator:
                 except Exception:
                     agent_verdict = None
 
+            memory_review = None
+            memory_review_error = None
+            if analysis.signal in {"BUY", "SELL"} and not (history_verified and account_identity_matches):
+                memory_review_error = "complete account identity and history were not verified"
+            if (
+                analysis.signal in {"BUY", "SELL"}
+                and history_verified
+                and account_identity_matches
+                and isinstance(broker.account.login, int)
+                and not isinstance(broker.account.login, bool)
+                and broker.account.login > 0
+                and isinstance(broker.account.server, str)
+                and broker.account.server.strip()
+            ):
+                try:
+                    memory_review = self.journal.review_trade_memory(
+                        account_login=broker.account.login,
+                        account_server=broker.account.server.strip(),
+                        symbol=pair.requested_symbol,
+                        side=analysis.signal,
+                        strategy_id=analysis.strategy_id,
+                        strategy_version="mtf-h4-h1-m30-m15-m5-v2",
+                        session=analysis.session,
+                        market_regime=getattr(analysis, "market_regime", "UNKNOWN") or "UNKNOWN",
+                        high_impact_event=bool(relevant_high_impact_events(
+                            pair.requested_symbol, calendar_events
+                        )),
+                    )
+                except Exception as error:
+                    memory_review_error = type(error).__name__
             action = risk_actions.get(pair.requested_symbol, "No action.")
             receipt_status = None
             receipt_ticket = None
@@ -1808,6 +1909,13 @@ class DeskAgentCoordinator:
                         )
                     elif not continue_check():
                         action = "Automation stopped before submitting this entry."
+                    elif memory_review_error:
+                        action = (
+                            "BLOCKED: account-scoped trade-memory review could not be read "
+                            f"({memory_review_error}); entry remains halted."
+                        )
+                    elif memory_review is not None and memory_review.blocks_entry:
+                        action = "BLOCKED: " + memory_review.verdict
                     elif not challenge.approved:
                         action = "BLOCKED: " + "; ".join(challenge.reasons)
                     elif agent_verdict is not None and not agent_verdict.approved:
@@ -1932,11 +2040,47 @@ class DeskAgentCoordinator:
                                     ],
                                     "lot_preview": lot_preview,
                                 }
-                                action += (
-                                    " Learning review warning: order was filled, but "
-                                    "decision-context persistence is disabled because its "
-                                    "legacy sidecar is not server-scoped."
-                                )
+                                context_scope_ok = False
+                                if (
+                                    history_verified and account_identity_matches
+                                    and isinstance(broker.account.login, int)
+                                    and not isinstance(broker.account.login, bool)
+                                    and broker.account.login > 0
+                                    and isinstance(broker.account.server, str)
+                                    and broker.account.server.strip()
+                                ):
+                                    try:
+                                        context_account = self.gateway.read_snapshot(SYMBOLS).account
+                                        context_scope_ok = (
+                                            context_account is not None
+                                            and context_account.login == broker.account.login
+                                            and isinstance(context_account.server, str)
+                                            and context_account.server.strip() == broker.account.server.strip()
+                                            and context_account.trade_mode == broker.account.trade_mode
+                                        )
+                                    except Exception:
+                                        context_scope_ok = False
+                                if context_scope_ok:
+                                    try:
+                                        self.journal.record_trade_context(
+                                            account_login=broker.account.login,
+                                            account_server=broker.account.server.strip(),
+                                            order_ticket=receipt_ticket,
+                                            symbol=pair.requested_symbol,
+                                            side=analysis.signal,
+                                            context=context,
+                                        )
+                                    except Exception as error:
+                                        action += (
+                                            " Learning review warning: the fill was not linked "
+                                            "to decision context because scoped persistence failed "
+                                            f"({type(error).__name__})."
+                                        )
+                                else:
+                                    action += (
+                                        " Learning review warning: fill context was not saved; "
+                                        "the exact current login/server identity was not verified."
+                                    )
                                 # Generate trade projection for the filled order
                                 try:
                                     m5_candles = pair.candles_by_timeframe.get("M5", ())

@@ -236,6 +236,8 @@ scanner_snapshot = _scanner_snapshot(evaluation_records)
 
 st.button("Refresh local records", icon=":material/refresh:", key="refresh_local_records")
 
+st.caption("Legacy trade-history CSV records are unscoped: they have no verified login-and-server identity and must not be treated as current-account activity.")
+
 metric_columns = st.columns(4)
 metric_columns[0].metric("Recorded trade events", f"{len(trade_history):,}", border=True)
 metric_columns[1].metric("Evaluation log records", f"{len(evaluation_records):,}", border=True)

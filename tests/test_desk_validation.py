@@ -850,6 +850,7 @@ class DemoJournalTests(unittest.TestCase):
             position_id=700,
             order_ticket=900,
             account_login=77,
+            account_server="Practice-A",
         )
         exit_deal = DemoDeal(
             ticket=902,
@@ -867,11 +868,13 @@ class DemoJournalTests(unittest.TestCase):
             position_id=700,
             order_ticket=902,
             account_login=77,
+            account_server="Practice-A",
         )
         with tempfile.TemporaryDirectory() as temporary:
             journal = DemoTradeJournal(Path(temporary) / "journal.sqlite3")
             journal.record_trade_context(
                 account_login=77,
+                account_server="Practice-A",
                 order_ticket=900,
                 symbol="EURUSD",
                 side="BUY",
@@ -881,9 +884,11 @@ class DemoJournalTests(unittest.TestCase):
                     "tick_value": 10,
                 },
             )
-            journal.record_deals((entry, exit_deal))
+            journal.record_deals((entry, exit_deal), account_server="Practice-A")
 
-            pending = journal.pending_path_reviews(77)
+            pending = journal.pending_path_reviews(
+                account_login=77, account_server="Practice-A"
+            )
             self.assertEqual(len(pending), 1)
             self.assertEqual(pending[0].opened_at_msc, opened_at * 1000 + 123)
             self.assertEqual(
@@ -892,7 +897,10 @@ class DemoJournalTests(unittest.TestCase):
             )
             self.assertAlmostEqual(pending[0].entry_price, 1.1)
             self.assertAlmostEqual(pending[0].risk_cash or 0, 10)
-            self.assertEqual(journal.pending_path_reviews(88), ())
+            self.assertEqual(journal.pending_path_reviews(
+                    account_login=88, account_server="Practice-A"
+                ),
+                (),)
 
             metrics = analyze_trade_path(
                 side="BUY",
@@ -907,13 +915,21 @@ class DemoJournalTests(unittest.TestCase):
             )
             journal.record_path_review(
                 account_login=77,
+                account_server="Practice-A",
                 position_id=700,
                 metrics=metrics,
                 actual_net_r=0.5,
             )
 
-            self.assertEqual(journal.pending_path_reviews(77), ())
-            trade = journal.learning_report().recent_trades[0]
+            self.assertEqual(
+                journal.pending_path_reviews(
+                    account_login=77, account_server="Practice-A"
+                ),
+                (),
+            )
+            trade = journal.learning_report(
+                account_login=77, account_server="Practice-A"
+            ).recent_trades[0]
 
         self.assertEqual(trade.path_status, "COMPLETE")
         self.assertEqual(trade.tick_count, 2)
@@ -941,8 +957,8 @@ class DemoJournalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             journal_path = Path(temporary) / "journal.sqlite3"
             journal = DemoTradeJournal(journal_path)
-            self.assertEqual(journal.record_deals((deal,)), 1)
-            self.assertEqual(journal.record_deals((deal,)), 0)
+            self.assertEqual(journal.record_deals((deal,), account_server="Practice-A"), 1)
+            self.assertEqual(journal.record_deals((deal,), account_server="Practice-A"), 0)
             journal.record_decision(
                 symbol="EURUSD",
                 side="BUY",
@@ -975,6 +991,7 @@ class DemoJournalTests(unittest.TestCase):
                 reason="EXPERT",
                 position_id=701,
                 account_login=77,
+                account_server="Practice-A",
             ),
             DemoDeal(
                 ticket=602,
@@ -991,6 +1008,7 @@ class DemoJournalTests(unittest.TestCase):
                 reason="TP",
                 position_id=701,
                 account_login=77,
+                account_server="Practice-A",
             ),
             DemoDeal(
                 ticket=603,
@@ -1007,6 +1025,7 @@ class DemoJournalTests(unittest.TestCase):
                 reason="CLIENT",
                 position_id=701,
                 account_login=77,
+                account_server="Practice-A",
             ),
             DemoDeal(
                 ticket=604,
@@ -1023,12 +1042,15 @@ class DemoJournalTests(unittest.TestCase):
                 reason="EXPERT",
                 position_id=702,
                 account_login=77,
+                account_server="Practice-A",
             ),
         )
         with tempfile.TemporaryDirectory() as temporary:
             journal = DemoTradeJournal(Path(temporary) / "journal.sqlite3")
-            journal.record_deals(deals)
-            summary = journal.summary(0)
+            journal.record_deals(deals, account_server="Practice-A")
+            summary = journal.summary(
+                0, account_login=77, account_server="Practice-A"
+            )
 
         self.assertEqual(summary.closed_deals, 2)
         self.assertEqual(summary.positive_deals, 1)
@@ -1052,6 +1074,7 @@ class DemoJournalTests(unittest.TestCase):
             position_id=700,
             order_ticket=900,
             account_login=77,
+            account_server="Practice-A",
         )
         partial_exit = DemoDeal(
             ticket=102,
@@ -1069,6 +1092,7 @@ class DemoJournalTests(unittest.TestCase):
             position_id=700,
             order_ticket=901,
             account_login=77,
+            account_server="Practice-A",
         )
         final_exit = DemoDeal(
             ticket=103,
@@ -1086,6 +1110,7 @@ class DemoJournalTests(unittest.TestCase):
             position_id=700,
             order_ticket=902,
             account_login=77,
+            account_server="Practice-A",
         )
         entry_loss = DemoDeal(
             ticket=104,
@@ -1103,6 +1128,7 @@ class DemoJournalTests(unittest.TestCase):
             position_id=701,
             order_ticket=903,
             account_login=77,
+            account_server="Practice-A",
         )
         exit_loss = DemoDeal(
             ticket=105,
@@ -1120,11 +1146,13 @@ class DemoJournalTests(unittest.TestCase):
             position_id=701,
             order_ticket=904,
             account_login=77,
+            account_server="Practice-A",
         )
         with tempfile.TemporaryDirectory() as temporary:
             journal = DemoTradeJournal(Path(temporary) / "journal.sqlite3")
             journal.record_trade_context(
                 account_login=77,
+                account_server="Practice-A",
                 order_ticket=900,
                 symbol="EURUSD",
                 side="BUY",
@@ -1135,15 +1163,19 @@ class DemoJournalTests(unittest.TestCase):
             )
             journal.record_trade_context(
                 account_login=77,
+                account_server="Practice-A",
                 order_ticket=903,
                 symbol="GBPUSD",
                 side="SELL",
                 context={"rationale": "Downtrend", "timeframes": ["H4: DOWN"]},
             )
             journal.record_deals(
-                (entry_win, partial_exit, final_exit, entry_loss, exit_loss)
+                (entry_win, partial_exit, final_exit, entry_loss, exit_loss),
+                account_server="Practice-A",
             )
-            report = journal.learning_report()
+            report = journal.learning_report(
+                account_login=77, account_server="Practice-A"
+            )
 
         self.assertEqual(report.completed_trades, 2)
         self.assertEqual((report.wins, report.losses, report.breakeven), (1, 1, 0))
@@ -1194,11 +1226,25 @@ class DemoJournalTests(unittest.TestCase):
                     )
             finally:
                 connection.close()
-            report = DemoTradeJournal(path).learning_report()
+            journal = DemoTradeJournal(path)
+            with journal._connect() as migrated:
+                legacy_rows = migrated.execute(
+                    """SELECT timestamp, ticket, position_id, account_login, account_server, pnl
+                       FROM journal_events WHERE kind = 'deal' ORDER BY ticket"""
+                ).fetchall()
+            report = journal.learning_report(
+                account_login=77, account_server="Practice-A"
+            )
 
-        self.assertEqual(report.completed_trades, 1)
-        self.assertEqual(report.recent_trades[0].position_id, 55)
-        self.assertEqual(report.recent_trades[0].net_pnl, 5)
+        self.assertEqual(
+            legacy_rows,
+            [
+                (1_800_000_000, 201, 55, -1, None, 0.0),
+                (1_800_000_100, 202, 55, -1, None, 5.0),
+            ],
+        )
+        self.assertEqual(report.completed_trades, 0)
+        self.assertEqual(report.recent_trades, ())
 
     def test_learning_keeps_accounts_separate_when_mt5_ticket_numbers_overlap(self):
         deals = []
@@ -1221,6 +1267,7 @@ class DemoJournalTests(unittest.TestCase):
                         position_id=700,
                         order_ticket=900,
                         account_login=account_login,
+                        account_server="Practice-A",
                     ),
                     DemoDeal(
                         ticket=302,
@@ -1238,6 +1285,7 @@ class DemoJournalTests(unittest.TestCase):
                         position_id=700,
                         order_ticket=901,
                         account_login=account_login,
+                        account_server="Practice-A",
                     ),
                 )
             )
@@ -1245,14 +1293,19 @@ class DemoJournalTests(unittest.TestCase):
             journal = DemoTradeJournal(Path(temporary) / "journal.sqlite3")
             self.assertEqual(journal.record_deals(deals, account_server="Practice-A"), 4)
             self.assertEqual(journal.record_deals(deals, account_server="Practice-A"), 0)
-            report = journal.learning_report()
+            report_a = journal.learning_report(
+                account_login=77, account_server="Practice-A"
+            )
+            report_b = journal.learning_report(
+                account_login=88, account_server="Practice-A"
+            )
 
-        self.assertEqual(report.completed_trades, 2)
-        self.assertEqual(
-            {trade.account_login for trade in report.recent_trades},
-            {77, 88},
-        )
-        self.assertEqual(report.net_pnl, 0)
+        self.assertEqual(report_a.completed_trades, 1)
+        self.assertEqual(report_b.completed_trades, 1)
+        self.assertEqual(report_a.recent_trades[0].account_login, 77)
+        self.assertEqual(report_b.recent_trades[0].account_login, 88)
+        self.assertEqual(report_a.net_pnl, 5)
+        self.assertEqual(report_b.net_pnl, -5)
 
     def test_daily_net_history_returns_utc_days_and_excludes_decisions(self):
         end_timestamp = 1_800_000_000
@@ -1271,6 +1324,8 @@ class DemoJournalTests(unittest.TestCase):
             fee=0,
             reason="CLIENT",
             position_id=8,
+            account_login=77,
+            account_server="Practice-A",
         )
         current_deal = DemoDeal(
             ticket=52,
@@ -1286,11 +1341,28 @@ class DemoJournalTests(unittest.TestCase):
             fee=0,
             reason="CLIENT",
             position_id=9,
+            account_login=77,
+            account_server="Practice-A",
         )
         with tempfile.TemporaryDirectory() as temporary:
             journal = DemoTradeJournal(Path(temporary) / "journal.sqlite3")
-            journal.record_deals((prior_deal, current_deal))
-            history = journal.daily_net_history(3, end_timestamp=end_timestamp)
+            journal.record_deals(
+                (prior_deal, current_deal), account_server="Practice-A"
+            )
+            journal.record_decision(
+                symbol="EURUSD",
+                side="BUY",
+                signal="BUY",
+                challenge="BLOCKED",
+                action="BLOCKED: test decision",
+                details="Decision rows are not realized deal P/L.",
+            )
+            history = journal.daily_net_history(
+                3,
+                account_login=77,
+                account_server="Practice-A",
+                end_timestamp=end_timestamp,
+            )
 
         self.assertEqual(
             history,
