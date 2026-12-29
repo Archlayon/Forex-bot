@@ -400,6 +400,17 @@ class DemoTradeJournal:
                 "This journal was opened read-only; write operations are not permitted."
             )
 
+    @staticmethod
+    def _validate_account_identity(account_login: int, account_server: str) -> None:
+        if (
+            isinstance(account_login, bool)
+            or not isinstance(account_login, int)
+            or account_login <= 0
+        ):
+            raise ValueError("A positive verified MT5 account login is required.")
+        if not isinstance(account_server, str) or not account_server.strip():
+            raise ValueError("A non-empty verified MT5 account server is required.")
+
     def record_decision(
         self,
         *,
@@ -523,12 +534,17 @@ class DemoTradeJournal:
         self,
         *,
         account_login: int,
+        account_server: str,
         order_ticket: int,
         symbol: str,
         side: str,
         context: dict[str, object],
         timestamp: int | None = None,
     ) -> None:
+        self._validate_account_identity(account_login, account_server)
+        raise RuntimeError(
+            "Trade-context storage is disabled until its schema is server-scoped."
+        )
         self._require_write_mode()
         if account_login <= 0:
             raise ValueError("A valid MT5 account login is required for trade context.")
@@ -559,30 +575,32 @@ class DemoTradeJournal:
                 ),
             )
 
-    def account_logins(self) -> list[int]:
+    def account_logins(self) -> list[tuple[int, str]]:
+        """List only fully identified accounts; omit all legacy/unscoped rows."""
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT DISTINCT account_login
+                SELECT DISTINCT account_login, account_server
                 FROM journal_events
                 WHERE kind = 'deal'
-                ORDER BY account_login
+                  AND account_login > 0
+                  AND account_server IS NOT NULL
+                  AND length(trim(account_server)) > 0
+                ORDER BY account_login, account_server
                 """
             ).fetchall()
-        return [int(row[0]) for row in rows if row[0] is not None]
+        return [(int(login), str(server)) for login, server in rows]
 
     def learning_report(
         self,
         limit: int = 25,
         *,
-        account_login: int | None = None,
+        account_login: int,
+        account_server: str,
     ) -> TradeLearningReport:
+        self._validate_account_identity(account_login, account_server)
         if not 1 <= limit <= 100:
             raise ValueError("Learning report limit must be between 1 and 100.")
-        if account_login is not None and (account_login == 0 or account_login < -1):
-            raise ValueError(
-                "Learning report account login must be positive, or -1 for legacy/unattributed trades."
-            )
         with self._connect() as connection:
             groups = connection.execute(
                 """
@@ -613,8 +631,8 @@ class DemoTradeJournal:
                                THEN volume ELSE 0 END), 0)
                 FROM journal_events p
                 WHERE p.kind = 'deal' AND p.position_id IS NOT NULL AND p.position_id > 0
-                  AND (? IS NULL OR p.account_login = ?)
-                GROUP BY p.account_login, p.position_id, p.symbol
+                  AND p.account_login = ? AND p.account_server = ?
+                GROUP BY p.account_login, p.account_server, p.position_id, p.symbol
                 HAVING SUM(CASE WHEN p.action = 'MT5 deal IN' THEN p.volume ELSE 0 END) > 0
                    AND SUM(CASE WHEN action IN
                        ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
@@ -622,25 +640,12 @@ class DemoTradeJournal:
                        >= SUM(CASE WHEN action = 'MT5 deal IN' THEN volume ELSE 0 END) - 0.00000001
                 ORDER BY MAX(p.timestamp) DESC
                 """,
-                (account_login, account_login),
+                (account_login, account_server),
             ).fetchall()
-            contexts = {
-                (int(account_login), int(order_ticket)): context_json
-                for account_login, order_ticket, context_json in connection.execute(
-                    "SELECT account_login, order_ticket, context_json FROM trade_contexts"
-                ).fetchall()
-            }
-            path_reviews = {
-                (int(account_login), int(position_id)): tuple(row)
-                for account_login, position_id, *row in connection.execute(
-                    """
-                    SELECT account_login, position_id, status, message, tick_count,
-                           mfe_r, mae_r, mfe_time_seconds, mae_time_seconds,
-                           actual_net_r, alternatives_json
-                    FROM trade_path_reviews
-                    """
-                ).fetchall()
-            }
+            # These sidecar tables are keyed by login only. A matching login
+            # cannot establish which server owns the context or path metrics.
+            contexts: dict[tuple[int, int], str] = {}
+            path_reviews: dict[tuple[int, int], tuple[object, ...]] = {}
 
         reviews = tuple(
             CompletedTradeReview(
@@ -667,13 +672,13 @@ class DemoTradeJournal:
                     str(path_reviews[(int(row[2]), int(row[0]))][0])
                     if row[2] is not None
                     and (int(row[2]), int(row[0])) in path_reviews
-                    else "PENDING"
+                    else "UNAVAILABLE"
                 ),
                 path_message=(
                     str(path_reviews[(int(row[2]), int(row[0]))][1])
                     if row[2] is not None
                     and (int(row[2]), int(row[0])) in path_reviews
-                    else "Tick-path analysis is queued for the next MT5 sync."
+                    else "Tick-path analysis is unavailable until path-review storage is server-scoped."
                 ),
                 tick_count=(
                     int(path_reviews[(int(row[2]), int(row[0]))][2])
@@ -752,10 +757,16 @@ class DemoTradeJournal:
             recent_trades=reviews[:limit],
         )
 
-    def reflect_completed_trades(self, account_login: int) -> int:
-        if account_login <= 0:
-            raise ValueError("A verified account login is required for trade reflection.")
-        report = self.learning_report(limit=100, account_login=account_login)
+    def reflect_completed_trades(
+        self, *, account_login: int, account_server: str
+    ) -> int:
+        self._validate_account_identity(account_login, account_server)
+        raise RuntimeError(
+            "Trade reflections are disabled until reflection storage is server-scoped."
+        )
+        report = self.learning_report(
+            limit=100, account_login=account_login, account_server=account_server
+        )
         reflected = 0
         with self._connect() as connection:
             for trade in report.recent_trades:
@@ -884,6 +895,7 @@ class DemoTradeJournal:
         self,
         *,
         account_login: int,
+        account_server: str,
         symbol: str,
         side: str,
         strategy_id: str,
@@ -893,8 +905,10 @@ class DemoTradeJournal:
         high_impact_event: bool,
         limit: int = 10,
     ) -> TradeMemoryReview:
-        if account_login <= 0:
-            raise ValueError("A verified account login is required for memory lookup.")
+        self._validate_account_identity(account_login, account_server)
+        raise RuntimeError(
+            "Trade-memory lookup is disabled until reflection storage is server-scoped."
+        )
         if not symbol or side not in {"BUY", "SELL"} or not strategy_id:
             raise ValueError("Memory lookup requires a symbol, strategy, and directional signal.")
         if not 1 <= limit <= 20:
@@ -977,12 +991,13 @@ class DemoTradeJournal:
         self,
         limit: int = 20,
         *,
-        account_login: int | None = None,
+        account_login: int,
+        account_server: str,
     ) -> tuple[TradeReflection, ...]:
-        if not 1 <= limit <= 100:
-            raise ValueError("Trade-reflection limit must be between 1 and 100.")
-        if account_login is not None and account_login <= 0:
-            raise ValueError("Trade-reflection account login must be positive.")
+        self._validate_account_identity(account_login, account_server)
+        raise RuntimeError(
+            "Trade-reflection reads are disabled until reflection storage is server-scoped."
+        )
         with self._connect() as connection:
             rows = connection.execute(
                 """
@@ -1016,13 +1031,16 @@ class DemoTradeJournal:
 
     def pending_path_reviews(
         self,
-        account_login: int,
         *,
+        account_login: int,
+        account_server: str,
         limit: int = 5,
         retry_after_seconds: int = 6 * 60 * 60,
     ) -> tuple[TradePathCandidate, ...]:
-        if account_login <= 0:
-            return ()
+        self._validate_account_identity(account_login, account_server)
+        raise RuntimeError(
+            "Path-review retrieval is disabled until path-review storage is server-scoped."
+        )
         if not 1 <= limit <= 20 or retry_after_seconds < 0:
             raise ValueError("Trade-path review batch or retry interval is invalid.")
         retry_before = int(time.time()) - retry_after_seconds
@@ -1145,10 +1163,15 @@ class DemoTradeJournal:
         self,
         *,
         account_login: int,
+        account_server: str,
         position_id: int,
         metrics: TradePathMetrics,
         actual_net_r: float | None,
     ) -> None:
+        self._validate_account_identity(account_login, account_server)
+        raise RuntimeError(
+            "Path-review storage is disabled until its schema is server-scoped."
+        )
         self._require_write_mode()
         alternatives = [
             {
@@ -1212,13 +1235,13 @@ class DemoTradeJournal:
 
     def recent_deals_for_account(
         self,
-        account_login: int,
         *,
+        account_login: int,
+        account_server: str,
         since_timestamp: int = 0,
         limit: int = 100,
     ) -> tuple[JournalEntry, ...]:
-        if account_login <= 0:
-            raise ValueError("A verified MT5 account login is required.")
+        self._validate_account_identity(account_login, account_server)
         if since_timestamp < 0:
             raise ValueError("The deal-history start time cannot be negative.")
         if not 1 <= limit <= 1000:
@@ -1230,13 +1253,13 @@ class DemoTradeJournal:
                        challenge, action, details
                 FROM journal_events
                 WHERE kind = 'deal'
-                  AND account_login = ?
+                  AND account_login = ? AND account_server = ?
                   AND timestamp >= ?
                   AND action IN ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
                 ORDER BY timestamp DESC, id DESC
                 LIMIT ?
                 """,
-                (account_login, since_timestamp, limit),
+                (account_login, account_server, since_timestamp, limit),
             ).fetchall()
         return tuple(JournalEntry(*row) for row in rows)
 
@@ -1284,7 +1307,15 @@ class DemoTradeJournal:
                 (journal_date, note, int(time.time())),
             )
 
-    def daily_pnl_for_month(self, year: int, month: int) -> dict[int, float]:
+    def daily_pnl_for_month(
+        self,
+        year: int,
+        month: int,
+        *,
+        account_login: int,
+        account_server: str,
+    ) -> dict[int, float]:
+        self._validate_account_identity(account_login, account_server)
         try:
             month_start = datetime(year, month, 1, tzinfo=timezone.utc)
         except ValueError as error:
@@ -1299,16 +1330,29 @@ class DemoTradeJournal:
                 SELECT date(timestamp, 'unixepoch'), COALESCE(SUM(pnl), 0)
                 FROM journal_events
                 WHERE kind = 'deal'
+                  AND account_login = ? AND account_server = ?
                   AND action IN ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
                   AND timestamp >= ?
                   AND timestamp < ?
                 GROUP BY date(timestamp, 'unixepoch')
                 """,
-                (int(month_start.timestamp()), int(next_month.timestamp())),
+                (
+                    account_login,
+                    account_server,
+                    int(month_start.timestamp()),
+                    int(next_month.timestamp()),
+                ),
             ).fetchall()
         return {int(str(day).rsplit("-", 1)[1]): float(pnl) for day, pnl in rows}
 
-    def summary(self, day_start_timestamp: int) -> JournalSummary:
+    def summary(
+        self,
+        day_start_timestamp: int,
+        *,
+        account_login: int,
+        account_server: str,
+    ) -> JournalSummary:
+        self._validate_account_identity(account_login, account_server)
         with self._connect() as connection:
             row = connection.execute(
                 """
@@ -1320,9 +1364,10 @@ class DemoTradeJournal:
                     COALESCE(AVG(pnl), 0)
                 FROM journal_events
                 WHERE kind = 'deal'
+                  AND account_login = ? AND account_server = ?
                   AND action IN ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
                 """,
-                (day_start_timestamp,),
+                (day_start_timestamp, account_login, account_server),
             ).fetchone()
             positions = connection.execute(
                 """
@@ -1336,14 +1381,16 @@ class DemoTradeJournal:
                                THEN volume ELSE 0 END) AS exit_volume
                     FROM journal_events
                     WHERE kind = 'deal' AND position_id IS NOT NULL AND position_id > 0
-                    GROUP BY account_login, position_id, symbol
+                      AND account_login = ? AND account_server = ?
+                    GROUP BY account_login, account_server, position_id, symbol
                 )
                 SELECT COUNT(*),
                        COALESCE(SUM(CASE WHEN net_pnl > 0 THEN 1 ELSE 0 END), 0)
                 FROM position_totals
                 WHERE entry_volume > 0
                   AND exit_volume >= entry_volume - 0.00000001
-                """
+                """,
+                (account_login, account_server),
             ).fetchone()
         if row is None:
             raise RuntimeError("Could not calculate the trade journal summary.")
@@ -1690,8 +1737,11 @@ class DemoTradeJournal:
         self,
         days: int = 7,
         *,
+        account_login: int,
+        account_server: str,
         end_timestamp: int | None = None,
     ) -> tuple[tuple[int, float], ...]:
+        self._validate_account_identity(account_login, account_server)
         if not 1 <= days <= 90:
             raise ValueError("Journal history must include between 1 and 90 days.")
         end_of_day = (int(time.time()) if end_timestamp is None else end_timestamp)
@@ -1703,12 +1753,13 @@ class DemoTradeJournal:
                 SELECT CAST(timestamp / 86400 AS INTEGER) * 86400, SUM(pnl)
                 FROM journal_events
                 WHERE kind = 'deal'
+                  AND account_login = ? AND account_server = ?
                   AND action IN ('MT5 deal OUT', 'MT5 deal OUT_BY', 'MT5 deal INOUT')
                   AND timestamp >= ?
                   AND timestamp < ?
                 GROUP BY CAST(timestamp / 86400 AS INTEGER)
                 """,
-                (first_day, end_of_day + 86400),
+                (account_login, account_server, first_day, end_of_day + 86400),
             ).fetchall()
         totals = {int(timestamp): float(net) for timestamp, net in rows}
         return tuple(

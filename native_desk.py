@@ -2747,18 +2747,25 @@ class NativeDesk:
                         f"{position.profit:+,.2f}",
                     ),
                 )
-        if account.login is None:
+        if (
+            isinstance(account.login, bool)
+            or not isinstance(account.login, int)
+            or account.login <= 0
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+        ):
             self.forward_test_status.set(
-                "Could not load forward-test journal: MT5 account login is unavailable."
+                "Could not load forward-test journal: verified MT5 login/server unavailable."
             )
             return
         try:
             entries = self.coordinator.journal.recent_deals_for_account(
-                account.login,
+                account_login=account.login,
+                account_server=account.server.strip(),
                 since_timestamp=self.forward_test_started_at or 0,
                 limit=100,
             )
-        except (OSError, RuntimeError, sqlite3.Error) as error:
+        except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
             self.forward_test_status.set(f"Could not load forward-test journal: {error}")
             return
         for entry in entries[:10]:
@@ -3482,89 +3489,10 @@ class NativeDesk:
         threading.Thread(target=work, name="desk-llm-trader-decision", daemon=True).start()
 
     def review_learning_memory(self) -> None:
-        if self.learning_review_busy:
-            self.learning_llm_review_status.set(
-                "Wait for the protected account operation or current local-model review to finish."
-            )
-            return
-        reviewer = self.coordinator.local_llm_reviewer
-        if not reviewer.enabled:
-            self.learning_llm_review_status.set(
-                "Enable and save the local model in Settings before requesting a review."
-            )
-            return
-        account_login = (
-            self.last_cycle.account.login if self.last_cycle is not None else None
-        )
-        if not isinstance(account_login, int) or account_login <= 0:
-            self.learning_llm_review_status.set(
-                "Refresh the desk with a verified MT5 account before reviewing its trades."
-            )
-            return
-        self.learning_review_busy = True
-        self._mark_background_task_started(
-            "learning_review",
-            "Local LLM trade review",
-        )
         self.learning_llm_review_status.set(
-            "Reviewing recent completed outcomes in the background; automation continues…"
+            "Unavailable: local reflections are keyed by login only, not server; "
+            "no trade data was sent to the local model."
         )
-
-        def work() -> None:
-            try:
-                reflections = self.coordinator.journal.recent_trade_reflections(
-                    limit=10,
-                    account_login=account_login,
-                )
-                if not reflections:
-                    self.events.put(
-                        (
-                            "llm_learning_review",
-                            "No reflected completed trades were found for the current account.",
-                        )
-                    )
-                    return
-                advisory = reviewer.review_trade_outcomes(
-                    tuple(
-                        {
-                            "symbol": item.symbol,
-                            "side": item.side,
-                            "strategy": item.strategy_id,
-                            "session": item.session,
-                            "regime": item.market_regime,
-                            "high_impact_event": item.high_impact_event,
-                            "net_pnl": item.net_pnl,
-                            "net_r": item.actual_net_r,
-                        }
-                        for item in reflections
-                    )
-                )
-                if advisory.available:
-                    text = (
-                        "Local model reflection (verify against journal metrics): "
-                        f"{advisory.summary}\n"
-                        + "\n".join(
-                            f"Caution: {caution}" for caution in advisory.cautions
-                        )
-                    )
-                else:
-                    text = f"Local model review unavailable: {advisory.status}"
-                self.events.put(("llm_learning_review", text))
-            except (OSError, sqlite3.Error, RuntimeError, ValueError) as error:
-                self.events.put(
-                    ("llm_learning_review_error", error)
-                )
-
-        try:
-            threading.Thread(
-                target=work,
-                name="desk-local-llm-learning-review",
-                daemon=True,
-            ).start()
-        except RuntimeError as error:
-            self.learning_review_busy = False
-            self._mark_background_task_finished("learning_review", error)
-            self.learning_llm_review_status.set(f"Trade review could not start: {error}")
 
     def _on_live_authorization_change(self) -> None:
         if self.allow_live_var.get():
@@ -5808,18 +5736,49 @@ class NativeDesk:
         day_start = int(
             datetime.combine(day, datetime.min.time(), timezone.utc).timestamp()
         )
-        try:
-            journal_entries = self.coordinator.journal.recent(300)
-            journal_summary = self.coordinator.journal.summary(day_start)
-            performance_history = self.coordinator.journal.daily_net_history(7)
-        except (OSError, RuntimeError, sqlite3.Error) as error:
-            journal_entries = ()
-            journal_summary = None
-            performance_history = ()
-            self.journal_status.set(f"Journal read failed: {error}")
-            self.journal_status_label.configure(fg=COLORS["red"])
-        else:
+        journal_entries = ()
+        journal_summary = None
+        performance_history = ()
+        account_login = getattr(cycle.account, "login", None)
+        account_server = getattr(cycle.account, "server", None)
+        verified_scope = (
+            isinstance(account_login, int)
+            and not isinstance(account_login, bool)
+            and account_login > 0
+            and isinstance(account_server, str)
+            and bool(account_server.strip())
+        )
+        if not verified_scope:
+            self.journal_status.set(
+                "Journal reports unavailable: verified account login/server required."
+            )
             self.journal_status_label.configure(fg=COLORS["muted"])
+        else:
+            account_server = account_server.strip()
+            try:
+                journal_entries = self.coordinator.journal.recent_deals_for_account(
+                    account_login=account_login,
+                    account_server=account_server,
+                    limit=300,
+                )
+                journal_summary = self.coordinator.journal.summary(
+                    day_start,
+                    account_login=account_login,
+                    account_server=account_server,
+                )
+                performance_history = self.coordinator.journal.daily_net_history(
+                    7,
+                    account_login=account_login,
+                    account_server=account_server,
+                )
+            except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+                journal_entries = ()
+                journal_summary = None
+                performance_history = ()
+                self.journal_status.set(f"Journal read failed: {error}")
+                self.journal_status_label.configure(fg=COLORS["red"])
+            else:
+                self.journal_status_label.configure(fg=COLORS["muted"])
 
         live_position_map: dict[int, PositionSnapshot] = {}
         if self.live_ticker_enabled:

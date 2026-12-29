@@ -40,7 +40,7 @@ from desk_journal import DemoTradeJournal, TradeMemoryReview
 from desk_kill_switch import PortfolioKillSwitch
 from desk_kronos import KronosAdapter
 from desk_learned_setups import LearnedSetupsStore
-from desk_learning import TradePathMetrics, TradeTick, analyze_trade_path
+from desk_learning import TradeTick
 from desk_order_state import DemoOrderStateStore
 from desk_paths import (
     STATE_PATH,
@@ -1566,12 +1566,17 @@ class DeskAgentCoordinator:
 
         path_gateway = self.gateway
         if (
-            broker.account.login is not None
+            isinstance(broker.account.login, int)
+            and not isinstance(broker.account.login, bool)
+            and broker.account.login > 0
+            and isinstance(broker.account.server, str)
+            and broker.account.server.strip()
             and isinstance(path_gateway, TradePathGateway)
         ):
             path_status = self._review_trade_paths(
                 path_gateway,
                 broker.account.login,
+                broker.account.server.strip(),
             )
             if path_status:
                 journal_status = f"{journal_status} {path_status}"
@@ -1927,23 +1932,11 @@ class DeskAgentCoordinator:
                                     ],
                                     "lot_preview": lot_preview,
                                 }
-                                try:
-                                    if broker.account.login is None:
-                                        raise ValueError(
-                                            "account login is unavailable for context attribution"
-                                        )
-                                    self.journal.record_trade_context(
-                                        account_login=broker.account.login,
-                                        order_ticket=receipt_ticket,
-                                        symbol=pair.symbol,
-                                        side=analysis.signal,
-                                        context=context,
-                                    )
-                                except (OSError, sqlite3.Error, ValueError) as error:
-                                    action += (
-                                        " Learning review warning: order was filled, "
-                                        f"but its decision context could not be saved ({error})."
-                                    )
+                                action += (
+                                    " Learning review warning: order was filled, but "
+                                    "decision-context persistence is disabled because its "
+                                    "legacy sidecar is not server-scoped."
+                                )
                                 # Generate trade projection for the filled order
                                 try:
                                     m5_candles = pair.candles_by_timeframe.get("M5", ())
@@ -2042,71 +2035,12 @@ class DeskAgentCoordinator:
         self,
         gateway: TradePathGateway,
         account_login: int,
+        account_server: str,
     ) -> str:
-        candidates = self.journal.pending_path_reviews(account_login, limit=3)
-        if not candidates:
-            return ""
-        completed = 0
-        unavailable = 0
-        for candidate in candidates:
-            if candidate.stop_distance is None:
-                metrics = TradePathMetrics(
-                    "UNAVAILABLE",
-                    "Entry stop distance was not captured; R-based path analysis is unavailable.",
-                    0,
-                    None,
-                    None,
-                    None,
-                    None,
-                    (),
-                )
-            else:
-                try:
-                    ticks, read_status = gateway.read_trade_ticks(
-                        candidate.symbol,
-                        candidate.opened_at_msc,
-                        candidate.closed_at_msc,
-                        expected_account_login=account_login,
-                    )
-                except (RuntimeError, ValueError) as error:
-                    ticks = ()
-                    read_status = f"Tick history could not be read: {error}"
-                metrics = analyze_trade_path(
-                    side=candidate.side,
-                    entry_price=candidate.entry_price,
-                    stop_distance=candidate.stop_distance,
-                    opened_at_msc=candidate.opened_at_msc,
-                    closed_at_msc=candidate.closed_at_msc,
-                    ticks=ticks,
-                )
-                if read_status != "OK":
-                    metrics = TradePathMetrics(
-                        "PARTIAL" if metrics.tick_count else "UNAVAILABLE",
-                        read_status,
-                        metrics.tick_count,
-                        metrics.mfe_r,
-                        metrics.mae_r,
-                        metrics.mfe_time_seconds,
-                        metrics.mae_time_seconds,
-                        (),
-                    )
-            actual_net_r = (
-                candidate.net_pnl / candidate.risk_cash
-                if candidate.risk_cash is not None
-                else None
-            )
-            self.journal.record_path_review(
-                account_login=account_login,
-                position_id=candidate.position_id,
-                metrics=metrics,
-                actual_net_r=actual_net_r,
-            )
-            completed += metrics.status == "COMPLETE"
-            unavailable += metrics.status == "UNAVAILABLE"
-        partial = len(candidates) - completed - unavailable
+        _ = gateway, account_login, account_server
         return (
-            f"Tick-path review: {completed} complete, {partial} partial, "
-            f"{unavailable} unavailable."
+            "Tick-path review unavailable: the legacy path-review sidecar is not "
+            "server-scoped; no history was read or review persisted."
         )
 
     def _close_position(

@@ -8,21 +8,20 @@ from datetime import date, datetime, timezone
 from tkinter import ttk
 from typing import Protocol
 
-from desk_journal import TradeLearningReport, TradeReflection
+from desk_journal import TradeLearningReport
 from desk_runtime import DeskCycle
 from mt5_demo import DESK_MAGIC
 from native_desk_theme import COLORS
 
 
 class LearningJournal(Protocol):
-    def learning_report(self) -> TradeLearningReport: ...
-
-    def recent_trade_reflections(
+    def learning_report(
         self,
-        limit: int = 20,
+        limit: int = 25,
         *,
-        account_login: int | None = None,
-    ) -> tuple[TradeReflection, ...]: ...
+        account_login: int,
+        account_server: str,
+    ) -> TradeLearningReport: ...
 
 
 class DailyJournal(Protocol):
@@ -30,7 +29,14 @@ class DailyJournal(Protocol):
 
     def save_daily_note(self, journal_date: str, note: str) -> None: ...
 
-    def daily_pnl_for_month(self, year: int, month: int) -> dict[int, float]: ...
+    def daily_pnl_for_month(
+        self,
+        year: int,
+        month: int,
+        *,
+        account_login: int,
+        account_server: str,
+    ) -> dict[int, float]: ...
 
 
 class LearningCoordinator(Protocol):
@@ -67,6 +73,7 @@ class LearningPageHost(Protocol):
 
 class DailyJournalPageHost(Protocol):
     coordinator: DailyJournalCoordinator
+    last_cycle: DeskCycle | None
 
     def refresh(self) -> None: ...
 
@@ -90,6 +97,22 @@ def configure_pnl_tags(table: ttk.Treeview) -> None:
     table.tag_configure("pnl_positive", foreground=COLORS["green"])
     table.tag_configure("pnl_negative", foreground=COLORS["red"])
     table.tag_configure("pnl_even", foreground=COLORS["text"])
+
+
+def _verified_account_scope(desk: object) -> tuple[int, str] | None:
+    cycle = getattr(desk, "last_cycle", None)
+    account = getattr(cycle, "account", None)
+    login = getattr(account, "login", None)
+    server = getattr(account, "server", None)
+    if (
+        isinstance(login, bool)
+        or not isinstance(login, int)
+        or login <= 0
+        or not isinstance(server, str)
+        or not server.strip()
+    ):
+        return None
+    return login, server.strip()
 
 
 def build_daily_journal_page(desk: DailyJournalPageHost, parent: tk.Misc) -> None:
@@ -189,17 +212,32 @@ def build_daily_journal_page(desk: DailyJournalPageHost, parent: tk.Misc) -> Non
         day_buttons.clear()
         year, month = month_state
         month_label.configure(text=f"{month_name[month]} {year}")
-        try:
-            pnl_values.clear()
-            pnl_values.update(desk.coordinator.journal.daily_pnl_for_month(year, month))
-        except (OSError, sqlite3.Error, ValueError) as error:
-            pnl_label.configure(text=f"P&L unavailable: {error}", fg=COLORS["red"])
-        else:
-            month_total = sum(pnl_values.values())
+        pnl_values.clear()
+        scope = _verified_account_scope(desk)
+        if scope is None:
             pnl_label.configure(
-                text=f"Month: {month_total:+.2f}",
-                fg=COLORS["green"] if month_total >= 0 else COLORS["red"],
+                text="P&L unavailable: verified account login/server required",
+                fg=COLORS["muted"],
             )
+        else:
+            account_login, account_server = scope
+            try:
+                pnl_values.update(
+                    desk.coordinator.journal.daily_pnl_for_month(
+                        year,
+                        month,
+                        account_login=account_login,
+                        account_server=account_server,
+                    )
+                )
+            except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+                pnl_label.configure(text=f"P&L unavailable: {error}", fg=COLORS["red"])
+            else:
+                month_total = sum(pnl_values.values())
+                pnl_label.configure(
+                    text=f"Login {account_login} @ {account_server} · Month: {month_total:+.2f}",
+                    fg=COLORS["green"] if month_total >= 0 else COLORS["red"],
+                )
 
         first_weekday, day_count = monthrange(year, month)
         for day_number in range(1, day_count + 1):
@@ -294,9 +332,30 @@ def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
         wraplength=760,
         padx=10,
     ).pack(side="left", fill="x", expand=True)
+    scope = _verified_account_scope(desk)
+    if scope is None:
+        tk.Label(
+            parent,
+            text=(
+                "Trade-learning data unavailable: refresh with a verified MT5 account "
+                "login and server. No unscoped journal report was loaded."
+            ),
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            justify="left",
+            wraplength=950,
+            padx=12,
+            pady=10,
+        ).pack(fill="x")
+        return
+    account_login, account_server = scope
     try:
-        report = desk.coordinator.journal.learning_report()
-    except (OSError, sqlite3.Error, ValueError) as error:
+        report = desk.coordinator.journal.learning_report(
+            limit=25,
+            account_login=account_login,
+            account_server=account_server,
+        )
+    except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
         tk.Label(
             parent,
             text=f"Trade-learning data could not be loaded: {error}",
@@ -313,6 +372,7 @@ def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
     tk.Label(
         parent,
         text=(
+            f"Login {account_login} @ {account_server}   ·   "
             f"Completed positions: {report.completed_trades}   ·   "
             f"Wins: {report.wins}   ·   Losses: {report.losses}   ·   "
             f"Breakeven: {report.breakeven}   ·   Net recorded P/L: "
@@ -358,27 +418,11 @@ def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
     ).pack(fill="x")
     memory_card = desk._card(parent, "LOCAL EPISODIC MEMORY · AUTOMATED TRADE REFLECTIONS")
     memory_card.pack(fill="x", pady=(0, 8))
-    try:
-        reflections = desk.coordinator.journal.recent_trade_reflections(limit=10)
-    except (OSError, sqlite3.Error, ValueError) as error:
-        memory_text = f"Trade reflections could not be loaded: {error}"
-        memory_color = COLORS["red"]
-    else:
-        memory_text = "\n".join(
-            f"Account {item.account_login} · {item.symbol} {item.side} · "
-            f"{item.strategy_id or 'unattributed strategy'} · "
-            f"{item.actual_net_r:+.2f}R"
-            f"{' · HIGH-IMPACT EVENT' if item.high_impact_event else ''}: "
-            f"{item.reflection}"
-            if item.actual_net_r is not None
-            else (
-                f"Account {item.account_login} · {item.symbol} {item.side} · "
-                f"{item.strategy_id or 'unattributed strategy'} · net {item.net_pnl:+.2f}: "
-                f"{item.reflection}"
-            )
-            for item in reflections
-        ) or "No completed trades have been reflected into local memory yet."
-        memory_color = COLORS["text"]
+    memory_text = (
+        "Unavailable: local reflections are keyed by login only, not server. "
+        "They are hidden until the memory store is server-scoped."
+    )
+    memory_color = COLORS["muted"]
     tk.Label(
         memory_card,
         text=memory_text,

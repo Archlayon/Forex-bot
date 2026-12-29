@@ -285,43 +285,11 @@ st.caption("Closed positions from the local SQLite journal, not the legacy CSV. 
 if not JOURNAL_PATH.exists():
     st.info("No trade journal found yet.")
 else:
-    try:
-        journal = DemoTradeJournal(JOURNAL_PATH, read_only=True)
-        logins = journal.account_logins()
-        if not logins:
-            st.info("The journal has no completed deals yet.")
-        else:
-            login = st.selectbox(
-                "Account",
-                logins,
-                format_func=lambda x: "Legacy / unattributed" if x == -1 else f"Login {x}",
-                key="journal_account_selectbox",
-            )
-            report = journal.learning_report(limit=1, account_login=login)
-
-            n = report.completed_trades
-            metric_columns = st.columns(4)
-            metric_columns[0].metric("Completed trades", n, border=True)
-            metric_columns[1].metric(
-                "Win / loss / flat",
-                f"{report.wins} / {report.losses} / {report.breakeven}",
-                border=True,
-            )
-            metric_columns[2].metric(
-                "Win rate",
-                f"{report.wins / n:.0%}" if n else "n/a",
-                border=True,
-            )
-            metric_columns[3].metric(
-                "Net P/L",
-                f"{report.net_pnl:+,.2f}" if n else "n/a",
-                border=True,
-            )
-            if n < MIN_TRADES:
-                st.caption(f"Only {n} closed trades: too few to draw conclusions.")
-            st.caption("Not R-multiples. Demo test orders may be included if run on a demo login.")
-    except sqlite3.Error as error:
-        st.warning(f"Journal unavailable: {error}")
+    st.info(
+        "Account-scoped performance is unavailable here: this dashboard is offline and "
+        "has no verified MT5 login-and-server identity. Historical login labels alone "
+        "are not enough to safely select a report."
+    )
 
 st.divider()
 positions_column, checks_column = st.columns([1.5, 1])
