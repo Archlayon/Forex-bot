@@ -76,6 +76,7 @@ class RestartPendingReconciliationTests(unittest.TestCase):
             position_id=9001,
             order_ticket=order_ticket,
             account_login=77,
+            account_server="Practice-A",
             magic_number=DESK_MAGIC,
         )
 
@@ -98,6 +99,9 @@ class RestartPendingReconciliationTests(unittest.TestCase):
             stop_loss=1.09,
             take_profit=1.12,
             order_type="BUY",
+            account_login=77,
+            account_server="Practice-A",
+            account_trade_mode=0,
         )
         coordinator.order_state.mark_order_unknown(
             symbol="EURUSD",

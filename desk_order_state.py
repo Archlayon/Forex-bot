@@ -48,6 +48,26 @@ class OrderStateRecord:
     deal_ticket: int | None = None
     executed_volume: float | None = None
     deal_tickets: tuple[int, ...] = ()
+    # NULL for pre-binding rows. These fields describe durable account scope;
+    # they are not broker correlation metadata.
+    account_login: int | None = None
+    account_server: str | None = None
+    account_trade_mode: int | None = None
+    correlation_id: str | None = None
+
+    @property
+    def account_scope_is_legacy(self) -> bool:
+        """Whether this row predates account binding (all scope fields NULL)."""
+        return (
+            self.account_login is None
+            and self.account_server is None
+            and self.account_trade_mode is None
+        )
+
+    @property
+    def account_scoped(self) -> bool:
+        """Whether this row has a complete durable account identity."""
+        return not self.account_scope_is_legacy
 
 
 @dataclass(frozen=True)
@@ -292,6 +312,10 @@ class DemoOrderStateStore:
                 deal_ticket INTEGER,
                 executed_volume REAL,
                 deal_tickets TEXT NOT NULL DEFAULT '[]',
+                account_login INTEGER,
+                account_server TEXT,
+                account_trade_mode INTEGER,
+                correlation_id TEXT,
                 PRIMARY KEY (symbol, closed_bar_timestamp)
             );
             CREATE TABLE IF NOT EXISTS daily_risk_state (
@@ -318,19 +342,38 @@ class DemoOrderStateStore:
                 "INSERT INTO store_identity (id, store_uuid) VALUES (1, ?)",
                 (self._store_uuid,),
             )
-        columns = {
-            row[1] for row in self._conn.execute("PRAGMA table_info(order_state)").fetchall()
-        }
-        if "reservation_token" not in columns:
-            self._conn.execute("ALTER TABLE order_state ADD COLUMN reservation_token TEXT")
-        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(order_state)")}
-        if "deal_ticket" not in columns:
-            self._conn.execute("ALTER TABLE order_state ADD COLUMN deal_ticket INTEGER")
-        if "executed_volume" not in columns:
-            self._conn.execute("ALTER TABLE order_state ADD COLUMN executed_volume REAL")
-        if "deal_tickets" not in columns:
-            self._conn.execute("ALTER TABLE order_state ADD COLUMN deal_tickets TEXT NOT NULL DEFAULT '[]'")
+        # Finish the initial schema/identity bootstrap before the explicit
+        # migration transaction below (new-store identity may still be pending).
         self._conn.commit()
+        # Additive, nullable migrations preserve every existing row and leave
+        # legacy account scope explicitly unknown. Take the SQLite write lock
+        # before inspecting columns so concurrent initializers cannot race an
+        # ALTER TABLE against the same older database.
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            columns = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(order_state)").fetchall()
+            }
+            migrations = (
+                ("reservation_token", "TEXT"),
+                ("deal_ticket", "INTEGER"),
+                ("executed_volume", "REAL"),
+                ("deal_tickets", "TEXT NOT NULL DEFAULT '[]'"),
+                ("account_login", "INTEGER"),
+                ("account_server", "TEXT"),
+                ("account_trade_mode", "INTEGER"),
+                ("correlation_id", "TEXT"),
+            )
+            for name, declaration in migrations:
+                if name not in columns:
+                    self._conn.execute(
+                        f"ALTER TABLE order_state ADD COLUMN {name} {declaration}"
+                    )
+                    columns.add(name)
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
         self.close()
 
     def _load_from_db(self) -> None:
@@ -338,7 +381,8 @@ class DemoOrderStateStore:
         rows = self._conn.execute(
             "SELECT symbol, side, closed_bar_timestamp, order_attempted_at, "
             "order_type, volume, stop_loss, take_profit, broker_ticket, "
-            "magic_number, comment, state, updated_at, deal_ticket, executed_volume, deal_tickets FROM order_state"
+            "magic_number, comment, state, updated_at, deal_ticket, executed_volume, deal_tickets, "
+            "account_login, account_server, account_trade_mode, correlation_id FROM order_state"
         ).fetchall()
         for row in rows:
             record = self._order_record_from_row(row)
@@ -361,6 +405,12 @@ class DemoOrderStateStore:
 
     @staticmethod
     def _order_record_from_row(row: tuple) -> OrderStateRecord:
+        account_login = row[16] if len(row) > 16 else None
+        account_server = row[17] if len(row) > 17 else None
+        account_trade_mode = row[18] if len(row) > 18 else None
+        scope = (account_login, account_server, account_trade_mode)
+        if not all(value is None for value in scope) and any(value is None for value in scope):
+            raise RuntimeError("Persisted order attempt has incomplete account binding")
         return OrderStateRecord(
             symbol=row[0],
             side=row[1],
@@ -378,7 +428,30 @@ class DemoOrderStateStore:
             deal_ticket=row[13] if len(row) > 13 else None,
             executed_volume=row[14] if len(row) > 14 else None,
             deal_tickets=tuple(json.loads(row[15] or "[]")) if len(row) > 15 else (),
+            account_login=account_login,
+            account_server=account_server,
+            account_trade_mode=account_trade_mode,
+            correlation_id=row[19] if len(row) > 19 else None,
         )
+
+    @staticmethod
+    def _validated_account_scope(
+        account_login: int | None,
+        account_server: str | None,
+        account_trade_mode: int | None,
+    ) -> tuple[int | None, str | None, int | None]:
+        values = (account_login, account_server, account_trade_mode)
+        if all(value is None for value in values):
+            return None, None, None
+        if any(value is None for value in values):
+            raise ValueError("Account binding must provide login, server, and trade mode together")
+        if type(account_login) is not int or account_login <= 0:
+            raise ValueError("Account login must be an exact positive integer")
+        if not isinstance(account_server, str) or not account_server.strip():
+            raise ValueError("Account server must be a nonempty string")
+        if type(account_trade_mode) is not int:
+            raise ValueError("Account trade mode must be an exact integer")
+        return account_login, account_server.strip(), account_trade_mode
 
     def _refresh_order_states(self) -> None:
         """Refresh the cache from SQLite, including writes by other processes."""
@@ -387,7 +460,8 @@ class DemoOrderStateStore:
             rows = self._conn.execute(
                 "SELECT symbol, side, closed_bar_timestamp, order_attempted_at, "
                 "order_type, volume, stop_loss, take_profit, broker_ticket, "
-                "magic_number, comment, state, updated_at, deal_ticket, executed_volume, deal_tickets FROM order_state"
+                "magic_number, comment, state, updated_at, deal_ticket, executed_volume, deal_tickets, "
+                "account_login, account_server, account_trade_mode, correlation_id FROM order_state"
             ).fetchall()
         finally:
             self.close()
@@ -406,10 +480,23 @@ class DemoOrderStateStore:
         stop_loss: float | None,
         take_profit: float | None,
         order_type: str = "BUY",
+        account_login: int | None = None,
+        account_server: str | None = None,
+        account_trade_mode: int | None = None,
     ) -> OrderAttemptReservation:
-        """Atomically reserve a bar and return whether this caller won."""
+        """Atomically reserve a bar and return whether this caller won.
+
+        Account scope is optional for legacy callers, but when provided the
+        complete broker identity is persisted with the pre-submit row. The
+        correlation ID is local durable metadata only; no broker-side support
+        or reconciliation authority is implied.
+        """
+        account_login, account_server, account_trade_mode = self._validated_account_scope(
+            account_login, account_server, account_trade_mode
+        )
         now = int(time.time())
         token = uuid.uuid4().hex
+        correlation_id = uuid.uuid4().hex
         self._open_connection()
         try:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -419,19 +506,23 @@ class DemoOrderStateStore:
                 INSERT INTO order_state
                     (symbol, side, closed_bar_timestamp, order_attempted_at,
                      order_type, volume, stop_loss, take_profit, state, updated_at,
-                     reservation_token)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?)
+                     reservation_token, account_login, account_server,
+                     account_trade_mode, correlation_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol, closed_bar_timestamp) DO NOTHING
                 """,
                 (symbol, side, closed_bar_timestamp, now, order_type, volume,
-                 stop_loss, take_profit, now, token),
+                 stop_loss, take_profit, now, token, account_login, account_server,
+                 account_trade_mode, correlation_id),
             )
             acquired = cursor.rowcount == 1
             row = self._conn.execute(
                 """
                 SELECT symbol, side, closed_bar_timestamp, order_attempted_at,
                        order_type, volume, stop_loss, take_profit, broker_ticket,
-                       magic_number, comment, state, updated_at
+                       magic_number, comment, state, updated_at, deal_ticket,
+                       executed_volume, deal_tickets, account_login, account_server,
+                       account_trade_mode, correlation_id
                 FROM order_state WHERE symbol=? AND closed_bar_timestamp=?
                 """,
                 (symbol, closed_bar_timestamp),
@@ -555,6 +646,101 @@ class DemoOrderStateStore:
             state="partial", token=reservation_token, comment=reason, broker_ticket=broker_ticket,
             deal_ticket=deal_ticket, executed_volume=executed_volume, deal_tickets=deal_tickets)
 
+    def reconcile_order_filled_if_ticket_unique(
+        self, *, symbol: str, closed_bar_timestamp: int, broker_ticket: int,
+        account_login: int, account_server: str, account_trade_mode: int,
+        deal_ticket: int | None = None, executed_volume: float | None = None,
+        deal_tickets: tuple[int, ...] = (), magic_number: int | None = None,
+        comment: str | None = None,
+    ) -> bool:
+        """Atomically resolve only if no other durable row claims these tickets.
+
+        SQLite's write transaction serializes this scan/update across processes.
+        Legacy or malformed-scope rows that claim a candidate ticket are treated
+        as collisions because their account namespace cannot be proven.
+        """
+        identity = self._validated_account_scope(
+            account_login, account_server, account_trade_mode
+        )
+        if identity[0] is None or type(broker_ticket) is not int or broker_ticket <= 0:
+            return False
+        tickets = {broker_ticket}
+        if deal_ticket is not None:
+            if type(deal_ticket) is not int or deal_ticket <= 0:
+                return False
+            tickets.add(deal_ticket)
+        if any(type(ticket) is not int or ticket <= 0 for ticket in deal_tickets):
+            return False
+        tickets.update(deal_tickets)
+
+        self._open_connection()
+        changed = False
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._assert_path_identity(connection=self._conn)
+            rows = self._conn.execute(
+                "SELECT symbol, side, closed_bar_timestamp, order_attempted_at, "
+                "order_type, volume, stop_loss, take_profit, broker_ticket, "
+                "magic_number, comment, state, updated_at, deal_ticket, executed_volume, "
+                "deal_tickets, account_login, account_server, account_trade_mode, correlation_id "
+                "FROM order_state"
+            ).fetchall()
+            for row in rows:
+                other = self._order_record_from_row(row)
+                if (other.symbol, other.closed_bar_timestamp) == (symbol, closed_bar_timestamp):
+                    continue
+                other_tickets: set[int] = set()
+                malformed = False
+                for value in (other.broker_ticket, other.deal_ticket, *other.deal_tickets):
+                    if value is None:
+                        continue
+                    if type(value) is not int or value <= 0:
+                        malformed = True
+                        break
+                    other_tickets.add(value)
+                if not malformed and not (tickets & other_tickets):
+                    continue
+                other_scope = (other.account_login, other.account_server, other.account_trade_mode)
+                if all(value is None for value in other_scope):
+                    # An unscoped legacy row may belong to this account.
+                    if malformed or tickets & other_tickets:
+                        self._conn.rollback()
+                        return False
+                    continue
+                try:
+                    validated_other = self._validated_account_scope(*other_scope)
+                except ValueError:
+                    self._conn.rollback()
+                    return False
+                if validated_other == identity and (malformed or tickets & other_tickets):
+                    self._conn.rollback()
+                    return False
+            now = int(time.time())
+            cursor = self._conn.execute(
+                "UPDATE order_state SET state='filled', broker_ticket=?, magic_number=COALESCE(?, magic_number), "
+                "comment=COALESCE(?, comment), updated_at=?, deal_ticket=COALESCE(?, deal_ticket), "
+                "executed_volume=COALESCE(?, executed_volume), deal_tickets=? "
+                "WHERE symbol=? AND closed_bar_timestamp=? AND state IN ('submitted','unknown','partial') "
+                "AND account_login=? AND account_server=? AND account_trade_mode=?",
+                (broker_ticket, magic_number, comment, now, deal_ticket, executed_volume,
+                 json.dumps(sorted(set(deal_tickets))), symbol, closed_bar_timestamp, *identity),
+            )
+            changed = cursor.rowcount == 1
+            if changed:
+                self._assert_path_identity(connection=self._conn)
+                self._conn.commit()
+            else:
+                self._conn.rollback()
+        except Exception:
+            if self._conn is not None:
+                self._conn.rollback()
+            raise
+        finally:
+            self.close()
+        if changed:
+            self._refresh_order_states()
+        return changed
+
     def reconcile_order_filled(self, *, symbol: str, closed_bar_timestamp: int,
                                broker_ticket: int, magic_number: int | None = None,
                                comment: str | None = None, deal_ticket: int | None = None,
@@ -600,7 +786,8 @@ class DemoOrderStateStore:
             row = self._conn.execute(
                 "SELECT symbol, side, closed_bar_timestamp, order_attempted_at, "
                 "order_type, volume, stop_loss, take_profit, broker_ticket, "
-                "magic_number, comment, state, updated_at, deal_ticket, executed_volume, deal_tickets FROM order_state "
+                "magic_number, comment, state, updated_at, deal_ticket, executed_volume, deal_tickets, "
+                "account_login, account_server, account_trade_mode, correlation_id FROM order_state "
                 "WHERE symbol=? AND closed_bar_timestamp=?",
                 (symbol, closed_bar_timestamp),
             ).fetchone()

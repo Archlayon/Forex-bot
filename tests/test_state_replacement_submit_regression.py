@@ -144,6 +144,7 @@ def test_swap_after_reservation_is_rechecked_before_fake_submit(tmp_path, monkey
                 symbol=SYMBOL, side="BUY", closed_bar_timestamp=BAR,
                 volume=0.01, stop_loss=1.09, take_profit=1.12,
                 order_type="BUY",
+                account_login=77, account_server="Practice-A", account_trade_mode=0,
                 submit=lambda: fake_submissions.append("called") or "filled; ticket 42",
             )
         assert fake_submissions == [], "gateway must not run on an unverified state path"
@@ -236,6 +237,7 @@ def test_atomic_db_and_marker_swap_between_identity_check_and_submit(tmp_path, m
                 symbol=SYMBOL, side="BUY", closed_bar_timestamp=BAR,
                 volume=0.01, stop_loss=1.09, take_profit=1.12,
                 order_type="BUY",
+                account_login=77, account_server="Practice-A", account_trade_mode=0,
                 submit=lambda: fake_submissions.append("called") or "filled; ticket 42",
             )
         except Exception as error:

@@ -26,10 +26,10 @@ class RuntimeIdentityHardeningTests(unittest.TestCase):
     def test_deal_login_must_be_positive_exact_int(self):
         account = AccountSnapshot(1000, 1000, 0, "USD", 77, server="Practice-A")
         for login in (77,):
-            self.assertTrue(_history_deals_match_account(account, (SimpleNamespace(account_login=login),)))
+            self.assertTrue(_history_deals_match_account(account, (SimpleNamespace(account_login=login, account_server="Practice-A"),)))
         for login in (True, 77.0, 0, -1, 78):
             with self.subTest(login=login):
-                self.assertFalse(_history_deals_match_account(account, (SimpleNamespace(account_login=login),)))
+                self.assertFalse(_history_deals_match_account(account, (SimpleNamespace(account_login=login, account_server="Practice-A"),)))
 
     def test_account_trade_mode_must_be_exact_int(self):
         for mode in (True, 0.0):

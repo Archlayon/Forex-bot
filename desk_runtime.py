@@ -242,16 +242,20 @@ def _history_deals_match_account(account: Any, deals: Any) -> bool:
     if (
         type(login) is not int
         or login <= 0
-        or not isinstance(server, str)
+        or type(server) is not str
         or not server.strip()
         or type(mode) is not int
     ):
         return False
+    expected_server = server.strip()
     try:
         return all(
             type(deal.account_login) is int
             and deal.account_login > 0
             and deal.account_login == login
+            and type(deal.account_server) is str
+            and bool(deal.account_server.strip())
+            and deal.account_server == expected_server
             for deal in deals
         )
     except (AttributeError, TypeError):
@@ -819,141 +823,263 @@ class DeskAgentCoordinator:
         deals: Sequence[DemoDeal],
         pending_orders: Sequence[PendingOrder] | None = None,
     ) -> str:
-        """Resolve durable pre-submit records from fresh broker evidence only."""
+        """Reconcile only attempts bound to this exact account and broker tickets."""
         unresolved = self.order_state.unresolved_order_attempts()
         if not unresolved:
             return ""
-        account_login = broker.account.login if broker.account is not None else None
+        account = broker.account
+        current_identity_valid = (
+            account is not None
+            and type(account.login) is int
+            and account.login > 0
+            and type(account.server) is str
+            and bool(account.server.strip())
+            and type(account.trade_mode) is int
+        )
         reconciled = 0
+
+        def finite_number(value: object) -> bool:
+            if type(value) not in {int, float}:
+                return False
+            try:
+                return math.isfinite(value)
+            except (TypeError, ValueError, OverflowError):
+                return False
+
         # The gateway history query is bounded to 30 days. Older attempts cannot
-        # be discharged using a partial lookback, even if the visible deals sum up.
+        # be discharged using a partial lookback.
         history_cutoff = int(time.time()) - 30 * 24 * 60 * 60
-        for record in unresolved:
-            if record.order_attempted_at <= 0 or record.order_attempted_at < history_cutoff:
-                continue
-            with self.order_state.reservation_lock(record.symbol, record.closed_bar_timestamp):
-                record = self.order_state.get_order_state(record.symbol, record.closed_bar_timestamp)
+        for pending_record in unresolved:
+            with self.order_state.reservation_lock(
+                pending_record.symbol, pending_record.closed_bar_timestamp
+            ):
+                record = self.order_state.get_order_state(
+                    pending_record.symbol, pending_record.closed_bar_timestamp
+                )
                 if record is None or record.state not in {"submitted", "unknown", "partial"}:
                     continue
-                def symbol_matches(broker_symbol: str) -> bool:
+
+                # Legacy attempts have no account anchor. Never adopt the current
+                # account identity, even when a same-symbol ticket is visible.
+                persisted_identity_valid = (
+                    type(getattr(record, "account_login", None)) is int
+                    and record.account_login > 0
+                    and type(getattr(record, "account_server", None)) is str
+                    and bool(record.account_server.strip())
+                    and type(getattr(record, "account_trade_mode", None)) is int
+                )
+                identity_matches = (
+                    current_identity_valid
+                    and persisted_identity_valid
+                    and record.account_login == account.login
+                    and record.account_server == account.server
+                    and record.account_trade_mode == account.trade_mode
+                )
+                if not identity_matches:
+                    if record.state == "submitted":
+                        self.order_state.reconcile_order_unknown(
+                            symbol=record.symbol,
+                            closed_bar_timestamp=record.closed_bar_timestamp,
+                            reason=(
+                                "Attempt account identity is missing, malformed, or differs "
+                                "from the currently verified account; reconciliation is ambiguous."
+                            ),
+                            broker_ticket=record.broker_ticket,
+                            deal_ticket=record.deal_ticket,
+                            executed_volume=record.executed_volume,
+                        )
+                    continue
+                # Attempt timestamps are persisted as Unix UTC seconds via time.time();
+                # malformed legacy values are not coerced or guessed.
+                if (
+                    type(record.order_attempted_at) is not int
+                    or record.order_attempted_at <= 0
+                    or record.order_attempted_at < history_cutoff
+                ):
+                    continue
+
+                def symbol_matches(broker_symbol: object) -> bool:
+                    if type(broker_symbol) is not str or not broker_symbol:
+                        return False
                     return (
                         broker_symbol == record.symbol
                         or any(broker_symbol == record.symbol + suffix for suffix in SYMBOL_SUFFIXES)
                         or any(record.symbol == broker_symbol + suffix for suffix in SYMBOL_SUFFIXES)
                     )
 
-                def is_matching_entry(deal: DemoDeal) -> bool:
-                    timestamp = deal.timestamp / 1000 if deal.timestamp > 100_000_000_000 else deal.timestamp
-                    known_deal_tickets = set(record.deal_tickets)
-                    if record.deal_ticket is not None:
-                        known_deal_tickets.add(record.deal_ticket)
-                    # Economics/time are never sufficient correlation: a later
-                    # unrelated same-symbol deal must not discharge an attempt.
-                    if record.broker_ticket is not None and record.broker_ticket > 0:
-                        ticket_identity_matches = deal.order_ticket == record.broker_ticket
-                    elif known_deal_tickets:
-                        ticket_identity_matches = deal.ticket in known_deal_tickets
-                    else:
-                        ticket_identity_matches = False
-                    return (
-                        account_login is not None
-                        and deal.account_login == account_login
-                        and deal.magic_number == DESK_MAGIC
-                        and symbol_matches(deal.symbol)
-                        and deal.side == record.side
-                        and deal.entry.upper() in {"IN", "ENTRY_IN"}
-                        and deal.ticket > 0
-                        and deal.order_ticket > 0
-                        and ticket_identity_matches
-                        and record.order_attempted_at - 5 <= timestamp <= record.order_attempted_at + 120
-                        and math.isfinite(deal.volume)
-                        and deal.volume > 0
-                    )
-
-
-                candidates = [deal for deal in deals if is_matching_entry(deal)]
-                groups: dict[int, list[DemoDeal]] = {}
-                seen_deal_tickets: set[int] = set()
-                for deal in candidates:
-                    if deal.ticket in seen_deal_tickets:
-                        continue
-                    seen_deal_tickets.add(deal.ticket)
-                    groups.setdefault(deal.order_ticket, []).append(deal)
-                if record.broker_ticket is not None:
-                    selected_ticket = record.broker_ticket if record.broker_ticket in groups else None
-                elif record.deal_ticket is not None or record.deal_tickets:
-                    known = set(record.deal_tickets)
-                    if record.deal_ticket is not None:
-                        known.add(record.deal_ticket)
-                    selected = [ticket for ticket, items in groups.items()
-                                if any(item.ticket in known for item in items)]
-                    selected_ticket = selected[0] if len(selected) == 1 else None
+                # Tickets are the sole correlation key. Time, side, symbol,
+                # magic and volume can reject contradictory evidence, never
+                # select a deal for an attempt.
+                known_deal_tickets = set()
+                raw_deal_tickets = tuple(record.deal_tickets or ())
+                if any(type(ticket) is not int or ticket <= 0 for ticket in raw_deal_tickets):
+                    candidate_tickets_valid = False
                 else:
+                    candidate_tickets_valid = True
+                    known_deal_tickets.update(raw_deal_tickets)
+                if record.deal_ticket is not None:
+                    if type(record.deal_ticket) is not int or record.deal_ticket <= 0:
+                        candidate_tickets_valid = False
+                    else:
+                        known_deal_tickets.add(record.deal_ticket)
+                if record.broker_ticket is not None and (
+                    type(record.broker_ticket) is not int or record.broker_ticket <= 0
+                ):
+                    candidate_tickets_valid = False
+                if not candidate_tickets_valid:
+                    continue
+
+                ticketed_deals: list[DemoDeal] = []
+                for deal in deals:
+                    # A persisted order ticket or deal ticket is required before
+                    # any broker row is relevant to this attempt.
+                    order_ticket = getattr(deal, "order_ticket", None)
+                    deal_ticket = getattr(deal, "ticket", None)
+                    ticket_relevant = (
+                        record.broker_ticket is not None
+                        and order_ticket == record.broker_ticket
+                    ) or (type(deal_ticket) is int and deal_ticket in known_deal_tickets)
+                    if not ticket_relevant:
+                        continue
+                    login = getattr(deal, "account_login", None)
+                    server = getattr(deal, "account_server", None)
+                    identity_fields_valid = (
+                        type(login) is int
+                        and login > 0
+                        and type(server) is str
+                        and bool(server.strip())
+                        and type(getattr(deal, "magic_number", None)) is int
+                        and type(deal_ticket) is int
+                        and deal_ticket > 0
+                        and type(order_ticket) is int
+                        and order_ticket > 0
+                    )
+                    if not identity_fields_valid:
+                        ticketed_deals = []
+                        break
+                    if (
+                        login != record.account_login
+                        or server != record.account_server
+                        or deal.magic_number != DESK_MAGIC
+                        or not symbol_matches(getattr(deal, "symbol", None))
+                        or getattr(deal, "side", None) != record.side
+                        or type(getattr(deal, "entry", None)) is not str
+                        or deal.entry.upper() not in {"IN", "ENTRY_IN"}
+                        or not finite_number(getattr(deal, "volume", None))
+                        or deal.volume <= 0
+                    ):
+                        ticketed_deals = []
+                        break
+                    ticketed_deals.append(deal)
+
+                # Duplicate deal IDs are never added twice. Conflicting copies
+                # make the evidence ambiguous and cannot establish a fill.
+                by_deal_ticket: dict[int, DemoDeal] = {}
+                conflicting_duplicate = False
+                for deal in ticketed_deals:
+                    prior = by_deal_ticket.get(deal.ticket)
+                    if prior is not None and prior != deal:
+                        conflicting_duplicate = True
+                        break
+                    by_deal_ticket[deal.ticket] = deal
+                if conflicting_duplicate or not ticketed_deals:
+                    matching_deals: list[DemoDeal] = []
                     selected_ticket = None
-                matching_deals = groups.get(selected_ticket, []) if selected_ticket is not None else []
+                else:
+                    groups: dict[int, list[DemoDeal]] = {}
+                    for deal in by_deal_ticket.values():
+                        groups.setdefault(deal.order_ticket, []).append(deal)
+                    if record.broker_ticket is not None:
+                        selected_ticket = record.broker_ticket
+                        selected_deals = groups.get(selected_ticket, [])
+                        known_tickets_agree = (
+                            not known_deal_tickets
+                            or known_deal_tickets.issubset(set(by_deal_ticket))
+                            and all(by_deal_ticket[ticket].order_ticket == selected_ticket
+                                    for ticket in known_deal_tickets)
+                        )
+                    elif known_deal_tickets:
+                        selected_orders = {
+                            by_deal_ticket[ticket].order_ticket
+                            for ticket in known_deal_tickets
+                            if ticket in by_deal_ticket
+                        }
+                        all_known_present = known_deal_tickets.issubset(set(by_deal_ticket))
+                        known_tickets_agree = all_known_present and len(selected_orders) == 1
+                        selected_ticket = next(iter(selected_orders)) if known_tickets_agree else None
+                        selected_deals = groups.get(selected_ticket, []) if selected_ticket is not None else []
+                    else:
+                        selected_ticket = None
+                        selected_deals = []
+                        known_tickets_agree = False
+                    matching_deals = selected_deals if known_tickets_agree else []
+
+                # Active orders are relevant only when their broker ticket is
+                # already tied to the attempt by its persisted or matched ticket.
+                matching_pending: list[PendingOrder] = []
+                if pending_orders is not None and selected_ticket is not None:
+                    malformed_pending = False
+                    for order in pending_orders:
+                        ticket = getattr(order, "ticket", None)
+                        if ticket != selected_ticket:
+                            continue
+                        if (
+                            type(getattr(order, "account_login", None)) is not int
+                            or order.account_login != record.account_login
+                            or type(getattr(order, "magic_number", None)) is not int
+                            or order.magic_number != DESK_MAGIC
+                            or getattr(order, "side", None) != record.side
+                            or not symbol_matches(getattr(order, "symbol", None))
+                            or not finite_number(getattr(order, "volume_current", None))
+                            or order.volume_current < 0
+                        ):
+                            malformed_pending = True
+                            break
+                        matching_pending.append(order)
+                    if malformed_pending:
+                        matching_deals = []
+
                 deal_tickets = tuple(sorted({item.ticket for item in matching_deals}))
                 filled_volume = sum(item.volume for item in matching_deals)
-
-                def pending_matches(order: PendingOrder) -> bool:
-                    if account_login is None or order.account_login != account_login:
-                        return False
-                    if order.magic_number != DESK_MAGIC or order.side != record.side:
-                        return False
-                    if not symbol_matches(order.symbol):
-                        return False
-                    if selected_ticket is not None and order.ticket != selected_ticket:
-                        return False
-                    if record.broker_ticket is not None and order.ticket != record.broker_ticket:
-                        return False
-                    timestamp = order.timestamp
-                    return timestamp <= 0 or timestamp >= record.order_attempted_at - 5
-
-                matching_pending = [
-                    order for order in (pending_orders or ())
-                    if pending_matches(order)
-                ]
                 requested = record.volume
+                requested_valid = finite_number(requested)
                 exact_volume = (
-                    math.isfinite(filled_volume)
-                    and math.isfinite(requested)
+                    bool(matching_deals)
+                    and finite_number(filled_volume)
+                    and requested_valid
                     and requested > 0
                     and abs(filled_volume - requested) <= max(1e-8, requested * 1e-8)
                 )
-                if matching_deals and exact_volume and pending_orders is not None and not matching_pending:
-                    self.order_state.reconcile_order_filled(
+                if exact_volume and pending_orders is not None and not matching_pending:
+                    filled = self.order_state.reconcile_order_filled_if_ticket_unique(
                         symbol=record.symbol,
                         closed_bar_timestamp=record.closed_bar_timestamp,
                         broker_ticket=selected_ticket,
+                        account_login=record.account_login,
+                        account_server=record.account_server,
+                        account_trade_mode=record.account_trade_mode,
                         magic_number=DESK_MAGIC,
-                        deal_ticket=deal_tickets[-1] if deal_tickets else None,
+                        deal_ticket=deal_tickets[-1],
                         executed_volume=filled_volume,
                         deal_tickets=deal_tickets,
-                        comment="Reconciled from all matching account-bound entry deals; no remainder order is open.",
+                        comment="Reconciled by account-bound broker ticket; no remainder order is open.",
                     )
-                    reconciled += 1
+                    if filled:
+                        reconciled += 1
                     continue
 
                 if matching_deals:
-                    pending_volumes = [order.volume_current for order in matching_pending]
-                    pending_volume = (
-                        f"{sum(pending_volumes):g}"
-                        if all(math.isfinite(value) and value >= 0 for value in pending_volumes)
-                        else "unknown"
-                    )
-                    reason = (
-                        f"Partial broker exposure remains unresolved: {filled_volume:g} of "
-                        f"{requested:g} volume matched across deal tickets {deal_tickets}; "
-                        f"{len(matching_pending)} matching pending order(s) with "
-                        f"{pending_volume} volume remain. "
-                        + ("Open-order state was not verified." if pending_orders is None else
-                           "Exact full requested volume and no remainder order were not both verified.")
-                    )
+                    requested_text = f"{requested:g}" if requested_valid else "invalid"
                     self.order_state.reconcile_order_partial(
                         symbol=record.symbol,
                         closed_bar_timestamp=record.closed_bar_timestamp,
-                        reason=reason,
-                        broker_ticket=selected_ticket or record.broker_ticket,
-                        deal_ticket=deal_tickets[-1] if deal_tickets else record.deal_ticket,
+                        reason=(
+                            f"Account-bound broker ticket evidence shows {filled_volume:g} of "
+                            f"{requested_text} volume across deal tickets {deal_tickets}; "
+                            "full fill and absence of a remainder order were not both verified."
+                        ),
+                        broker_ticket=selected_ticket,
+                        deal_ticket=deal_tickets[-1],
                         executed_volume=filled_volume,
                         deal_tickets=deal_tickets,
                     )
@@ -962,8 +1088,8 @@ class DeskAgentCoordinator:
                         symbol=record.symbol,
                         closed_bar_timestamp=record.closed_bar_timestamp,
                         reason=(
-                            "Submitted attempt has no uniquely matching fresh entry deal; "
-                            "open orders and prior positions cannot establish execution."
+                            "No conclusive account-bound broker ticket evidence was available; "
+                            "empty history, open orders, and positions cannot prove rejection or execution."
                         ),
                         broker_ticket=record.broker_ticket,
                         deal_ticket=record.deal_ticket,
@@ -971,7 +1097,7 @@ class DeskAgentCoordinator:
                     )
         remaining = len(self.order_state.unresolved_order_attempts())
         if remaining:
-            return f"{remaining} durable order attempt(s) remain unresolved; broker evidence is incomplete or exposure is partial."
+            return f"{remaining} durable order attempt(s) remain unresolved; account-bound broker evidence is incomplete or ambiguous."
         return f"{reconciled} durable order attempt(s) reconciled."
 
     def reset_portfolio_kill_switch(
@@ -1489,6 +1615,14 @@ class DeskAgentCoordinator:
                         pending_account = self.gateway.read_snapshot(SYMBOLS).account
                         pending_identity_stable = (
                             pending_account is not None
+                            and type(pending_account.login) is int
+                            and pending_account.login > 0
+                            and type(pending_account.server) is str
+                            and bool(pending_account.server.strip())
+                            and type(pending_account.trade_mode) is int
+                            and type(broker.account.login) is int
+                            and type(broker.account.server) is str
+                            and type(broker.account.trade_mode) is int
                             and pending_account.login == broker.account.login
                             and pending_account.server == broker.account.server
                             and pending_account.trade_mode == broker.account.trade_mode
@@ -1498,7 +1632,8 @@ class DeskAgentCoordinator:
                             or pending_orders is None
                             or not pending_identity_stable
                             or any(
-                                order.account_login != broker.account.login
+                                type(getattr(order, "account_login", None)) is not int
+                                or order.account_login != broker.account.login
                                 for order in pending_orders
                             )
                         ):
@@ -1990,6 +2125,9 @@ class DeskAgentCoordinator:
                                     stop_loss=stop_loss,
                                     take_profit=take_profit,
                                     order_type=analysis.signal,
+                                    account_login=broker.account.login if broker.account is not None else None,
+                                    account_server=broker.account.server if broker.account is not None else None,
+                                    account_trade_mode=broker.account.trade_mode if broker.account is not None else None,
                                     submit=lambda: self._place_order(
                                         pair, analysis, broker.account,
                                         risk_percent=risk_percent,
@@ -2252,17 +2390,32 @@ class DeskAgentCoordinator:
         self, *, symbol: str, side: str, closed_bar_timestamp: int,
         volume: float, stop_loss: float | None, take_profit: float | None,
         order_type: str, submit: Callable[[], OrderReceipt | str],
+        account_login: int | None = None, account_server: str | None = None,
+        account_trade_mode: int | None = None,
     ) -> tuple[str, bool]:
-        """Reserve first; serialize submission against peers and reconciliation."""
+        """Reserve with verified account identity before invoking the gateway."""
         stop = automatic_submission_stop("opening")
         if stop:
-            # Intentionally return before any durable reservation or callback.
+            # Intentionally return before identity checks, reservation or callback.
             return stop, False
+        if (
+            type(account_login) is not int
+            or account_login <= 0
+            or type(account_server) is not str
+            or not account_server.strip()
+            or type(account_trade_mode) is not int
+        ):
+            return (
+                "BLOCKED: verified account login, server, and trade mode are required; "
+                "no order reservation or submission was made.",
+                False,
+            )
         with self.order_state.reservation_lock(symbol, closed_bar_timestamp):
             reservation = self.order_state.reserve_order_attempt(
                 symbol=symbol, side=side, closed_bar_timestamp=closed_bar_timestamp,
                 volume=volume, stop_loss=stop_loss, take_profit=take_profit,
-                order_type=order_type,
+                order_type=order_type, account_login=account_login,
+                account_server=account_server, account_trade_mode=account_trade_mode,
             )
             if not reservation.acquired or reservation.owner_token is None:
                 return ("BLOCKED: this symbol/bar already has a durable reservation; "
