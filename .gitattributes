@@ -1,0 +1,2 @@
+tools/mt5_readonly_checks/*/*.bat text eol=crlf
+tools/mt5_readonly_checks/*/*.cmd text eol=crlf
