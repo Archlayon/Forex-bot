@@ -9,7 +9,6 @@ from unittest import mock
 import mt5_demo
 from mt5_demo import DESK_MAGIC, MT5DemoGateway
 
-
 ACCOUNT = dict(trade_mode=0, login=123, server="Broker-Demo")
 POSITION = SimpleNamespace(
     ticket=42, symbol="EURUSD", magic=DESK_MAGIC, type=0, volume=0.10,

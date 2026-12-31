@@ -33,8 +33,6 @@ from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from typing import Any, Callable
 
-from native_instance_guard import acquire_native_instance_guard
-
 from desk_agents import (
     FinanceCalendarAgent,
     NewsResearchAgent,
@@ -75,6 +73,7 @@ from native_desk_views import (
     configure_pnl_tags,
     pnl_tag,
 )
+from native_instance_guard import acquire_native_instance_guard
 from telegram_alerts import send_telegram_status, validate_telegram_credentials
 
 POLL_SECONDS = 60

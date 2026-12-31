@@ -30,7 +30,6 @@ from unittest import mock
 import desk_windows_state_guard_candidate as candidate
 from desk_order_state import DemoOrderStateStore
 
-
 SYMBOL = "EURUSD"
 BAR = 1_735_689_600
 ACCOUNT = {

@@ -1,9 +1,9 @@
 """Offline specification tests; these never import or contact MT5/network code."""
 
-from dataclasses import replace
-from decimal import Decimal
 import threading
 import unittest
+from dataclasses import replace
+from decimal import Decimal
 
 from research_state_authority import (
     AuthorityError,
@@ -24,7 +24,6 @@ from research_state_authority import (
     UnknownState,
     claim_or_fail_closed,
 )
-
 
 ACCOUNT_A = "demo-account-A"
 ACCOUNT_B = "demo-account-B"

@@ -4,11 +4,11 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
 import unittest
+from pathlib import Path
 
 from research_durable_authority import (
     AccountNotEnrolled,

@@ -17,7 +17,6 @@ import pytest
 import desk_order_state
 from desk_order_state import DemoOrderStateStore
 
-
 BAR = 1_735_689_600
 SYMBOL = "EURUSD"
 

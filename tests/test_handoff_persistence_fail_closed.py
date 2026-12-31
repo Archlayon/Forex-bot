@@ -17,7 +17,6 @@ from desk_order_state import DemoOrderStateStore
 from desk_runtime import DeskAgentCoordinator, _OrderOutcomePersistenceError, _persist_order_result
 from mt5_demo import OrderReceipt
 
-
 SYMBOL = "EURUSD"
 BAR = 1_735_689_600
 ACCOUNT = {

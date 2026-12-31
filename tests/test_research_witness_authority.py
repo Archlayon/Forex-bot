@@ -6,9 +6,17 @@ from threading import Barrier
 import pytest
 
 from research_witness_authority import (
-    AccountIdentity, AlreadyConsumed, AppendOnlyWitnessFake, DuplicateKeyMismatch,
-    EvidenceRejected, IntegrityViolation, ResearchAuthorityClient,
-    SimulatedWorkerCrash, UnresolvedOutcome, WitnessUnavailable, WitnessEvent,
+    AccountIdentity,
+    AlreadyConsumed,
+    AppendOnlyWitnessFake,
+    DuplicateKeyMismatch,
+    EvidenceRejected,
+    IntegrityViolation,
+    ResearchAuthorityClient,
+    SimulatedWorkerCrash,
+    UnresolvedOutcome,
+    WitnessEvent,
+    WitnessUnavailable,
 )
 
 ACCOUNT = AccountIdentity("SyntheticBroker", "DEMO-SERVER", "login-001", "demo")

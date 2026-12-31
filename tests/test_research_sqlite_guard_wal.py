@@ -19,7 +19,6 @@ import pytest
 
 import desk_windows_state_guard_candidate as candidate
 
-
 _CHILD_COMMIT_AND_CRASH = r"""
 import os, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1], timeout=10.0)

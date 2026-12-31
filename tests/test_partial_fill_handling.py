@@ -5,14 +5,20 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from desk_agents import PairAnalysis
 from desk_journal import DemoTradeJournal
 from desk_order_state import DemoOrderStateStore
 from desk_runtime import DeskAgentCoordinator, _persist_order_result
 from mt5_demo import (
-    DESK_MAGIC, AccountSnapshot, BrokerSnapshot, DemoDeal, MT5DemoGateway,
-    OrderReceipt, PairSnapshot, PendingOrder,
+    DESK_MAGIC,
+    AccountSnapshot,
+    BrokerSnapshot,
+    DemoDeal,
+    MT5DemoGateway,
+    OrderReceipt,
+    PairSnapshot,
+    PendingOrder,
 )
-from desk_agents import PairAnalysis
 
 
 class PartialFillHandlingTests(unittest.TestCase):
@@ -359,7 +365,7 @@ class PartialFillHandlingTests(unittest.TestCase):
             root = Path(temporary)
             journal = DemoTradeJournal(root / "journal.sqlite3")
             store = DemoOrderStateStore(journal.path)
-            reservation = store.reserve_order_attempt(
+            store.reserve_order_attempt(
                 symbol="EURUSD", side="BUY", closed_bar_timestamp=457,
                 volume=0.12, stop_loss=99.9, take_profit=100.2,
             )

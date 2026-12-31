@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import streamlit as st
 
-from desk_journal import DemoTradeJournal
 from desk_paths import JOURNAL_PATH
 
 BASE_DIR = Path(__file__).resolve().parent

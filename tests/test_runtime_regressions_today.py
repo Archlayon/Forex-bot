@@ -4,7 +4,6 @@ import time
 import unittest
 from unittest import mock
 
-from desk_runtime import DeskAgentCoordinator
 from mt5_demo import AccountSnapshot, OrderReceipt
 from test_demo_forward_safety import FakeGateway
 

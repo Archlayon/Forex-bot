@@ -5,7 +5,6 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from desk_runtime import DeskAgentCoordinator
 from mt5_demo import (
     DESK_MAGIC,
     AccountSnapshot,

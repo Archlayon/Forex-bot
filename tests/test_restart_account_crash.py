@@ -19,7 +19,6 @@ from desk_order_state import DemoOrderStateStore
 from desk_runtime import DeskAgentCoordinator
 from mt5_demo import DESK_MAGIC, DemoDeal
 
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ACCOUNT_LOGIN = 771234
 ACCOUNT_SERVER = "Offline-Demo-A"

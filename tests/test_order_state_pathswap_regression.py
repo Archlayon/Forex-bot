@@ -12,7 +12,6 @@ import pytest
 
 from desk_order_state import DemoOrderStateStore
 
-
 BAR = 1_735_689_600
 
 

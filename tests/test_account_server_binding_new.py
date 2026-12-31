@@ -4,7 +4,6 @@ import pytest
 
 from mt5_demo import AccountSnapshot, BrokerSnapshot, MT5DemoGateway
 
-
 LOGIN = 77123
 SERVER = "Demo-Alpha"
 MODE = 0

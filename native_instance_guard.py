@@ -18,7 +18,6 @@ import threading
 from pathlib import Path
 from typing import Any
 
-
 WINDOWS_MUTEX_NAME = r"Local\InstitutionalQuantDesk.NativeDesk.Singleton.v1"
 ERROR_ALREADY_EXISTS = 183
 

@@ -14,7 +14,6 @@ about Win32 sharing semantics.
 """
 from __future__ import annotations
 
-from contextlib import closing
 import errno
 import os
 import sqlite3
@@ -22,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 # Keep direct ``python tests/test_experimental_sidecar_handoff.py`` execution
@@ -30,8 +30,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import desk_windows_state_guard_candidate as candidate
-
+# Intentional: this import follows the direct-run sys.path bootstrap above.
+import desk_windows_state_guard_candidate as candidate  # noqa: E402
 
 _CHILD_COMMIT_AND_CRASH = r"""
 import os, sqlite3, sys

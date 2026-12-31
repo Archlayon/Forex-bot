@@ -4,7 +4,6 @@ from dataclasses import fields
 from unittest.mock import patch
 
 from desk_agents import Candle
-from desk_backtest_journal import BacktestSetup
 from desk_backtest import (
     BacktestCosts,
     BacktestDiagnostics,
@@ -13,6 +12,7 @@ from desk_backtest import (
     _simulate_window_trades,
     run_strategy_validation,
 )
+from desk_backtest_journal import BacktestSetup
 from run_strategy_backtest import fmt_diagnostics
 
 

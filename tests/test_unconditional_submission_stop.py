@@ -6,9 +6,9 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from desk_runtime import DeskAgentCoordinator, RiskStatus
 import mt5_demo
 import test_demo_forward_safety as cycle_fakes
+from desk_runtime import DeskAgentCoordinator, RiskStatus
 from mt5_demo import MT5DemoGateway, automatic_submission_stop
 
 

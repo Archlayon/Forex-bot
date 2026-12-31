@@ -17,7 +17,6 @@ import desk_runtime
 from desk_order_state import DemoOrderStateStore
 from desk_runtime import DeskAgentCoordinator
 
-
 SYMBOL = "EURUSD"
 BAR = 1_735_689_600
 ACCOUNT = {

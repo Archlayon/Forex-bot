@@ -1,7 +1,6 @@
 """Offline regression coverage for in-flight reservation safety."""
 from __future__ import annotations
 
-import multiprocessing
 import os
 import sqlite3
 import tempfile

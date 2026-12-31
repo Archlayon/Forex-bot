@@ -22,16 +22,15 @@ and skips the Win32 comparison.
 """
 from __future__ import annotations
 
-from contextlib import closing
 import hashlib
 import json
-import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
+from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:

@@ -10,18 +10,17 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from desk_order_state import DemoOrderStateStore
 from desk_runtime import DESK_MAGIC, DeskAgentCoordinator
 from mt5_demo import AccountSnapshot, BrokerSnapshot, DemoDeal
-
 
 SYMBOL = "EURUSD"
 BAR = 1_900_000_000

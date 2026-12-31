@@ -14,7 +14,6 @@ from mt5_demo import (
     _supported_order_filling_modes,
 )
 
-
 # MT5 symbol filling values are bit flags (1/2), while request filling values
 # are enum values (0/1/2). The test deliberately models the two namespaces.
 MT5_CONSTANTS = dict(

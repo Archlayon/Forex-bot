@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 
-
 AT_FDCWD = -100
 RENAME_EXCHANGE = 2
 _UNSUPPORTED_EXCHANGE_ERRNOS = {

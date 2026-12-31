@@ -9,7 +9,6 @@ import pytest
 import desk_order_state
 from desk_order_state import DemoOrderStateStore
 
-
 SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 
 

@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import errno
 import os
-from pathlib import Path
 import stat
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import desk_order_state

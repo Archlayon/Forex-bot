@@ -1,8 +1,9 @@
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
+
 from desk_runtime import _history_deals_match_account, _read_identity_bound_history
-from native_desk import _fresh_demo_snapshot_matches
 from mt5_demo import AccountSnapshot
+from native_desk import _fresh_demo_snapshot_matches
 
 
 class RuntimeIdentityHardeningTests(unittest.TestCase):

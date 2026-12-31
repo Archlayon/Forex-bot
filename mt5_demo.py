@@ -5,10 +5,10 @@ import importlib
 import math
 import threading
 import time
-from numbers import Integral
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import wraps
+from numbers import Integral
 from typing import Any, Callable, Mapping, ParamSpec, TypeVar
 
 from desk_agents import Candle, PairAnalysis, calculate_volume

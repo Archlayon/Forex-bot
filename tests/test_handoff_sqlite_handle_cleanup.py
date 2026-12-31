@@ -1,7 +1,7 @@
 """Cross-platform regression coverage for the real-handoff SQLite helper."""
-from pathlib import Path
 import sqlite3
 import unittest
+from pathlib import Path
 from unittest import mock
 
 if __package__:
