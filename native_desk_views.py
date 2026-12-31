@@ -8,21 +8,20 @@ from datetime import date, datetime, timezone
 from tkinter import ttk
 from typing import Protocol
 
-from desk_journal import TradeLearningReport, TradeReflection
+from desk_journal import TradeLearningReport
 from desk_runtime import DeskCycle
 from mt5_demo import DESK_MAGIC
 from native_desk_theme import COLORS
 
 
 class LearningJournal(Protocol):
-    def learning_report(self) -> TradeLearningReport: ...
-
-    def recent_trade_reflections(
+    def learning_report(
         self,
-        limit: int = 20,
+        limit: int = 25,
         *,
-        account_login: int | None = None,
-    ) -> tuple[TradeReflection, ...]: ...
+        account_login: int,
+        account_server: str,
+    ) -> TradeLearningReport: ...
 
 
 class DailyJournal(Protocol):
@@ -30,7 +29,14 @@ class DailyJournal(Protocol):
 
     def save_daily_note(self, journal_date: str, note: str) -> None: ...
 
-    def daily_pnl_for_month(self, year: int, month: int) -> dict[int, float]: ...
+    def daily_pnl_for_month(
+        self,
+        year: int,
+        month: int,
+        *,
+        account_login: int,
+        account_server: str,
+    ) -> dict[int, float]: ...
 
 
 class LearningCoordinator(Protocol):
@@ -67,6 +73,7 @@ class LearningPageHost(Protocol):
 
 class DailyJournalPageHost(Protocol):
     coordinator: DailyJournalCoordinator
+    last_cycle: DeskCycle | None
 
     def refresh(self) -> None: ...
 
@@ -90,6 +97,23 @@ def configure_pnl_tags(table: ttk.Treeview) -> None:
     table.tag_configure("pnl_positive", foreground=COLORS["green"])
     table.tag_configure("pnl_negative", foreground=COLORS["red"])
     table.tag_configure("pnl_even", foreground=COLORS["text"])
+
+
+def _cached_account_scope(desk: object) -> tuple[int, str] | None:
+    """Return a valid pair from the cached last cycle; this is not a live check."""
+    cycle = getattr(desk, "last_cycle", None)
+    account = getattr(cycle, "account", None)
+    login = getattr(account, "login", None)
+    server = getattr(account, "server", None)
+    if (
+        isinstance(login, bool)
+        or not isinstance(login, int)
+        or login <= 0
+        or not isinstance(server, str)
+        or not server.strip()
+    ):
+        return None
+    return login, server.strip()
 
 
 def build_daily_journal_page(desk: DailyJournalPageHost, parent: tk.Misc) -> None:
@@ -189,17 +213,32 @@ def build_daily_journal_page(desk: DailyJournalPageHost, parent: tk.Misc) -> Non
         day_buttons.clear()
         year, month = month_state
         month_label.configure(text=f"{month_name[month]} {year}")
-        try:
-            pnl_values.clear()
-            pnl_values.update(desk.coordinator.journal.daily_pnl_for_month(year, month))
-        except (OSError, sqlite3.Error, ValueError) as error:
-            pnl_label.configure(text=f"P&L unavailable: {error}", fg=COLORS["red"])
-        else:
-            month_total = sum(pnl_values.values())
+        pnl_values.clear()
+        scope = _cached_account_scope(desk)
+        if scope is None:
             pnl_label.configure(
-                text=f"Month: {month_total:+.2f}",
-                fg=COLORS["green"] if month_total >= 0 else COLORS["red"],
+                text="P&L unavailable: a complete login/server pair is required in the cached last cycle",
+                fg=COLORS["muted"],
             )
+        else:
+            account_login, account_server = scope
+            try:
+                pnl_values.update(
+                    desk.coordinator.journal.daily_pnl_for_month(
+                        year,
+                        month,
+                        account_login=account_login,
+                        account_server=account_server,
+                    )
+                )
+            except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+                pnl_label.configure(text=f"P&L unavailable: {error}", fg=COLORS["red"])
+            else:
+                month_total = sum(pnl_values.values())
+                pnl_label.configure(
+                    text=f"Login {account_login} @ {account_server} · Month: {month_total:+.2f}",
+                    fg=COLORS["green"] if month_total >= 0 else COLORS["red"],
+                )
 
         first_weekday, day_count = monthrange(year, month)
         for day_number in range(1, day_count + 1):
@@ -294,9 +333,30 @@ def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
         wraplength=760,
         padx=10,
     ).pack(side="left", fill="x", expand=True)
+    scope = _cached_account_scope(desk)
+    if scope is None:
+        tk.Label(
+            parent,
+            text=(
+                "Trade-learning data unavailable: no complete login/server identity is present in the cached last cycle. "
+                "No unscoped journal report was loaded."
+            ),
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            justify="left",
+            wraplength=950,
+            padx=12,
+            pady=10,
+        ).pack(fill="x")
+        return
+    account_login, account_server = scope
     try:
-        report = desk.coordinator.journal.learning_report()
-    except (OSError, sqlite3.Error, ValueError) as error:
+        report = desk.coordinator.journal.learning_report(
+            limit=25,
+            account_login=account_login,
+            account_server=account_server,
+        )
+    except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
         tk.Label(
             parent,
             text=f"Trade-learning data could not be loaded: {error}",
@@ -313,6 +373,7 @@ def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
     tk.Label(
         parent,
         text=(
+            f"Cached last-cycle account {account_login} @ {account_server}   ·   "
             f"Completed positions: {report.completed_trades}   ·   "
             f"Wins: {report.wins}   ·   Losses: {report.losses}   ·   "
             f"Breakeven: {report.breakeven}   ·   Net recorded P/L: "
@@ -359,26 +420,21 @@ def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
     memory_card = desk._card(parent, "LOCAL EPISODIC MEMORY · AUTOMATED TRADE REFLECTIONS")
     memory_card.pack(fill="x", pady=(0, 8))
     try:
-        reflections = desk.coordinator.journal.recent_trade_reflections(limit=10)
-    except (OSError, sqlite3.Error, ValueError) as error:
-        memory_text = f"Trade reflections could not be loaded: {error}"
-        memory_color = COLORS["red"]
-    else:
+        reflections = desk.coordinator.journal.recent_trade_reflections(
+            limit=20, account_login=account_login, account_server=account_server
+        )
         memory_text = "\n".join(
-            f"Account {item.account_login} · {item.symbol} {item.side} · "
-            f"{item.strategy_id or 'unattributed strategy'} · "
-            f"{item.actual_net_r:+.2f}R"
-            f"{' · HIGH-IMPACT EVENT' if item.high_impact_event else ''}: "
-            f"{item.reflection}"
-            if item.actual_net_r is not None
-            else (
-                f"Account {item.account_login} · {item.symbol} {item.side} · "
-                f"{item.strategy_id or 'unattributed strategy'} · net {item.net_pnl:+.2f}: "
-                f"{item.reflection}"
-            )
-            for item in reflections
-        ) or "No completed trades have been reflected into local memory yet."
+            f"{row.symbol} {row.side} · {row.strategy_id} · {row.session}/{row.market_regime} · "
+            f"event={'yes' if row.high_impact_event else 'no'} · "
+            f"net R {row.actual_net_r:+.2f}: {row.reflection}"
+            if row.actual_net_r is not None
+            else f"{row.symbol} {row.side} · {row.strategy_id} · {row.session}/{row.market_regime} · reflection unavailable: {row.reflection}"
+            for row in reflections
+        ) or "No completed-trade reflections are stored for this scoped account yet."
         memory_color = COLORS["text"]
+    except Exception as error:
+        memory_text = f"Server-scoped reflections could not be read; no unscoped fallback was used ({type(error).__name__})."
+        memory_color = COLORS["red"]
     tk.Label(
         memory_card,
         text=memory_text,
@@ -393,7 +449,7 @@ def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
     tk.Label(
         parent,
         text=(
-            "Optional local-model review uses only the current account's recent numeric "
+            "Optional local-model review uses only the scoped cached last-cycle account's recent numeric "
             "trade outcomes and market tags. It is separate from deterministic memory "
             "and cannot change rankings, strategy rules, approvals, or orders."
         ),
@@ -413,7 +469,7 @@ def build_learning_page(desk: LearningPageHost, parent: tk.Misc) -> None:
             "and session/event tags in SQLite; it is structured memory, not a vector database or an LLM. "
             "Five or more scored same-regime matches with at least 80% losses and negative total R trigger a memory-critic "
             "veto for new entries. This conservative veto cannot open trades or alter strategy rules. "
-            "Tick-path reviews report MFE/MAE and time-to-extremes when MT5 provides complete history. "
+            "Tick-path review remains disabled until the gateway binds both login and server before and during broker-history reads. "
             "Alternative exits are hypothetical gross-R estimates that exclude costs and slippage; "
             "partial or unavailable history is labeled and is not treated as scored evidence. "
             "Small samples are descriptive, not proof of an edge. "

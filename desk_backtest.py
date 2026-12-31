@@ -3,11 +3,13 @@ from __future__ import annotations
 import bisect
 import math
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from statistics import median
 from typing import Sequence
 
 from desk_agents import ATR_PERIOD, SLOW_PERIOD, STOP_ATR_MULTIPLIER, Candle
+from desk_backtest_journal import BacktestSetup, format_setup_journal_report
 from desk_strategy import (
     BASELINE_STRATEGY,
     STRATEGY_CANDIDATES,
@@ -48,6 +50,7 @@ class BacktestTrade:
     entry_price: float | None = None
     exit_price: float | None = None
     stop_distance: float | None = None
+    setup_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +104,7 @@ class BacktestReport:
     diagnostics: BacktestDiagnostics = BacktestDiagnostics()
     train_diagnostics: BacktestDiagnostics = BacktestDiagnostics()
     holdout_diagnostics: BacktestDiagnostics = BacktestDiagnostics()
+    setup_journal: tuple[BacktestSetup, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -147,6 +151,7 @@ class _OpenTrade:
     target: float
     stop_distance: float
     entry_time: int
+    setup_id: str | None = None
 
 
 def _atr(candles: Sequence[Candle], end: int, period: int = ATR_PERIOD) -> float | None:
@@ -180,6 +185,157 @@ def _metrics(trades: Sequence[BacktestTrade], unresolved: int) -> BacktestMetric
     )
 
 
+def _journal_market_type(
+    biases: tuple[str | None, ...],
+    side: str,
+    h1: Sequence[Candle],
+    h1_index: int,
+    current_atr: float | None,
+    m5: Sequence[Candle],
+    m5_index: int,
+    point: float,
+) -> tuple[str, float | None, float | None]:
+    prior_atrs = [
+        value
+        for index in range(max(0, h1_index - 20), h1_index)
+        if (value := _atr(h1, index)) is not None and math.isfinite(value) and value > 0
+    ]
+    volatility_ratio = None
+    if (
+        current_atr is not None
+        and math.isfinite(current_atr)
+        and current_atr > 0
+        and len(prior_atrs) >= 5
+    ):
+        baseline = median(prior_atrs)
+        if baseline > 0:
+            volatility_ratio = current_atr / baseline
+    direction = "UP" if side == "BUY" else "DOWN"
+    known_biases = sum(bias in {"UP", "DOWN"} for bias in biases)
+    aligned_biases = sum(bias == direction for bias in biases)
+    if volatility_ratio is not None and volatility_ratio >= 1.5:
+        market_type = "volatile"
+    elif known_biases < 3:
+        market_type = "unknown"
+    elif aligned_biases >= 3:
+        market_type = "trend"
+    else:
+        market_type = "range"
+
+    recent = m5[max(0, m5_index - 19) : m5_index + 1]
+    range_size_points = None
+    if recent and point > 0:
+        range_size_points = (max(bar.high for bar in recent) - min(bar.low for bar in recent)) / point
+    return market_type, volatility_ratio, range_size_points
+
+
+def _net_r_after_costs(
+    side: str,
+    entry: float,
+    exit_price: float,
+    stop_distance: float,
+    entry_time: int,
+    exit_time: int,
+    tick_size: float,
+    tick_value: float,
+    costs: BacktestCosts,
+) -> float:
+    price_r = (
+        (exit_price - entry) / stop_distance
+        if side == "BUY"
+        else (entry - exit_price) / stop_distance
+    )
+    risk_per_lot = stop_distance / tick_size * tick_value
+    commission_r = costs.commission_per_lot_round_turn / risk_per_lot
+    held_nights = max(0, exit_time // 86400 - entry_time // 86400)
+    swap_rate = costs.swap_long_per_lot_night if side == "BUY" else costs.swap_short_per_lot_night
+    return price_r - commission_r + (swap_rate * held_nights) / risk_per_lot
+
+
+def _counterfactual_exit(
+    m5: Sequence[Candle],
+    signals_by_index: dict[int, str | None],
+    *,
+    entry_index: int,
+    last: int,
+    side: str,
+    entry: float,
+    entry_time: int,
+    stop_distance: float,
+    reward_risk: float,
+    point: float,
+    tick_size: float,
+    tick_value: float,
+    costs: BacktestCosts,
+) -> tuple[int | None, str | None, float | None]:
+    slippage = costs.slippage_points_per_side * point
+    stop = entry - stop_distance if side == "BUY" else entry + stop_distance
+    target = entry + stop_distance * reward_risk if side == "BUY" else entry - stop_distance * reward_risk
+    for index in range(entry_index, last):
+        candle = m5[index]
+        next_bar = m5[index + 1]
+        next_spread = max(0.0, next_bar.spread_points) * point
+        signal = signals_by_index.get(index)
+        exit_price = None
+        exit_reason = None
+        if side == "BUY":
+            if candle.low <= stop:
+                exit_price = min(stop, candle.open) - slippage
+                exit_reason = "stop (worst-case if both hit)"
+            elif candle.high >= target:
+                exit_price = target - slippage
+                exit_reason = "target"
+            elif signal == "SELL":
+                exit_price = next_bar.open - slippage
+                exit_reason = "opposite signal"
+        else:
+            spread = max(0.0, candle.spread_points) * point
+            ask_high = candle.high + spread
+            ask_low = candle.low + spread
+            if ask_high >= stop:
+                exit_price = max(stop, candle.open + spread) + slippage
+                exit_reason = "stop (worst-case if both hit)"
+            elif ask_low <= target:
+                exit_price = target + slippage
+                exit_reason = "target"
+            elif signal == "BUY":
+                exit_price = next_bar.open + next_spread + slippage
+                exit_reason = "opposite signal"
+        if exit_price is not None:
+            net_r = _net_r_after_costs(
+                side,
+                entry,
+                exit_price,
+                stop_distance,
+                entry_time,
+                next_bar.timestamp,
+                tick_size,
+                tick_value,
+                costs,
+            )
+            return next_bar.timestamp, exit_reason, net_r
+    return None, None, None
+
+
+def _journal_price_units(
+    net_r: float,
+    stop_distance: float,
+    point: float,
+    symbol: str,
+) -> tuple[float | None, float | None]:
+    net_price = net_r * stop_distance
+    net_points = net_price / point if point > 0 else None
+    upper_symbol = symbol.upper()
+    if upper_symbol.startswith("USDJPY"):
+        pip_size = 0.01
+    elif upper_symbol.startswith(("EURUSD", "GBPUSD")):
+        pip_size = 0.0001
+    else:
+        pip_size = None
+    net_pips = net_price / pip_size if pip_size else None
+    return net_points, net_pips
+
+
 def _simulate_window_trades(
     daily: Sequence[Candle],
     h4: Sequence[Candle],
@@ -197,6 +353,9 @@ def _simulate_window_trades(
     costs: BacktestCosts,
     strategy_id: str = BASELINE_STRATEGY,
     diagnostics: Counter[str] | None = None,
+    setup_journal: list[BacktestSetup] | None = None,
+    symbol: str = "",
+    split_name: str = "",
 ) -> tuple[tuple[BacktestTrade, ...], int]:
     daily_closes = [bar.close for bar in daily]
     h4_closes = [bar.close for bar in h4]
@@ -216,6 +375,80 @@ def _simulate_window_trades(
     trades: list[BacktestTrade] = []
     unresolved = 0
     slippage = costs.slippage_points_per_side * point
+    signals_by_index: dict[int, str | None] = {}
+    journal_indices: dict[str, int] = {}
+    counterfactuals: dict[str, tuple[int, str, float, float, int]] = {}
+
+    def update_setup(setup_id: str | None, **changes: object) -> None:
+        if setup_journal is None or setup_id is None or setup_id not in journal_indices:
+            return
+        row_index = journal_indices[setup_id]
+        setup_journal[row_index] = replace(setup_journal[row_index], **changes)
+
+    def record_setup(
+        index: int,
+        side: str,
+        status: str,
+        skip_reason: str | None,
+        biases: tuple[str | None, ...],
+        h1_index: int,
+        completed_at: int,
+        candle: Candle,
+        next_bar: Candle,
+        current_atr: float | None,
+        entry: float,
+        stop_distance: float | None,
+    ) -> str | None:
+        if setup_journal is None:
+            return None
+        market_type, volatility_ratio, range_size_points = _journal_market_type(
+            biases, side, h1, h1_index, current_atr, m5, index, point
+        )
+        setup_id = f"{symbol}:{strategy_id}:{split_name}:{completed_at}:{index}:{side}"
+        valid_atr = (
+            current_atr
+            if current_atr is not None and math.isfinite(current_atr) and current_atr > 0
+            else None
+        )
+        outcome_kind = (
+            "pending"
+            if status == "taken"
+            else "pending_hypothetical"
+            if stop_distance is not None and entry > 0
+            else "unavailable"
+        )
+        setup_journal.append(
+            BacktestSetup(
+                setup_id=setup_id,
+                symbol=symbol,
+                strategy_id=strategy_id,
+                split=split_name,
+                signal_time=completed_at,
+                entry_time=next_bar.timestamp,
+                side=side,
+                status=status,
+                skip_reason=skip_reason,
+                market_type=market_type,
+                range_size_points=range_size_points,
+                signal_spread_points=float(candle.spread_points),
+                entry_spread_points=float(next_bar.spread_points),
+                h1_atr=valid_atr,
+                volatility_ratio=volatility_ratio,
+                entry_price=entry,
+                stop_distance=stop_distance,
+                outcome_kind=outcome_kind,
+            )
+        )
+        journal_indices[setup_id] = len(setup_journal) - 1
+        if status == "skipped" and stop_distance is not None and entry > 0:
+            counterfactuals[setup_id] = (
+                index + 1,
+                side,
+                entry,
+                stop_distance,
+                next_bar.timestamp,
+            )
+        return setup_id
 
     for index in range(first, last):
         if diagnostics is not None:
@@ -247,8 +480,28 @@ def _simulate_window_trades(
             index,
             m5_closes=m5_closes,
         )
+        if setup_journal is not None:
+            signals_by_index[index] = signal
         next_bar = m5[index + 1]
         next_spread = max(0.0, next_bar.spread_points) * point
+        biases = (daily_bias, h4_bias, h1_bias, m30_bias, m15_bias)
+        current_atr = (
+            _atr(h1, h1_index)
+            if signal is not None and (position is None or setup_journal is not None)
+            else None
+        )
+        setup_stop_distance = (
+            current_atr * STOP_ATR_MULTIPLIER
+            if current_atr is not None and math.isfinite(current_atr) and current_atr > 0
+            else None
+        )
+        candidate_entry = (
+            next_bar.open + next_spread + slippage
+            if signal == "BUY"
+            else next_bar.open - slippage
+            if signal == "SELL"
+            else None
+        )
 
         if position is not None:
             exit_price: float | None = None
@@ -311,14 +564,57 @@ def _simulate_window_trades(
                         position.entry,
                         exit_price,
                         position.stop_distance,
+                        position.setup_id,
                     )
                 )
+                net_points, net_pips = _journal_price_units(
+                    net_r, position.stop_distance, point, symbol
+                )
+                update_setup(
+                    position.setup_id,
+                    outcome_kind="actual",
+                    exit_time=next_bar.timestamp,
+                    exit_reason=exit_reason,
+                    net_r=net_r,
+                    net_points=net_points,
+                    net_pips=net_pips,
+                )
+                if signal is not None and candidate_entry is not None:
+                    record_setup(
+                        index,
+                        signal,
+                        "skipped",
+                        "position_exit_priority",
+                        biases,
+                        h1_index,
+                        completed_at,
+                        candle,
+                        next_bar,
+                        current_atr,
+                        candidate_entry,
+                        setup_stop_distance,
+                    )
                 position = None
                 if diagnostics is not None:
                     diagnostics["position_exit"] += 1
                 continue
 
         if position is not None:
+            if signal is not None and candidate_entry is not None:
+                record_setup(
+                    index,
+                    signal,
+                    "skipped",
+                    "position_already_open",
+                    biases,
+                    h1_index,
+                    completed_at,
+                    candle,
+                    next_bar,
+                    current_atr,
+                    candidate_entry,
+                    setup_stop_distance,
+                )
             if diagnostics is not None:
                 diagnostics["open_position"] += 1
             continue
@@ -328,10 +624,24 @@ def _simulate_window_trades(
             continue
         if diagnostics is not None:
             diagnostics["usable_signals"] += 1
-        atr = _atr(h1, h1_index)
+        atr = current_atr
         if atr is None or not math.isfinite(atr) or atr <= 0:
             if diagnostics is not None:
                 diagnostics["invalid_atr"] += 1
+            record_setup(
+                index,
+                signal,
+                "skipped",
+                "invalid_atr",
+                biases,
+                h1_index,
+                completed_at,
+                candle,
+                next_bar,
+                current_atr,
+                candidate_entry or next_bar.open,
+                None,
+            )
             continue
         if (
             candle.spread_points <= 0
@@ -339,18 +649,42 @@ def _simulate_window_trades(
         ):
             if diagnostics is not None:
                 diagnostics["rejected_spread"] += 1
+            record_setup(
+                index,
+                signal,
+                "skipped",
+                "spread_missing_or_over_limit",
+                biases,
+                h1_index,
+                completed_at,
+                candle,
+                next_bar,
+                current_atr,
+                candidate_entry or next_bar.open,
+                setup_stop_distance,
+            )
             continue
         stop_distance = atr * STOP_ATR_MULTIPLIER
-        entry = (
-            next_bar.open + next_spread + slippage
-            if signal == "BUY"
-            else next_bar.open - slippage
-        )
+        entry = candidate_entry if candidate_entry is not None else next_bar.open
         stop = entry - stop_distance if signal == "BUY" else entry + stop_distance
         target = (
             entry + stop_distance * reward_risk
             if signal == "BUY"
             else entry - stop_distance * reward_risk
+        )
+        setup_id = record_setup(
+            index,
+            signal,
+            "taken",
+            None,
+            biases,
+            h1_index,
+            completed_at,
+            candle,
+            next_bar,
+            current_atr,
+            entry,
+            stop_distance,
         )
         position = _OpenTrade(
             signal,
@@ -359,12 +693,46 @@ def _simulate_window_trades(
             target,
             stop_distance,
             next_bar.timestamp,
+            setup_id,
         )
         if diagnostics is not None:
             diagnostics["opened_positions"] += 1
 
     if position is not None:
         unresolved = 1
+        update_setup(position.setup_id, outcome_kind="unresolved")
+    if setup_journal is not None:
+        for setup_id, (entry_index, side, entry, stop_distance, entry_time) in counterfactuals.items():
+            exit_time, exit_reason, net_r = _counterfactual_exit(
+                m5,
+                signals_by_index,
+                entry_index=entry_index,
+                last=last,
+                side=side,
+                entry=entry,
+                entry_time=entry_time,
+                stop_distance=stop_distance,
+                reward_risk=reward_risk,
+                point=point,
+                tick_size=tick_size,
+                tick_value=tick_value,
+                costs=costs,
+            )
+            if exit_time is None or exit_reason is None or net_r is None:
+                update_setup(setup_id, outcome_kind="hypothetical_unresolved")
+                continue
+            net_points, net_pips = _journal_price_units(
+                net_r, stop_distance, point, symbol
+            )
+            update_setup(
+                setup_id,
+                outcome_kind="hypothetical",
+                exit_time=exit_time,
+                exit_reason=exit_reason,
+                net_r=net_r,
+                net_points=net_points,
+                net_pips=net_pips,
+            )
     return tuple(trades), unresolved
 
 
@@ -459,6 +827,7 @@ def run_strategy_validation(
         raise ValueError("Not enough post-warmup M5 bars for out-of-sample validation.")
     split = warmup + int(usable * 0.8)
     train_diagnostics: Counter[str] = Counter()
+    train_setup_journal: list[BacktestSetup] = []
     train_trades, train_unresolved = _simulate_window_trades(
         daily, h4, h1, m30, m15, m5,
         start_index=warmup,
@@ -470,9 +839,13 @@ def run_strategy_validation(
         costs=costs,
         strategy_id=strategy_id,
         diagnostics=train_diagnostics,
+        setup_journal=train_setup_journal,
+        symbol=symbol,
+        split_name="train",
     )
     train = _metrics(train_trades, train_unresolved)
     holdout_diagnostics: Counter[str] = Counter()
+    holdout_setup_journal: list[BacktestSetup] = []
     holdout_trades, holdout_unresolved = _simulate_window_trades(
         daily, h4, h1, m30, m15, m5,
         start_index=split,
@@ -484,6 +857,9 @@ def run_strategy_validation(
         costs=costs,
         strategy_id=strategy_id,
         diagnostics=holdout_diagnostics,
+        setup_journal=holdout_setup_journal,
+        symbol=symbol,
+        split_name="holdout",
     )
     holdout = _metrics(holdout_trades, holdout_unresolved)
     walk_start = warmup + usable // 2
@@ -559,6 +935,7 @@ def run_strategy_validation(
         diagnostics=BacktestDiagnostics(**(train_diagnostics + holdout_diagnostics)),
         train_diagnostics=BacktestDiagnostics(**train_diagnostics),
         holdout_diagnostics=BacktestDiagnostics(**holdout_diagnostics),
+        setup_journal=tuple(train_setup_journal + holdout_setup_journal),
     )
 
 
@@ -886,6 +1263,7 @@ def format_validation_report(report: BacktestReport) -> str:
             f"Chronological walk-forward (5 fixed-rule folds): {folds or 'insufficient data'}.",
             report.cost_summary,
             f"LIMITATIONS: {report.warning}",
+            format_setup_journal_report(report.setup_journal),
         )
     )
 

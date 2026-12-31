@@ -26,7 +26,9 @@ from mt5_demo import (
     DESK_MAGIC,
     AccountSnapshot,
     BrokerSnapshot,
+    OrderReceipt,
     PairSnapshot,
+    PositionSnapshot,
 )
 
 BASELINE_STRATEGY = "mtf_sma_baseline"
@@ -69,6 +71,10 @@ class FakeGateway:
         self.server_now = server_now
         self.orders: list = []
         self.closes: list = []
+        self.close_attempts: list = []
+        self.close_account = account
+        self.position_snapshot: tuple[PositionSnapshot, ...] = ()
+        self.positions_available = True
         self._ticket_counter = 0
 
     def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
@@ -101,8 +107,9 @@ class FakeGateway:
             volume_step=0.01,
             digits=5,
             stop_level=0.0,
-            positions=(),
+            positions=self.position_snapshot,
             candles_by_timeframe=candles_by_timeframe,
+            positions_available=self.positions_available,
             server_time=self.server_now,
         )
         return BrokerSnapshot(self.account, (pair,))
@@ -113,19 +120,52 @@ class FakeGateway:
         _ = pair, equity, risk_percent, stop_distance
         return 0.01, "risk sized"
 
-    def place_demo_buy(self, pair, analysis, *, risk_percent, reward_risk):
+    def place_demo_buy(self, pair, analysis, *, risk_percent, reward_risk, expected_account_login=None, expected_server=None, expected_trade_mode=None):
+        if (
+            expected_account_login != self.account.login
+            or expected_server != self.account.server
+            or expected_trade_mode != self.account.trade_mode
+        ):
+            return OrderReceipt("BLOCKED: expected demo account identity changed.", state="not_sent")
         self.orders.append(("demo", "BUY", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk)))
         self._ticket_counter += 1
-        return f"filled; ticket {self._ticket_counter}"
+        return OrderReceipt(
+            f"filled; ticket {self._ticket_counter}",
+            state="filled", broker_ticket=self._ticket_counter,
+            executed_volume=0.01, requested_volume=0.01,
+        )
 
-    def place_demo_sell(self, pair, analysis, *, risk_percent, reward_risk):
+    def place_demo_sell(self, pair, analysis, *, risk_percent, reward_risk, expected_account_login=None, expected_server=None, expected_trade_mode=None):
+        if (
+            expected_account_login != self.account.login
+            or expected_server != self.account.server
+            or expected_trade_mode != self.account.trade_mode
+        ):
+            return OrderReceipt("BLOCKED: expected demo account identity changed.", state="not_sent")
         self.orders.append(("demo", "SELL", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk)))
         self._ticket_counter += 1
-        return f"filled; ticket {self._ticket_counter}"
+        return OrderReceipt(
+            f"filled; ticket {self._ticket_counter}",
+            state="filled", broker_ticket=self._ticket_counter,
+            executed_volume=0.01, requested_volume=0.01,
+        )
 
-    def close_demo_position(self, ticket, symbol):
+    def close_demo_position(self, ticket: int, symbol: str, **identity) -> str:
+        self.close_attempts.append((ticket, symbol, dict(identity)))
+        expected_login = identity.get("expected_account_login")
+        expected_server = identity.get("expected_server")
+        expected_mode = identity.get("required_trade_mode")
+        if expected_login is not None and self.close_account.login != expected_login:
+            return "BLOCKED: connected login changed."
+        if expected_server is not None and self.close_account.server != expected_server:
+            return "BLOCKED: connected server changed."
+        if expected_mode is not None and self.close_account.trade_mode != expected_mode:
+            return "BLOCKED: connected mode changed."
         self.closes.append(("demo", ticket))
-        return "closed"
+        self.position_snapshot = tuple(
+            position for position in self.position_snapshot if position.ticket != ticket
+        )
+        return f"Position {ticket} closed."
 
     def place_live_buy(
         self, pair, analysis, *, risk_percent, reward_risk, live_authorized, expected_account_login
@@ -143,9 +183,28 @@ class FakeGateway:
         )
         return "live sell filled"
 
-    def close_live_position(self, ticket, symbol, *, live_authorized, expected_account_login):
+    def close_live_position(
+        self, ticket, symbol, *, live_authorized, expected_account_login,
+        expected_server, expected_trade_mode
+    ):
+        self.close_attempts.append((ticket, symbol, {
+            "live_authorized": live_authorized,
+            "expected_account_login": expected_account_login,
+            "expected_server": expected_server,
+            "expected_trade_mode": expected_trade_mode,
+        }))
+        if (
+            not live_authorized
+            or self.close_account.login != expected_account_login
+            or self.close_account.server != expected_server
+            or self.close_account.trade_mode != expected_trade_mode
+        ):
+            return "BLOCKED: connected account identity changed."
         self.closes.append(("live", ticket))
-        return "closed"
+        self.position_snapshot = tuple(
+            position for position in self.position_snapshot if position.ticket != ticket
+        )
+        return f"Position {ticket} closed."
 
 
 class DefaultDenyTests(unittest.TestCase):
@@ -213,15 +272,16 @@ class DefaultDenyTests(unittest.TestCase):
     def _run_cycle(self, coordinator: DeskAgentCoordinator, gateway: FakeGateway, account: AccountSnapshot, **overrides):
         """Run one desk cycle with the given gateway and account."""
         coordinator.gateway = gateway
-        return coordinator.run_cycle(
-            auto_demo_enabled=True,
-            allow_live_orders=False,
-            risk_percent=0.5,
-            reward_risk=2,
-            max_daily_loss_percent=5,
-            max_overall_loss_percent=10,
-            **overrides,
-        )
+        options = {
+            "auto_demo_enabled": True,
+            "allow_live_orders": False,
+            "risk_percent": 0.5,
+            "reward_risk": 2,
+            "max_daily_loss_percent": 5,
+            "max_overall_loss_percent": 10,
+        }
+        options.update(overrides)
+        return coordinator.run_cycle(**options)
 
     def _assert_denied(self, gateway: FakeGateway, reports):
         report_list = reports.reports if hasattr(reports, "reports") else [reports]
@@ -247,12 +307,11 @@ class DefaultDenyTests(unittest.TestCase):
 
     # --- Positive control -------------------------------------------------
 
-    def test_positive_control_demo_account_everything_clean(self):
-        """Everything clean: demo account, news and calendar available,
-        no kill switch, valid signal → exactly one order."""
+    def test_source_stop_blocks_clean_demo_account(self):
+        """The unconditional source stop blocks even a clean demo setup."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -266,9 +325,10 @@ class DefaultDenyTests(unittest.TestCase):
             max_daily_loss_percent=5,
             max_overall_loss_percent=10,
         )
-        self._assert_allowed(gateway, reports)
-        self.assertEqual(gateway.orders[0][1], "BUY")
-        self.assertIsNotNone(reports.reports[0].trade_projection)
+        self.assertFalse(reports.can_open)
+        self.assertIn("source-code safety stop", reports.bot_status.lower())
+        self.assertEqual(gateway.orders, [])
+        self.assertEqual(gateway.closes, [])
 
     # --- Default-deny table ---------------------------------------------
 
@@ -276,7 +336,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Live permission but no expected login → no order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -297,7 +357,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Expected login doesn't match → no order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -318,7 +378,7 @@ class DefaultDenyTests(unittest.TestCase):
         """auto_demo_enabled=False → no order and no close."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -337,7 +397,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Journal with 5 consecutive losses → no order, persists across restart."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
 
@@ -374,7 +434,7 @@ class DefaultDenyTests(unittest.TestCase):
         corrupt_path = Path(self.temporary) / "corrupt.json"
         corrupt_path.write_text("{ not valid json", encoding="utf-8")
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, int(time.time())),
         )
         coordinator = DeskAgentCoordinator(
@@ -399,7 +459,7 @@ class DefaultDenyTests(unittest.TestCase):
         """News feed down → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -418,7 +478,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Calendar feed down → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -437,7 +497,7 @@ class DefaultDenyTests(unittest.TestCase):
         """High-impact calendar event near entry → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -454,12 +514,11 @@ class DefaultDenyTests(unittest.TestCase):
         )
         self._assert_denied(gateway, reports)
 
-    def test_kill_switch_latch_survives_winning_close(self):
-        """Kill switch latched on loss streak stays blocked even after a
-        winning close resets the streak; only reset() re-enables entries."""
+    def test_unconditional_stop_remains_after_kill_switch_reset(self):
+        """Resetting the portfolio latch never bypasses the source stop."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -489,8 +548,12 @@ class DefaultDenyTests(unittest.TestCase):
             )
         self._assert_denied(gateway, reports2)
 
-        # Only reset() re-enables entries.
-        coordinator.portfolio_kill_switch.reset()
+        # Reset performs a fresh broker-history sync and captures the journal
+        # fence before re-enabling entries.
+        gateway.read_demo_deals = mock.Mock(return_value=((), "Synced fixture history"))
+        coordinator.reset_portfolio_kill_switch(
+            expected_account_login=77, expected_account_server="Practice-A", expected_trade_mode=0
+        )
         reports3 = coordinator.run_cycle(
             auto_demo_enabled=True,
             risk_percent=0.5,
@@ -498,13 +561,31 @@ class DefaultDenyTests(unittest.TestCase):
             max_daily_loss_percent=5,
             max_overall_loss_percent=10,
         )
-        self._assert_allowed(gateway, reports3)
+        self.assertFalse(reports3.can_open)
+        self.assertIn("source-code safety stop", reports3.bot_status.lower())
+        self.assertEqual(gateway.orders, [])
+
+        # Once a reset fence exists, a later gateway without verifiable history
+        # cannot silently fall back to a stale/local streak.
+        del gateway.read_demo_deals
+        orders_before = len(gateway.orders)
+        reports4 = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self.assertEqual(gateway.orders[orders_before:], [])
+        self.assertFalse(reports4.can_open)
+        self.assertIn("source-code safety stop", reports4.bot_status.lower())
+        self.assertEqual(gateway.orders, [])
 
     def test_failed_journal_sync_blocks_entries(self):
         """Journal sync failure → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         gateway.read_demo_deals = mock.Mock(
@@ -526,7 +607,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Equity below daily loss floor → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(9_000, 9_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(9_000, 9_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         with tempfile.TemporaryDirectory() as td:
@@ -589,12 +670,12 @@ class DefaultDenyTests(unittest.TestCase):
         )
         error_pair = dataclasses.replace(base_pair, error="MT5 symbol not found")
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             candles,
         )
         gateway.read_snapshot = mock.Mock(
             return_value=BrokerSnapshot(
-                AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
                 (error_pair,),
             )
         )
@@ -647,12 +728,12 @@ class DefaultDenyTests(unittest.TestCase):
             server_time=server_now,
         )
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             candles,
         )
         gateway.read_snapshot = mock.Mock(
             return_value=BrokerSnapshot(
-                AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
                 (pair,),
             )
         )
@@ -672,7 +753,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Real account, live permission off → no order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -693,7 +774,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Account with wrong trade mode → no order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 1, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 1, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -762,7 +843,7 @@ class DefaultDenyTests(unittest.TestCase):
                 return 0.01, "risk sized"
 
         gateway = DemoOnlyGateway(
-            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77, server="Practice-A", free_margin=8_000),
             candles,
             server_now,
         )
@@ -784,13 +865,13 @@ class DefaultDenyTests(unittest.TestCase):
         """No server time → WAIT, no order."""
         candles = self._make_candles(300, 60, int(time.time()))
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             candles,
         )
         # server_time=None → completed-bar check returns WAIT
         gateway.read_snapshot = mock.Mock(
             return_value=BrokerSnapshot(
-                AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
                 (
                     PairSnapshot(
                         "EURUSD",
@@ -840,7 +921,7 @@ class DefaultDenyTests(unittest.TestCase):
             for i in range(60)
         )
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             flat_candles,
         )
         coordinator = self._make_coordinator(
@@ -859,7 +940,7 @@ class DefaultDenyTests(unittest.TestCase):
         """News interpreter off → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -876,6 +957,120 @@ class DefaultDenyTests(unittest.TestCase):
             max_overall_loss_percent=10,
         )
         self._assert_denied(gateway, reports)
+
+    def _run_unresolved_loss_case(
+        self, *, positions_available=True, close_server=None, close_login=None, close_mode=None,
+        trade_mode=0, allow_live_orders=False
+    ):
+        now = int(time.time())
+        account = AccountSnapshot(
+            10_000, 9_000, trade_mode, "USD", 77, server="Practice-A", free_margin=8_000
+        )
+        gateway = FakeGateway(account, self._make_candles(300, 60, now))
+        gateway.position_snapshot = (
+            PositionSnapshot(501, "EURUSD", "BUY", 0.01, 0.0, 0.0, -12.0, DESK_MAGIC),
+        )
+        gateway.positions_available = positions_available
+        gateway.close_account = dataclasses.replace(
+            account,
+            server=close_server if close_server is not None else account.server,
+            login=close_login if close_login is not None else account.login,
+            trade_mode=close_mode if close_mode is not None else account.trade_mode,
+        )
+        coordinator = self._make_coordinator(gateway, True, True)
+        coordinator.daily_guard._write({
+            "date": coordinator.daily_guard._trading_date(),
+            "starting_equity": 10_000.0,
+            "overall_starting_equity": 10_000.0,
+            "account_id": 77,
+            "daily_stopped": False,
+            "overall_stopped": False,
+        })
+        coordinator.order_state.unresolved_order_attempts = mock.Mock(
+            return_value=(SimpleNamespace(symbol="EURUSD"),)
+        )
+        coordinator._reconcile_unresolved_order_attempts = mock.Mock(
+            return_value="Unresolved order attempt retained."
+        )
+        reports = self._run_cycle(
+            coordinator,
+            gateway,
+            account,
+            allow_live_orders=allow_live_orders,
+            expected_account_login=77 if allow_live_orders else None,
+        )
+        return gateway, reports
+
+    def test_unresolved_order_keeps_automated_loss_close_blocked(self):
+        gateway, reports = self._run_unresolved_loss_case()
+        self.assertEqual(gateway.orders, [])
+        self.assertEqual(gateway.close_attempts, [])
+        self.assertEqual(gateway.closes, [])
+        self.assertIn("source-code safety stop", reports.bot_status.lower())
+
+    def test_live_authorization_does_not_bypass_automated_close_stop(self):
+        gateway, reports = self._run_unresolved_loss_case(
+            trade_mode=2, allow_live_orders=True
+        )
+        self.assertEqual(gateway.orders, [])
+        self.assertEqual(gateway.close_attempts, [])
+        self.assertEqual(gateway.closes, [])
+        self.assertIn("source-code safety stop", reports.bot_status.lower())
+
+    def test_opposite_position_close_route_remains_identity_bound(self):
+        account = AccountSnapshot(
+            10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000
+        )
+        gateway = FakeGateway(account, self._make_candles(300, 60, int(time.time())))
+        coordinator = self._make_coordinator(gateway, True, True)
+        action = coordinator._close_position(
+            501, "EURUSD", account, allow_live_orders=False,
+        )
+        self.assertIn("source-code safety stop", action.lower())
+        self.assertEqual(gateway.close_attempts, [])
+        self.assertEqual(gateway.closes, [])
+
+    def test_emergency_close_stays_blocked_before_reconnect_checks(self):
+        for identity_change in (
+            {"close_login": 88},
+            {"close_server": "Practice-B"},
+            {"close_mode": 2},
+        ):
+            with self.subTest(identity_change=identity_change):
+                gateway, reports = self._run_unresolved_loss_case(**identity_change)
+                self.assertEqual(gateway.orders, [])
+                self.assertEqual(gateway.close_attempts, [])
+                self.assertEqual(gateway.closes, [])
+                self.assertIn("source-code safety stop", reports.bot_status.lower())
+
+    def test_unavailable_positions_block_emergency_close(self):
+        gateway, _ = self._run_unresolved_loss_case(positions_available=False)
+        self.assertEqual(gateway.orders, [])
+        self.assertEqual(gateway.close_attempts, [])
+        self.assertEqual(gateway.closes, [])
+
+    def test_guard_and_order_store_exceptions_keep_entries_blocked(self):
+        for failure in ("guard", "store"):
+            with self.subTest(failure=failure):
+                now = int(time.time())
+                account = AccountSnapshot(
+                    10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000
+                )
+                gateway = FakeGateway(account, self._make_candles(300, 60, now))
+                coordinator = self._make_coordinator(gateway, True, True)
+                if failure == "guard":
+                    coordinator.daily_guard.evaluate = mock.Mock(side_effect=OSError("disk"))
+                else:
+                    coordinator.order_state.unresolved_order_attempts = mock.Mock(
+                        side_effect=OSError("store unavailable")
+                    )
+                coordinator._reconcile_unresolved_order_attempts = mock.Mock(
+                    return_value="No unresolved order attempt was reconciled."
+                )
+                reports = self._run_cycle(coordinator, gateway, account)
+                self.assertEqual(gateway.orders, [])
+                self.assertEqual(gateway.closes, [])
+                self.assertIn("stopped", reports.bot_status.lower())
 
 
 if __name__ == "__main__":

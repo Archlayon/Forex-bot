@@ -26,7 +26,9 @@ from mt5_demo import (
     DESK_MAGIC,
     AccountSnapshot,
     BrokerSnapshot,
+    OrderReceipt,
     PairSnapshot,
+    PositionSnapshot,
 )
 
 BASELINE_STRATEGY = "mtf_sma_baseline"
@@ -69,6 +71,10 @@ class FakeGateway:
         self.server_now = server_now
         self.orders: list = []
         self.closes: list = []
+        self.close_attempts: list = []
+        self.close_account = account
+        self.position_snapshot: tuple[PositionSnapshot, ...] = ()
+        self.positions_available = True
         self._ticket_counter = 0
 
     def read_snapshot(self, symbols: tuple[str, ...]) -> BrokerSnapshot:
@@ -101,8 +107,9 @@ class FakeGateway:
             volume_step=0.01,
             digits=5,
             stop_level=0.0,
-            positions=(),
+            positions=self.position_snapshot,
             candles_by_timeframe=candles_by_timeframe,
+            positions_available=self.positions_available,
             server_time=self.server_now,
         )
         return BrokerSnapshot(self.account, (pair,))
@@ -113,39 +120,130 @@ class FakeGateway:
         _ = pair, equity, risk_percent, stop_distance
         return 0.01, "risk sized"
 
-    def place_demo_buy(self, pair, analysis, *, risk_percent, reward_risk):
-        self.orders.append(("demo", "BUY", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk)))
+    def _demo_receipt(self, pair, side, *, risk_percent, reward_risk, expected_account_login,
+                      expected_server, expected_trade_mode):
+        if (
+            self.account is None
+            or not self.account.is_demo
+            or self.account.login != expected_account_login
+            or self.account.server != expected_server
+            or self.account.trade_mode != expected_trade_mode
+        ):
+            return OrderReceipt("BLOCKED: connected demo account identity changed.", state="not_sent")
+        self.orders.append(("demo", side, pair.requested_symbol, {
+            "risk_percent": risk_percent,
+            "reward_risk": reward_risk,
+            "expected_account_login": expected_account_login,
+            "expected_server": expected_server,
+            "expected_trade_mode": expected_trade_mode,
+        }))
         self._ticket_counter += 1
-        return f"filled; ticket {self._ticket_counter}"
+        volume = 0.01
+        return OrderReceipt(
+            f"filled; ticket {self._ticket_counter}",
+            state="filled",
+            broker_ticket=self._ticket_counter,
+            deal_ticket=self._ticket_counter + 1000,
+            executed_volume=volume,
+            requested_volume=volume,
+        )
 
-    def place_demo_sell(self, pair, analysis, *, risk_percent, reward_risk):
-        self.orders.append(("demo", "SELL", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk)))
-        self._ticket_counter += 1
-        return f"filled; ticket {self._ticket_counter}"
+    def place_demo_buy(
+        self, pair, analysis, *, risk_percent, reward_risk,
+        expected_account_login, expected_server, expected_trade_mode
+    ):
+        _ = analysis
+        return self._demo_receipt(
+            pair, "BUY", risk_percent=risk_percent, reward_risk=reward_risk,
+            expected_account_login=expected_account_login, expected_server=expected_server,
+            expected_trade_mode=expected_trade_mode,
+        )
 
-    def close_demo_position(self, ticket, symbol):
+    def place_demo_sell(
+        self, pair, analysis, *, risk_percent, reward_risk,
+        expected_account_login, expected_server, expected_trade_mode
+    ):
+        _ = analysis
+        return self._demo_receipt(
+            pair, "SELL", risk_percent=risk_percent, reward_risk=reward_risk,
+            expected_account_login=expected_account_login, expected_server=expected_server,
+            expected_trade_mode=expected_trade_mode,
+        )
+
+    def close_demo_position(
+        self, ticket: int, symbol: str, *, allow_live_orders=False,
+        expected_account_login=None, expected_server=None, required_trade_mode=0
+    ) -> str:
+        self.close_attempts.append((ticket, symbol, {
+            "allow_live_orders": allow_live_orders,
+            "expected_account_login": expected_account_login,
+            "expected_server": expected_server,
+            "required_trade_mode": required_trade_mode,
+        }))
+        if (
+            self.close_account is None
+            or self.close_account.login != expected_account_login
+            or self.close_account.server != expected_server
+            or self.close_account.trade_mode != required_trade_mode
+        ):
+            return "BLOCKED: connected account identity changed."
         self.closes.append(("demo", ticket))
-        return "closed"
+        self.position_snapshot = tuple(p for p in self.position_snapshot if p.ticket != ticket)
+        return f"Position {ticket} closed."
 
     def place_live_buy(
-        self, pair, analysis, *, risk_percent, reward_risk, live_authorized, expected_account_login
+        self, pair, analysis, *, risk_percent, reward_risk, live_authorized,
+        expected_account_login, expected_server, expected_trade_mode
     ):
-        self.orders.append(
-            ("live", "BUY", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk, live_authorized=live_authorized, expected_account_login=expected_account_login))
-        )
-        return "live buy filled"
+        _ = pair, analysis, risk_percent, reward_risk
+        if (
+            not live_authorized
+            or self.account is None
+            or self.account.login != expected_account_login
+            or self.account.server != expected_server
+            or self.account.trade_mode != expected_trade_mode
+            or not self.account.is_real
+        ):
+            return OrderReceipt("BLOCKED: live account identity changed.", state="not_sent")
+        return OrderReceipt("live buy filled", state="filled", broker_ticket=1,
+                            deal_ticket=1001, executed_volume=0.01, requested_volume=0.01)
 
     def place_live_sell(
-        self, pair, analysis, *, risk_percent, reward_risk, live_authorized, expected_account_login
+        self, pair, analysis, *, risk_percent, reward_risk, live_authorized,
+        expected_account_login, expected_server, expected_trade_mode
     ):
-        self.orders.append(
-            ("live", "SELL", pair.requested_symbol, dict(risk_percent=risk_percent, reward_risk=reward_risk, live_authorized=live_authorized, expected_account_login=expected_account_login))
-        )
-        return "live sell filled"
+        _ = pair, analysis, risk_percent, reward_risk
+        if (
+            not live_authorized
+            or self.account is None
+            or self.account.login != expected_account_login
+            or self.account.server != expected_server
+            or self.account.trade_mode != expected_trade_mode
+            or not self.account.is_real
+        ):
+            return OrderReceipt("BLOCKED: live account identity changed.", state="not_sent")
+        return OrderReceipt("live sell filled", state="filled", broker_ticket=1,
+                            deal_ticket=1001, executed_volume=0.01, requested_volume=0.01)
 
-    def close_live_position(self, ticket, symbol, *, live_authorized, expected_account_login):
+    def close_live_position(
+        self, ticket, symbol, *, live_authorized, expected_account_login,
+        expected_server, expected_trade_mode
+    ):
+        self.close_attempts.append((ticket, symbol, {
+            "live_authorized": live_authorized,
+            "expected_account_login": expected_account_login,
+            "expected_server": expected_server,
+            "expected_trade_mode": expected_trade_mode,
+        }))
+        if (
+            not live_authorized
+            or self.close_account.login != expected_account_login
+            or self.close_account.server != expected_server
+            or self.close_account.trade_mode != expected_trade_mode
+        ):
+            return "BLOCKED: connected account identity changed."
         self.closes.append(("live", ticket))
-        return "closed"
+        return f"Position {ticket} closed."
 
 
 class DefaultDenyTests(unittest.TestCase):
@@ -252,7 +350,7 @@ class DefaultDenyTests(unittest.TestCase):
         no kill switch, valid signal → exactly one order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -276,7 +374,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Live permission but no expected login → no order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -297,7 +395,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Expected login doesn't match → no order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -318,7 +416,7 @@ class DefaultDenyTests(unittest.TestCase):
         """auto_demo_enabled=False → no order and no close."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -337,7 +435,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Journal with 5 consecutive losses → no order, persists across restart."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
 
@@ -374,7 +472,7 @@ class DefaultDenyTests(unittest.TestCase):
         corrupt_path = Path(self.temporary) / "corrupt.json"
         corrupt_path.write_text("{ not valid json", encoding="utf-8")
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, int(time.time())),
         )
         coordinator = DeskAgentCoordinator(
@@ -399,7 +497,7 @@ class DefaultDenyTests(unittest.TestCase):
         """News feed down → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -418,7 +516,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Calendar feed down → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -437,7 +535,7 @@ class DefaultDenyTests(unittest.TestCase):
         """High-impact calendar event near entry → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -455,11 +553,10 @@ class DefaultDenyTests(unittest.TestCase):
         self._assert_denied(gateway, reports)
 
     def test_kill_switch_latch_survives_winning_close(self):
-        """Kill switch latched on loss streak stays blocked even after a
-        winning close resets the streak; only reset() re-enables entries."""
+        """Reset clears the account-scoped latch, not identity-free blocking."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -489,8 +586,13 @@ class DefaultDenyTests(unittest.TestCase):
             )
         self._assert_denied(gateway, reports2)
 
-        # Only reset() re-enables entries.
-        coordinator.portfolio_kill_switch.reset()
+        # Reset syncs broker history and captures a journal fence.
+        gateway.read_demo_deals = mock.Mock(return_value=((), "Synced fixture history"))
+        coordinator.reset_portfolio_kill_switch(
+            expected_account_login=77,
+            expected_account_server="Broker-A",
+            expected_trade_mode=0,
+        )
         reports3 = coordinator.run_cycle(
             auto_demo_enabled=True,
             risk_percent=0.5,
@@ -498,13 +600,39 @@ class DefaultDenyTests(unittest.TestCase):
             max_daily_loss_percent=5,
             max_overall_loss_percent=10,
         )
-        self._assert_allowed(gateway, reports3)
+        self.assertTrue(coordinator.portfolio_kill_switch.is_stopped())
+        self.assertFalse(
+            coordinator.portfolio_kill_switch.is_stopped(
+                coordinator.journal, 77, "Broker-A"
+            )
+        )
+        self._assert_denied(gateway, reports3)
+
+        # Missing post-reset journal support is fail-closed. The runtime-level
+        # source barrier also remains active, so this does not reach order logic.
+        del gateway.read_demo_deals
+        with mock.patch.object(coordinator.journal, "consecutive_losses_after", None):
+            self.assertTrue(
+                coordinator.portfolio_kill_switch.is_stopped(
+                    coordinator.journal, 77, "Broker-A"
+                )
+            )
+        orders_before = len(gateway.orders)
+        reports4 = coordinator.run_cycle(
+            auto_demo_enabled=True,
+            risk_percent=0.5,
+            reward_risk=2,
+            max_daily_loss_percent=5,
+            max_overall_loss_percent=10,
+        )
+        self.assertEqual(gateway.orders[orders_before:], [])
+        self.assertIn("unconditional source-code safety stop", reports4.bot_status.lower())
 
     def test_failed_journal_sync_blocks_entries(self):
         """Journal sync failure → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         gateway.read_demo_deals = mock.Mock(
@@ -526,7 +654,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Equity below daily loss floor → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(9_000, 9_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(9_000, 9_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         with tempfile.TemporaryDirectory() as td:
@@ -589,12 +717,12 @@ class DefaultDenyTests(unittest.TestCase):
         )
         error_pair = dataclasses.replace(base_pair, error="MT5 symbol not found")
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             candles,
         )
         gateway.read_snapshot = mock.Mock(
             return_value=BrokerSnapshot(
-                AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
                 (error_pair,),
             )
         )
@@ -647,12 +775,12 @@ class DefaultDenyTests(unittest.TestCase):
             server_time=server_now,
         )
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             candles,
         )
         gateway.read_snapshot = mock.Mock(
             return_value=BrokerSnapshot(
-                AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
                 (pair,),
             )
         )
@@ -672,7 +800,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Real account, live permission off → no order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -693,7 +821,7 @@ class DefaultDenyTests(unittest.TestCase):
         """Account with wrong trade mode → no order."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 1, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 1, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(
@@ -762,7 +890,7 @@ class DefaultDenyTests(unittest.TestCase):
                 return 0.01, "risk sized"
 
         gateway = DemoOnlyGateway(
-            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 2, "USD", 77, free_margin=8_000, server="Broker-A"),
             candles,
             server_now,
         )
@@ -784,13 +912,13 @@ class DefaultDenyTests(unittest.TestCase):
         """No server time → WAIT, no order."""
         candles = self._make_candles(300, 60, int(time.time()))
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             candles,
         )
         # server_time=None → completed-bar check returns WAIT
         gateway.read_snapshot = mock.Mock(
             return_value=BrokerSnapshot(
-                AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+                AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
                 (
                     PairSnapshot(
                         "EURUSD",
@@ -840,7 +968,7 @@ class DefaultDenyTests(unittest.TestCase):
             for i in range(60)
         )
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             flat_candles,
         )
         coordinator = self._make_coordinator(
@@ -859,7 +987,7 @@ class DefaultDenyTests(unittest.TestCase):
         """News interpreter off → entries blocked."""
         server_now = int(time.time())
         gateway = FakeGateway(
-            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000),
+            AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
             self._make_candles(300, 60, server_now),
         )
         coordinator = self._make_coordinator(

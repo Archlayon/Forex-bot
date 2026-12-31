@@ -1,8 +1,8 @@
 # Forex Trading Desk
 
-A Windows desktop application for monitoring MetaTrader 5 accounts, reviewing multi-timeframe forex signals, validating strategies against historical data, and managing trades you explicitly authorize.
+A source-tree Windows application for monitoring MetaTrader 5 accounts, reviewing multi-timeframe forex signals, validating strategies against historical data, and managing trades you explicitly authorize. The **Native Forex Trading Desk** is order-capable; the separate **Streamlit dashboard** is read-only.
 
-> **Trading risk:** This software can place and manage live orders through MetaTrader 5. Automated risk limits cannot prevent losses from gaps, slippage, execution delays, or broker errors. Start with a demo account, understand the strategy, and supervise it. Historical or simulated performance does not predict future results.
+> **Demo-only / Windows validation:** This source package has not been validated on Windows. For this checkout, use an MT5 **demo account only** and do not enable live-order authorization. Before any demo operation, check **Account Info** and verify the account type is demo and the login is the intended one; stop if either is wrong or unclear. The native app can submit orders, and safeguards cannot prevent losses even on demo (including gaps, slippage, delays, or broker errors). Historical or simulated performance does not predict future results.
 
 ## Get started
 
@@ -10,7 +10,7 @@ A Windows desktop application for monitoring MetaTrader 5 accounts, reviewing mu
 
 - Windows
 - Python 3.13
-- MetaTrader 5 desktop terminal installed and signed in to the account you intend to monitor
+- MetaTrader 5 desktop terminal installed and signed in to the intended **demo** account (demo use only for this source package)
 - A Finnhub token for forex headlines (optional; configure it in the app's **Settings**)
 
 ### Install and launch
@@ -20,16 +20,16 @@ A Windows desktop application for monitoring MetaTrader 5 accounts, reviewing mu
 
    ```powershell
    py -3.13 -m venv venv
-   .\venv\Scripts\python.exe -m pip install -r requirements.txt
+   .\venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-windows.txt
    ```
 
 3. Sign in to MetaTrader 5 and keep the terminal running.
-4. Double-click **Start_Native_Desk.vbs** to launch the desktop app without a console, or **Start_Native_Desk.bat** to see startup diagnostics.
-5. In **Account Info**, confirm the connected account. Review the settings and risk limits before starting automation; order authorization is session-only and requires a separate confirmation.
+4. Double-click **Start_Native_Desk.vbs** to launch the native desktop app without a console, or **Start_Native_Desk.bat** to see startup diagnostics. The native app is order-capable; this source setup is for demo use only.
+5. In **Account Info**, verify that the connected account type is **demo** and the login is the intended demo account before any demo order or automation. Stop if the account is live or the type/login is unclear. Do not enable live-order authorization.
 
 For detailed setup, operating behavior, and strategy-validation limitations, see [NATIVE_DESK_SETUP.md](./NATIVE_DESK_SETUP.md).
 
-The dashboard's **Test demo order** control sends one explicit BUY or SELL only after you confirm a verified demo account and choose a symbol and side. It is separate from strategy signals, uses a strict 0.1% equity risk cap with an ATR-based stop and 1:1 target, and attempts to close the test position immediately. It is unavailable while automation or another MT5 operation is running. If MT5 cannot confirm the close, the app blocks automation until a refresh verifies that the position is closed; close it in MT5 if needed. Demo spread or commission may still be recorded; this test does not prove live-account execution.
+The native desk's **Test demo order** control sends one explicit BUY or SELL only after you confirm a verified demo account and choose a symbol and side. It is separate from strategy signals, uses a strict 0.1% equity risk cap with an ATR-based stop and 1:1 target, and attempts to close the test position immediately. It is unavailable while automation or another MT5 operation is running. If MT5 cannot confirm the close, the app blocks automation until a refresh verifies that the position is closed; close it in MT5 if needed. Demo spread or commission may still be recorded; this test does not prove live-account execution.
 
 ## Daily journal
 
@@ -49,7 +49,7 @@ On a verified **demo** account, a qualified recommendation can become that pair'
 
 The entry review is a local role-based committee, not an LLM: the active strategy proposes a signal, an evidence agent checks confidence using strategy-appropriate rules, a risk manager can veto, and a coordinator approves only unanimous proposals. Its per-role rationale is shown in the EA Manager and trade details. Candidate backtests and performance-based strategy selection remain in Strategy Lab; the committee cannot select an unapproved live strategy, bypass the existing challenger/account/risk gates, or send orders by itself.
 
-Read-only historical backtests, Strategy Lab runs, candidate evaluations, market-data research, and requested trade-learning reviews run in independent background tasks while the EA continues its scheduled checks. The dashboard's background-task monitor reports active work and failures. MT5 terminal API transactions are serialized because the Python MT5 connection is shared. Trade journaling stays in the order-cycle worker for reliable recording; CPU-side analysis and local-model commentary run as separate tasks. The local model can provide bounded troubleshooting suggestions for failures, but cannot execute commands, edit code/settings, or affect orders. Risk-baseline and kill-switch resets remain protected operations and require automation to be stopped.
+Read-only historical backtests, Strategy Lab runs, candidate evaluations, market-data research, and requested trade-learning reviews run in independent background tasks while the EA continues its scheduled checks. The native desk's background-task monitor reports active work and failures. MT5 terminal API transactions are serialized because the Python MT5 connection is shared. Trade journaling stays in the order-cycle worker for reliable recording; CPU-side analysis and local-model commentary run as separate tasks. The local model can provide bounded troubleshooting suggestions for failures, but cannot execute commands, edit code/settings, or affect orders. Risk-baseline and kill-switch resets remain protected operations and require automation to be stopped.
 
 Completed trades now generate deterministic post-trade reflections from their realized outcome, captured entry rationale, exit reason, event/session/regime tags, and tick-path metrics when available. The local SQLite episodic memory retrieves same-account, same-pair/strategy/side/regime outcomes and ranks session/event matches; it is structured retrieval, not a vector database or semantic embedding service. A memory critic blocks new entries only after at least five scored comparable outcomes show 80% or more losses and negative total R. This rule can veto, never place orders or modify strategy code. Existing walk-forward validation and per-pair live approval remain required for strategy changes.
 
@@ -80,11 +80,11 @@ Then open **Settings** and enable **Experimental next-hour close forecast**. Thi
 - **Read-only dashboard** — launch **Start_Trading_Desk.bat** to open the separate Streamlit viewer. It does not start MetaTrader trading.
 - `desktop_app.py`, `run_desk.py`, and `tray_desk.pyw` are compatibility launchers for the native desk. The retired standalone `live_trader.py` refuses to send orders.
 
-The app's risk state, logs, and SQLite journal are stored under `%LOCALAPPDATA%\ForexTradingDesk`. API keys and credentials are not meant to be committed to this repository; configure the Finnhub token in the app. Local state, databases, logs, build outputs, and virtual environments are excluded by `.gitignore`.
+The app's risk state, logs, and SQLite journal are stored under `%LOCALAPPDATA%\ForexTradingDesk`. All source checkouts and packaged instances launched under the same Windows user profile share this runtime folder; there is no per-checkout isolation here, so do not run two copies concurrently or treat them as separate test environments. To isolate a test, use a dedicated Windows user profile or disposable VM with its own demo MT5 setup and a clean source folder. Do not delete or rename the existing `ForexTradingDesk` folder to isolate; preserve existing state and logs. A first launch may copy legacy project-folder state into the profile's app-data location and leaves the source files in place. API keys and credentials are not meant to be committed to this repository; configure the Finnhub token in the app. Local state, databases, logs, build outputs, and virtual environments are excluded by `.gitignore`.
 
 ## Development
 
-Install the pinned dependencies as described above. Run the offline test suite with:
+Install the pinned runtime and Windows dependencies as described above. The test suite below runs offline; it does not validate the Windows source package or establish demo-readiness. Run it with:
 
 ```powershell
 .\venv\Scripts\python.exe -m unittest discover -s tests -v
@@ -93,8 +93,8 @@ Install the pinned dependencies as described above. Run the offline test suite w
 To build the native Windows executable, install the build dependency and run PyInstaller:
 
 ```powershell
-.\venv\Scripts\python.exe -m pip install -r requirements-build.txt
+.\venv\Scripts\python.exe -m pip install -r requirements-build.txt -r requirements-windows.txt
 .\venv\Scripts\pyinstaller.exe --clean --noconfirm InstitutionalQuantDesk.spec
 ```
 
-The executable is written to `dist\`.
+The executable is written to `dist\`. Building from this source checkout is also not Windows-validated; do not treat a successful local build as demo-readiness.

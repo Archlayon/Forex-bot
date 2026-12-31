@@ -110,10 +110,12 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
             trade_mode=0,
             currency="USD",
             login=123,
+            server="Broker-Demo",
         )
         pair = demo_pair()
         gateway = MT5DemoGateway()
         with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
             mock.patch.object(
                 gateway,
                 "read_snapshot",
@@ -129,6 +131,8 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
                 "EURUSD",
                 "BUY",
                 expected_account_login=123,
+                expected_server="Broker-Demo",
+                expected_trade_mode=0,
             )
 
         self.assertTrue(result.startswith("TEST COMPLETE:"))
@@ -150,11 +154,11 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
         gateway = MT5DemoGateway()
         for account, expected_login in (
             (
-                AccountSnapshot(10_000, 10_000, 2, "USD", login=123),
+                AccountSnapshot(10_000, 10_000, 2, "USD", login=123, server="Broker-Demo"),
                 123,
             ),
             (
-                AccountSnapshot(10_000, 10_000, 0, "USD", login=456),
+                AccountSnapshot(10_000, 10_000, 0, "USD", login=456, server="Broker-Demo"),
                 123,
             ),
         ):
@@ -170,6 +174,8 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
                     "EURUSD",
                     "SELL",
                     expected_account_login=expected_login,
+                    expected_server="Broker-Demo",
+                    expected_trade_mode=0,
                 )
             self.assertIn("BLOCKED:", result)
             place_order.assert_not_called()
@@ -185,23 +191,48 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
             digits=5,
             trade_stops_level=1,
             point=0.00001,
+            trade_exemode=2,
+            filling_mode=2,
         )
         position = SimpleNamespace(
             ticket=987,
             identifier=987,
+            symbol="EURUSD",
             magic=DESK_MAGIC,
             type=0,
             volume=0.03,
         )
         entry_request = {}
         close_request = {}
+        position_state = {"open": False}
 
         def positions_get(*, symbol=None, ticket=None):
             if ticket == 987:
-                return (position,)
+                return (position,) if position_state["open"] else ()
             if symbol == "EURUSD":
-                return () if not entry_request else (position,)
+                return (position,) if position_state["open"] else ()
             return None
+
+        def send_order(request):
+            if "position" in request:
+                close_request.update(request)
+                receipt = SimpleNamespace(
+                    retcode=10009,
+                    order=988,
+                    volume=request["volume"],
+                    comment="Done",
+                )
+                if request["position"] == 987:
+                    position_state["open"] = False
+                return receipt
+            entry_request.update(request)
+            position_state["open"] = True
+            return SimpleNamespace(
+                retcode=10009,
+                order=987,
+                volume=request["volume"],
+                comment="Done",
+            )
 
         mt5 = SimpleNamespace(
             initialize=mock.Mock(return_value=True),
@@ -210,6 +241,7 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
                     trade_mode=0,
                     equity=10_000,
                     login=123,
+                    server="Broker-Demo",
                 )
             ),
             ACCOUNT_TRADE_MODE_DEMO=0,
@@ -229,21 +261,22 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
             ORDER_TYPE_BUY=0,
             ORDER_TYPE_SELL=1,
             POSITION_TYPE_BUY=0,
+            POSITION_TYPE_SELL=1,
             ORDER_TIME_GTC=0,
+            ORDER_FILLING_FOK=0,
             ORDER_FILLING_IOC=1,
+            ORDER_FILLING_RETURN=2,
+            SYMBOL_FILLING_FOK=1,
+            SYMBOL_FILLING_IOC=2,
+            SYMBOL_TRADE_EXECUTION_REQUEST=0,
+            SYMBOL_TRADE_EXECUTION_INSTANT=1,
+            SYMBOL_TRADE_EXECUTION_MARKET=2,
+            SYMBOL_TRADE_EXECUTION_EXCHANGE=3,
             TRADE_RETCODE_DONE=10009,
             order_check=mock.Mock(
                 return_value=SimpleNamespace(retcode=0, comment="Done")
             ),
-            order_send=mock.Mock(
-                side_effect=lambda request: (
-                    close_request.update(request)
-                    or SimpleNamespace(retcode=10009, order=988, comment="Done")
-                    if "position" in request
-                    else entry_request.update(request)
-                    or SimpleNamespace(retcode=10009, order=987, comment="Done")
-                )
-            ),
+            order_send=mock.Mock(side_effect=send_order),
             shutdown=mock.Mock(),
             last_error=mock.Mock(return_value=(0, "ok")),
         )
@@ -262,7 +295,10 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
             ("One-shot demo test",),
         )
         gateway = MT5DemoGateway()
-        with mock.patch.object(gateway, "_module", return_value=mt5):
+        with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
+            mock.patch.object(gateway, "_module", return_value=mt5),
+        ):
             result = gateway._place_demo_order(
                 pair,
                 analysis,
@@ -270,7 +306,8 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
                 risk_percent=0.1,
                 reward_risk=1,
                 expected_account_login=123,
-                required_trade_mode=0,
+                expected_server="Broker-Demo",
+                expected_trade_mode=0,
                 close_after_fill=True,
                 test_order=True,
                 order_comment="ForexDesk demo test",
@@ -280,7 +317,108 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
         self.assertEqual(entry_request["comment"], "ForexDesk demo test")
         self.assertEqual(entry_request["volume"], 0.03)
         self.assertEqual(close_request["position"], 987)
+        self.assertEqual(close_request["volume"], position.volume)
+        self.assertEqual(mt5.positions_get(ticket=987), ())
         self.assertEqual(mt5.order_send.call_count, 2)
+        self.assertTrue(
+            any(
+                check.args[0] is mt5.order_send.call_args_list[0].args[0]
+                for check in mt5.order_check.call_args_list
+            )
+        )
+
+    def test_order_check_none_blocks_without_sending(self):
+        mt5 = SimpleNamespace(
+            initialize=mock.Mock(return_value=True),
+            account_info=mock.Mock(
+                return_value=SimpleNamespace(
+                    trade_mode=0,
+                    equity=10_000,
+                    login=123,
+                    server="Broker-Demo",
+                )
+            ),
+            ACCOUNT_TRADE_MODE_DEMO=0,
+            ACCOUNT_TRADE_MODE_REAL=2,
+            symbol_info=mock.Mock(
+                return_value=SimpleNamespace(
+                    trade_tick_size=0.0001,
+                    trade_tick_value_loss=10.0,
+                    trade_tick_value=10.0,
+                    volume_min=0.01,
+                    volume_max=10.0,
+                    volume_step=0.01,
+                    digits=5,
+                    trade_stops_level=1,
+                    point=0.00001,
+                    trade_exemode=2,
+                    filling_mode=2,
+                )
+            ),
+            symbol_info_tick=mock.Mock(
+                return_value=SimpleNamespace(
+                    ask=1.1001,
+                    bid=1.1,
+                    time=int(time.time()),
+                )
+            ),
+            symbol_select=mock.Mock(return_value=True),
+            positions_get=mock.Mock(return_value=()),
+            orders_get=mock.Mock(return_value=()),
+            TRADE_ACTION_DEAL=1,
+            ORDER_TYPE_BUY=0,
+            ORDER_TYPE_SELL=1,
+            ORDER_TIME_GTC=0,
+            ORDER_FILLING_FOK=0,
+            ORDER_FILLING_IOC=1,
+            ORDER_FILLING_RETURN=2,
+            SYMBOL_FILLING_FOK=1,
+            SYMBOL_FILLING_IOC=2,
+            SYMBOL_TRADE_EXECUTION_REQUEST=0,
+            SYMBOL_TRADE_EXECUTION_INSTANT=1,
+            SYMBOL_TRADE_EXECUTION_MARKET=2,
+            SYMBOL_TRADE_EXECUTION_EXCHANGE=3,
+            order_check=mock.Mock(return_value=None),
+            order_send=mock.Mock(),
+            shutdown=mock.Mock(),
+            last_error=mock.Mock(return_value=(1, "check unavailable")),
+        )
+        pair = demo_pair()
+        analysis = PairAnalysis(
+            "EURUSD",
+            "BUY",
+            1.1,
+            None,
+            None,
+            None,
+            0.002,
+            0.003,
+            "Demo test",
+            "explicit one-shot test",
+            ("One-shot demo test",),
+        )
+        gateway = MT5DemoGateway()
+        with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
+            mock.patch.object(gateway, "_module", return_value=mt5),
+        ):
+            result = gateway._place_demo_order(
+                pair,
+                analysis,
+                side="BUY",
+                risk_percent=0.1,
+                reward_risk=1,
+                expected_account_login=123,
+                expected_server="Broker-Demo",
+                expected_trade_mode=0,
+                close_after_fill=True,
+                test_order=True,
+                order_comment="ForexDesk demo test",
+            )
+
+        self.assertIn("BLOCKED: MT5 pre-trade check failed", result)
+        mt5.order_check.assert_called_once()
+        mt5.order_send.assert_not_called()
 
 
 @unittest.skipIf(sys.platform != "win32", "GUI tests require Windows")

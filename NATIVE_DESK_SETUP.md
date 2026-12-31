@@ -1,13 +1,28 @@
 # Native Forex Agent Desk
 
-## Start the app
+## Windows source checkout setup — not validated
 
-1. Sign in to the MetaTrader 5 account you intend to monitor. The connected account type is shown in **Account Info**. Order authorization is session-only and requires a separate confirmation when automation starts.
+This guide documents the intended source-checkout setup; the source package has **not been validated on Windows**. Do not treat these instructions or offline test results as Windows validation or demo-readiness. Use this checkout with an MT5 **demo account only**; do not enable live-order authorization.
+
+The **Native Forex Trading Desk** is the order-capable desktop app. `Start_Trading_Desk.bat` opens a separate **read-only Streamlit dashboard** and does not start trading. Before any demo order or automation in the native app, verify in **Account Info** that the connected account type is demo and the login is the intended demo account. Stop if the type or login is wrong or unclear.
+
+On Windows with Python 3.13, create the project environment and install both the base and Windows-specific dependencies (the latter supplies the pinned Windows-only MetaTrader5 package):
+
+```powershell
+py -3.13 -m venv venv
+.\venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-windows.txt
+```
+
+All source checkouts and packaged instances under one Windows user profile share `%LOCALAPPDATA%\ForexTradingDesk` for app data and logs. There is no per-checkout runtime isolation: do not run multiple copies concurrently under the same profile as if they were separate test instances. For isolation, use a dedicated Windows user profile or disposable VM with its own demo MT5 setup and a clean source folder. Do not delete or rename existing app-data folders; existing state and logs may be valuable. A first launch can copy legacy project-folder state to the user profile and leaves the source files in place.
+
+## Start the native app
+
+1. Sign in to the intended MT5 **demo** account. Before any demo order or automation, verify in **Account Info** that the type is demo and the login is correct; stop if either is wrong or unclear. This setup is demo-only: do not enable live-order authorization.
 2. Get a Finnhub token from [Finnhub](https://finnhub.io/register) for Forex headlines. Never send it in chat or commit it to the project. Enter it in **Settings**; it is saved in your Windows user environment, masked on screen, and can be tested for news access.
 3. Double-click `Start_Native_Desk.vbs` to launch without a terminal window. Startup details are saved to `%LOCALAPPDATA%\ForexTradingDesk\logs\native_desk_launcher.log`; app output is saved to `%LOCALAPPDATA%\ForexTradingDesk\logs\native_desk.log`. For visible startup diagnostics, double-click `Start_Native_Desk.bat`; it does not require PowerShell and its console closes after a successful launch.
 4. Close the app window or select **Minimize to tray** to keep it running in the Windows system tray. Use **Show Forex Trading Desk** to reopen it. **Exit app** stops automation and closes the desk.
 5. Click **Refresh** to inspect MT5, news, calendar, and journal status. Use **EA Manager**, **Simulation**, **Strategy Lab**, **Market Data**, **Trade Monitor**, **Account Info**, **Risk Manager**, and **Settings** to review details before starting the EA.
-6. The dashboard shows account cards, a candle chart with a moving average, open positions, recent activity, and a seven-day journal performance curve. Positions are labeled **DESK** or **OTHER**; only **DESK** positions are managed by automation.
+6. The native desk's main view shows account cards, a candle chart with a moving average, open positions, recent activity, and a seven-day journal performance curve. Positions are labeled **DESK** or **OTHER**; only **DESK** positions are managed by automation.
 7. Long pages such as **Settings** can be scrolled with the mouse wheel or a two-finger trackpad gesture over the page; use the vertical scrollbar if preferred.
 
 Transient automated-cycle or worker-start failures are shown in the status bar and retried on the next scheduled poll after a fresh MT5 account and risk check. Daily candidate backtests are deferred until automation is stopped so they cannot occupy the refresh worker. Details are appended to `%LOCALAPPDATA%\ForexTradingDesk\logs\native_desk_runtime.log`. The desk intentionally stops automation if the verified MT5 account changes or live-order authorization is withdrawn; loss limits and other risk gates continue to block entries as designed. This retry behavior cannot keep Windows, MT5, or network services available if the machine sleeps or those services fail.
@@ -28,12 +43,14 @@ The helper hides token input, reads available chats from Telegram without printi
 
 ## Development
 
-Use Python 3.13 on Windows. Create the environment and install the pinned runtime dependencies:
+Use Python 3.13 on Windows. Create the environment and install the pinned base plus Windows-specific runtime dependencies:
 
 ```powershell
 py -3.13 -m venv venv
-.\venv\Scripts\python.exe -m pip install -r requirements.txt
+.\venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-windows.txt
 ```
+
+The offline tests below do not validate the source package on Windows or establish demo-readiness.
 
 Run the offline test suite with:
 
@@ -41,11 +58,14 @@ Run the offline test suite with:
 .\venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-To package the native desktop application, install the pinned runtime and build dependencies from `requirements-build.txt`, then run:
+To package the native desktop application, install the pinned runtime, Windows, and build dependencies, then run:
 
 ```powershell
+.\venv\Scripts\python.exe -m pip install -r requirements-build.txt -r requirements-windows.txt
 .\venv\Scripts\pyinstaller.exe --clean --noconfirm InstitutionalQuantDesk.spec
 ```
+
+The resulting build is not Windows-validated by this documentation or by the offline tests.
 
 ## Agent workflow
 

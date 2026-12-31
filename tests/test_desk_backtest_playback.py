@@ -12,6 +12,7 @@ from desk_backtest import (
     _simulate_window_trades,
     run_strategy_validation,
 )
+from desk_backtest_journal import BacktestSetup
 from run_strategy_backtest import fmt_diagnostics
 
 
@@ -316,6 +317,124 @@ class BacktestPlaybackTests(unittest.TestCase):
         self.assertEqual(full_diagnostics, truncated_diagnostics)
         self.assertEqual(full_diagnostics["usable_signals"], 1)
         self.assertEqual(full_diagnostics["opened_positions"], 1)
+
+    def test_setup_journal_links_actual_trade_and_open_position_skip(self):
+        base = self._small_candles()
+        candles = list(base) + [
+            Candle(
+                timestamp=index * 300,
+                open=1.0,
+                high=1.0001,
+                low=0.9999,
+                close=1.0,
+                spread_points=10,
+            )
+            for index in range(6, 8)
+        ]
+        candles[4] = Candle(
+            timestamp=1_200,
+            open=1.0,
+            high=1.003,
+            low=0.9999,
+            close=1.002,
+            spread_points=10,
+        )
+        journal: list[BacktestSetup] = []
+        with (
+            patch("desk_backtest.SLOW_PERIOD", 1),
+            patch("desk_backtest._atr", return_value=0.001),
+            patch(
+                "desk_backtest.strategy_signal",
+                side_effect=("BUY", "BUY", None, None, None),
+            ),
+        ):
+            trades, unresolved = _simulate_window_trades(
+                *self._completed_higher_timeframes(),
+                tuple(candles),
+                start_index=2,
+                end_index=7,
+                point=0.00001,
+                tick_size=0.00001,
+                tick_value=1,
+                reward_risk=1,
+                costs=BacktestCosts(),
+                setup_journal=journal,
+                symbol="EURUSD",
+                split_name="holdout",
+            )
+
+        self.assertEqual(unresolved, 0)
+        self.assertEqual(len(trades), 1)
+        self.assertEqual(len(journal), 2)
+        taken, skipped = journal
+        self.assertEqual(taken.status, "taken")
+        self.assertEqual(taken.outcome_kind, "actual")
+        self.assertEqual(trades[0].setup_id, taken.setup_id)
+        self.assertEqual(skipped.status, "skipped")
+        self.assertEqual(skipped.skip_reason, "position_already_open")
+        self.assertEqual(skipped.outcome_kind, "hypothetical")
+        self.assertEqual(skipped.exit_reason, "target")
+        self.assertIsNotNone(skipped.net_r)
+        self.assertEqual(skipped.signal_spread_points, 10)
+        self.assertEqual(skipped.entry_spread_points, 10)
+        self.assertEqual(skipped.entry_price, 1.00011)
+
+    def test_setup_journal_records_spread_rejection_but_not_no_signal_bars(self):
+        higher_timeframes = self._completed_higher_timeframes()
+        candles = list(self._small_candles())
+        candles[2] = Candle(
+            timestamp=candles[2].timestamp,
+            open=candles[2].open,
+            high=candles[2].high,
+            low=candles[2].low,
+            close=candles[2].close,
+            spread_points=100,
+        )
+        rejected: list[BacktestSetup] = []
+        with (
+            patch("desk_backtest.SLOW_PERIOD", 1),
+            patch("desk_backtest._atr", return_value=0.001),
+            patch("desk_backtest.strategy_signal", side_effect=("BUY", None)),
+        ):
+            _simulate_window_trades(
+                *higher_timeframes,
+                tuple(candles),
+                start_index=2,
+                end_index=5,
+                point=0.00001,
+                tick_size=0.00001,
+                tick_value=1,
+                reward_risk=1,
+                costs=BacktestCosts(),
+                setup_journal=rejected,
+                symbol="EURUSD",
+                split_name="train",
+            )
+
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0].status, "skipped")
+        self.assertEqual(rejected[0].skip_reason, "spread_missing_or_over_limit")
+
+        no_signal: list[BacktestSetup] = []
+        with (
+            patch("desk_backtest.SLOW_PERIOD", 1),
+            patch("desk_backtest.strategy_signal", side_effect=(None, None)),
+        ):
+            _simulate_window_trades(
+                *higher_timeframes,
+                self._small_candles(),
+                start_index=2,
+                end_index=5,
+                point=0.00001,
+                tick_size=0.00001,
+                tick_value=1,
+                reward_risk=1,
+                costs=BacktestCosts(),
+                setup_journal=no_signal,
+                symbol="EURUSD",
+                split_name="train",
+            )
+        self.assertEqual(no_signal, [])
 
     def test_diagnostic_output_names_the_period_and_new_reason_codes(self):
         output = fmt_diagnostics(

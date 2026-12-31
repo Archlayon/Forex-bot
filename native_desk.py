@@ -13,12 +13,13 @@ import webbrowser
 
 if sys.platform == "win32":
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import filedialog, messagebox, ttk
 
     import pystray
     from PIL import Image, ImageDraw
 else:
     tk = None
+    filedialog = None
     messagebox = None
     ttk = None
     pystray = None
@@ -39,6 +40,7 @@ from desk_agents import (
     relevant_high_impact_events,
 )
 from desk_backtest import BacktestCosts, BacktestTrade
+from desk_backtest_journal import BacktestSetup, serialize_setup_journal_csv
 from desk_paths import APP_DATA_DIRECTORY
 from desk_runtime import (
     SYMBOLS,
@@ -71,12 +73,40 @@ from native_desk_views import (
     configure_pnl_tags,
     pnl_tag,
 )
+from native_instance_guard import acquire_native_instance_guard
 from telegram_alerts import send_telegram_status, validate_telegram_credentials
 
 POLL_SECONDS = 60
 KRONOS_SETTINGS_PATH = APP_DATA_DIRECTORY / "desk_settings.json"
 LOGGER = logging.getLogger(__name__)
 RUNTIME_LOG_PATH = APP_DATA_DIRECTORY.parent / "logs" / "native_desk_runtime.log"
+
+
+def _fresh_demo_snapshot_matches(snapshot: object, expected_account: object) -> bool:
+    """Require a just-read snapshot to confirm the cached DEMO identity."""
+    actual = getattr(snapshot, "account", None)
+    expected_login = getattr(expected_account, "login", None)
+    expected_server = getattr(expected_account, "server", None)
+    expected_mode = getattr(expected_account, "trade_mode", None)
+    actual_login = getattr(actual, "login", None)
+    actual_server = getattr(actual, "server", None)
+    actual_mode = getattr(actual, "trade_mode", None)
+    return (
+        type(expected_login) is int
+        and expected_login > 0
+        and type(expected_mode) is int
+        and isinstance(expected_server, str)
+        and bool(expected_server.strip())
+        and type(actual_login) is int
+        and actual_login > 0
+        and type(actual_mode) is int
+        and getattr(actual, "is_demo", None) is True
+        and isinstance(actual_server, str)
+        and bool(actual_server.strip())
+        and actual_login == expected_login
+        and actual_server.strip() == expected_server.strip()
+        and actual_mode == expected_mode
+    )
 
 
 def _configure_runtime_logging() -> None:
@@ -189,6 +219,8 @@ class NativeDesk:
         self.demo_order_test_requires_close = False
         self.demo_order_test_symbol: str | None = None
         self.demo_order_test_login: int | None = None
+        self.demo_order_test_server: str | None = None
+        self.demo_order_test_trade_mode: int | None = None
         self.telegram_worker: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.stop_event.set()
@@ -239,7 +271,7 @@ class NativeDesk:
         self.forward_test_active = False
         self.forward_test_started_at: int | None = None
         self.forward_test_status = tk.StringVar(
-            value="Stopped. Forward testing is available on a verified MT5 demo account only."
+            value="Stopped. Read-only forward monitoring is available; the unconditional safety stop blocks all automatic orders."
         )
         self.market_tracker_snapshot: MarketTrackerSnapshot | None = None
         self.market_tracker_status = tk.StringVar(
@@ -248,6 +280,7 @@ class NativeDesk:
         self.market_tracker_busy = False
         self.live_session_approved = False
         self.session_account_login: int | None = None
+        self.session_account_server: str | None = None
         self.session_trade_mode: int | None = None
         self.finnhub_key_var = tk.StringVar(value=self._load_finnhub_key())
         self.allow_live_var = tk.BooleanVar(value=False)
@@ -2487,7 +2520,10 @@ class NativeDesk:
     def _show_strategy_report(self) -> None:
         if self.strategy_result is None:
             return
-        self._show_validation_report(self.strategy_result.report_text)
+        self._show_validation_report(
+            self.strategy_result.report_text,
+            setup_journal=self.strategy_result.report.setup_journal,
+        )
 
     def _estimate_backtest_trade(self, trade: BacktestTrade) -> tuple[str, str]:
         result = self.strategy_result
@@ -2725,8 +2761,8 @@ class NativeDesk:
         account = self.last_cycle.account
         if self.forward_test_active:
             self.forward_test_status.set(
-                f"Active on verified DEMO account {account.login}; "
-                f"last broker sync: {datetime.now(timezone.utc):%H:%M:%S} UTC."
+                f"Monitoring session active; last-cycle account {account.login} @ {account.server} (cached identity). "
+                f"last broker sync: {datetime.now(timezone.utc):%H:%M:%S} UTC. Automatic orders remain disabled by the source safety stop."
             )
         for report in self.last_cycle.reports:
             for position in report.snapshot.positions:
@@ -2742,18 +2778,25 @@ class NativeDesk:
                         f"{position.profit:+,.2f}",
                     ),
                 )
-        if account.login is None:
+        if (
+            isinstance(account.login, bool)
+            or not isinstance(account.login, int)
+            or account.login <= 0
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+        ):
             self.forward_test_status.set(
-                "Could not load forward-test journal: MT5 account login is unavailable."
+                "Could not load forward-test journal: complete login/server unavailable in the last-cycle account record."
             )
             return
         try:
             entries = self.coordinator.journal.recent_deals_for_account(
-                account.login,
+                account_login=account.login,
+                account_server=account.server.strip(),
                 since_timestamp=self.forward_test_started_at or 0,
                 limit=100,
             )
-        except (OSError, RuntimeError, sqlite3.Error) as error:
+        except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
             self.forward_test_status.set(f"Could not load forward-test journal: {error}")
             return
         for entry in entries[:10]:
@@ -3478,84 +3521,49 @@ class NativeDesk:
 
     def review_learning_memory(self) -> None:
         if self.learning_review_busy:
-            self.learning_llm_review_status.set(
-                "Wait for the protected account operation or current local-model review to finish."
-            )
             return
-        reviewer = self.coordinator.local_llm_reviewer
-        if not reviewer.enabled:
+        cycle = self.last_cycle
+        account = getattr(cycle, "account", None)
+        login = getattr(account, "login", None)
+        server = getattr(account, "server", None)
+        if (isinstance(login, bool) or not isinstance(login, int) or login <= 0
+                or not isinstance(server, str) or not server.strip()):
             self.learning_llm_review_status.set(
-                "Enable and save the local model in Settings before requesting a review."
-            )
-            return
-        account_login = (
-            self.last_cycle.account.login if self.last_cycle is not None else None
-        )
-        if not isinstance(account_login, int) or account_login <= 0:
-            self.learning_llm_review_status.set(
-                "Refresh the desk with a verified MT5 account before reviewing its trades."
+                "Unavailable: no complete login/server identity in the last cycle; no trade data was sent."
             )
             return
         self.learning_review_busy = True
-        self._mark_background_task_started(
-            "learning_review",
-            "Local LLM trade review",
-        )
-        self.learning_llm_review_status.set(
-            "Reviewing recent completed outcomes in the background; automation continues…"
-        )
+        self._mark_background_task_started("learning_review", "Account-scoped trade review")
+        self.learning_llm_review_status.set("Loading reflections for the last-cycle account identity…")
 
         def work() -> None:
             try:
                 reflections = self.coordinator.journal.recent_trade_reflections(
-                    limit=10,
-                    account_login=account_login,
+                    limit=20, account_login=login, account_server=server.strip()
                 )
                 if not reflections:
-                    self.events.put(
-                        (
-                            "llm_learning_review",
-                            "No reflected completed trades were found for the current account.",
-                        )
-                    )
-                    return
-                advisory = reviewer.review_trade_outcomes(
-                    tuple(
-                        {
-                            "symbol": item.symbol,
-                            "side": item.side,
-                            "strategy": item.strategy_id,
-                            "session": item.session,
-                            "regime": item.market_regime,
-                            "high_impact_event": item.high_impact_event,
-                            "net_pnl": item.net_pnl,
-                            "net_r": item.actual_net_r,
-                        }
-                        for item in reflections
-                    )
-                )
-                if advisory.available:
-                    text = (
-                        "Local model reflection (verify against journal metrics): "
-                        f"{advisory.summary}\n"
-                        + "\n".join(
-                            f"Caution: {caution}" for caution in advisory.cautions
-                        )
-                    )
+                    result = "No server-scoped completed-trade reflections are available for this account."
                 else:
-                    text = f"Local model review unavailable: {advisory.status}"
-                self.events.put(("llm_learning_review", text))
-            except (OSError, sqlite3.Error, RuntimeError, ValueError) as error:
-                self.events.put(
-                    ("llm_learning_review_error", error)
-                )
+                    reviewer = getattr(self.coordinator, "local_llm_reviewer", None)
+                    if reviewer is None:
+                        raise RuntimeError("Local trade-learning reviewer is unavailable.")
+                    evidence = [{
+                        "symbol": row.symbol, "side": row.side, "strategy": row.strategy_id,
+                        "session": row.session, "regime": row.market_regime,
+                        "high_impact_event": row.high_impact_event,
+                        "net_r": row.actual_net_r,
+                    } for row in reflections]
+                    advisory = reviewer.review({"completed_trade_reflections": evidence}, purpose="trade_learning")
+                    result = advisory.summary or advisory.status
+                    if advisory.cautions:
+                        result += "\nCautions: " + "; ".join(advisory.cautions)
+                    result += "\nShadow-only review; no strategy or order control changed."
+                self.events.put(("llm_learning_review", result))
+            except Exception as error:
+                self.events.put(("llm_learning_review_error", error))
 
         try:
-            threading.Thread(
-                target=work,
-                name="desk-local-llm-learning-review",
-                daemon=True,
-            ).start()
+            threading.Thread(target=work, name="desk-llm-learning-review", daemon=True).start()
         except RuntimeError as error:
             self.learning_review_busy = False
             self._mark_background_task_finished("learning_review", error)
@@ -4505,6 +4513,7 @@ class NativeDesk:
         risk, reward, daily, overall = self._settings()
         live_authorized = self.live_session_approved if automatic else False
         expected_account_login = self.session_account_login if automatic else None
+        expected_account_server = self.session_account_server if automatic else None
         expected_trade_mode = self.session_trade_mode if automatic else None
         self.busy = True
         self.cycle_busy = True
@@ -4516,6 +4525,7 @@ class NativeDesk:
                     allow_live_orders=live_authorized,
                     expected_account_login=expected_account_login,
                     expected_trade_mode=expected_trade_mode,
+                    expected_account_server=expected_account_server,
                     risk_percent=risk,
                     reward_risk=reward,
                     max_daily_loss_percent=daily,
@@ -4569,7 +4579,14 @@ class NativeDesk:
             )
             return
         account = self.last_cycle.account if self.last_cycle is not None else None
-        if account is None or not account.is_demo or account.login is None:
+        if (
+            account is None
+            or not account.is_demo
+            or account.login is None
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+            or account.trade_mode is None
+        ):
             messagebox.showerror(
                 "Verified demo account required",
                 "Refresh MT5 and confirm the app is connected to a demo account before testing. "
@@ -4596,7 +4613,7 @@ class NativeDesk:
         frame.grid(row=0, column=0, sticky="nsew")
         ttk.Label(
             frame,
-            text=f"Verified demo account: {account.login}",
+            text=f"Verified demo account: {account.login} · {account.server}",
             font=("Segoe UI", 9, "bold"),
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
         ttk.Label(frame, text="Symbol").grid(row=1, column=0, sticky="w", padx=(0, 12))
@@ -4673,7 +4690,14 @@ class NativeDesk:
             )
             return
         account = self.last_cycle.account if self.last_cycle is not None else None
-        if account is None or not account.is_demo or account.login is None:
+        if (
+            account is None
+            or not account.is_demo
+            or account.login is None
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+            or account.trade_mode is None
+        ):
             messagebox.showerror(
                 "Verified demo account required",
                 "Refresh MT5 and verify the demo account before testing. No order was sent.",
@@ -4694,7 +4718,7 @@ class NativeDesk:
             "Confirm demo order test",
             (
                 f"Send one {side} test order for {symbol} on verified DEMO account "
-                f"{account.login}? The order uses a 0.1% risk cap, an ATR-based stop "
+                f"{account.login} on {account.server}? The order uses a 0.1% risk cap, an ATR-based stop "
                 "and 1:1 target, and will be closed immediately if MT5 confirms the "
                 "position. Demo spread or commission may still be recorded. "
                 "No strategy settings will change."
@@ -4709,6 +4733,8 @@ class NativeDesk:
         self.demo_order_test_busy = True
         self.demo_order_test_symbol = symbol
         self.demo_order_test_login = account.login
+        self.demo_order_test_server = account.server
+        self.demo_order_test_trade_mode = account.trade_mode
         self.demo_order_test_button.configure(state="disabled")
         self.start_button.configure(state="disabled")
         self.bot_status.set(f"Sending one {side} demo test order for {symbol}…")
@@ -4719,6 +4745,8 @@ class NativeDesk:
                     symbol,
                     side,
                     expected_account_login=account.login,
+                    expected_server=account.server,
+                    expected_trade_mode=account.trade_mode,
                 )
                 self.events.put(("demo_order_test", result))
             except Exception as error:
@@ -4735,6 +4763,8 @@ class NativeDesk:
             self.demo_order_test_busy = False
             self.demo_order_test_symbol = None
             self.demo_order_test_login = None
+            self.demo_order_test_server = None
+            self.demo_order_test_trade_mode = None
             self.demo_order_test_button.configure(state="normal")
             self.start_button.configure(state="normal")
             LOGGER.exception("Could not start the one-shot demo order test.")
@@ -4788,14 +4818,29 @@ class NativeDesk:
             messagebox.showerror("Invalid risk settings", str(error), parent=self.root)
             return
         account = self.last_cycle.account
-        if demo_forward_test and not account.is_demo:
-            messagebox.showerror(
-                "Demo account required",
-                "Forward testing is disabled unless MT5 confirms a demo account. "
-                "No live orders were started.",
-                parent=self.root,
-            )
-            return
+        if demo_forward_test:
+            try:
+                fresh_snapshot = self.coordinator.gateway.read_snapshot(SYMBOLS)
+            except Exception as error:
+                fresh_snapshot = None
+                fresh_error = f" Fresh account verification failed ({type(error).__name__})."
+            else:
+                fresh_error = ""
+            if not _fresh_demo_snapshot_matches(fresh_snapshot, account):
+                self.forward_test_active = False
+                self.forward_test_started_at = None
+                self.forward_test_status.set(
+                    "Monitor blocked: a fresh broker snapshot must confirm the exact last-cycle "
+                    "login/server and DEMO mode before monitoring starts."
+                    + fresh_error
+                )
+                messagebox.showerror(
+                    "Fresh demo verification required",
+                    "The current broker snapshot does not verify the same DEMO login and server "
+                    "as the last cycle. No monitor was started.",
+                    parent=self.root,
+                )
+                return
         if not (account.is_demo or account.is_real):
             messagebox.showerror(
                 "Account not supported",
@@ -4803,10 +4848,16 @@ class NativeDesk:
                 parent=self.root,
             )
             return
-        if account.login is None:
+        if (
+            type(account.login) is not int
+            or account.login <= 0
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+            or type(account.trade_mode) is not int
+        ):
             messagebox.showerror(
-                "Account login unavailable",
-                "Automation is blocked because the connected account login could not be verified.",
+                "Account identity unavailable",
+                "Automation is blocked because the connected account login, server, and mode must all be verified.",
                 parent=self.root,
             )
             return
@@ -4821,8 +4872,9 @@ class NativeDesk:
             return
         confirmation = (
             (
-                "This forward test will use the verified MT5 DEMO account only. "
-                "The existing strategy can submit demo BUY/SELL orders, with ATR stops, "
+                "This starts read-only monitoring against the captured MT5 DEMO account. "
+                "The unconditional source-code safety stop blocks all automatic orders. "
+                "The existing strategy would otherwise use ATR stops, "
                 "configured risk limits, and the three-position cap. "
                 "It will not run on a live account. Start the demo forward test?"
             )
@@ -4849,9 +4901,10 @@ class NativeDesk:
         if demo_forward_test:
             self.forward_test_started_at = int(datetime.now(timezone.utc).timestamp())
             self.forward_test_status.set(
-                f"Starting on verified DEMO account {account.login}…"
+                f"Starting read-only monitor; last-cycle identity {account.login} @ {account.server}. Automatic orders remain disabled by the source safety stop."
             )
         self.session_account_login = account.login
+        self.session_account_server = account.server
         self.session_trade_mode = account.trade_mode
         self.stop_event.clear()
         self.start_button.configure(state="disabled")
@@ -4902,6 +4955,7 @@ class NativeDesk:
         self.forward_test_active = False
         self.live_session_approved = False
         self.session_account_login = None
+        self.session_account_server = None
         self.session_trade_mode = None
         if self.auto_after_id is not None:
             self.root.after_cancel(self.auto_after_id)
@@ -5276,6 +5330,8 @@ class NativeDesk:
                     if not self.demo_order_test_requires_close:
                         self.demo_order_test_symbol = None
                         self.demo_order_test_login = None
+                        self.demo_order_test_server = None
+                        self.demo_order_test_trade_mode = None
                     self.bot_status.set(value)
                     if value.startswith("TEST COMPLETE:"):
                         messagebox.showinfo(
@@ -5531,12 +5587,18 @@ class NativeDesk:
         if self.busy:
             return
         account = self.last_cycle.account if self.last_cycle else None
-        if account is None or account.login is None or not (
-            account.is_demo
-            or (
-                account.is_real
-                and account.login is not None
-                and self.allow_live_var.get()
+        if (
+            account is None
+            or account.login is None
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+            or account.trade_mode is None
+            or not (
+                account.is_demo
+                or (
+                    account.is_real
+                    and self.allow_live_var.get()
+                )
             )
         ):
             messagebox.showerror(
@@ -5560,12 +5622,16 @@ class NativeDesk:
         self._set_baseline_buttons("disabled")
         allow_live_orders = self.allow_live_var.get()
         expected_account_login = account.login
+        expected_account_server = account.server
+        expected_trade_mode = account.trade_mode
 
         def work() -> None:
             try:
                 message = self.coordinator.reset_overall_baseline(
                     allow_live_orders=allow_live_orders,
                     expected_account_login=expected_account_login,
+                    expected_account_server=expected_account_server,
+                    expected_trade_mode=expected_trade_mode,
                 )
                 self.events.put(("reset", message))
             except Exception as error:
@@ -5585,11 +5651,15 @@ class NativeDesk:
         if self.busy:
             return
         account = self.last_cycle.account if self.last_cycle else None
-        if account is None or account.login is None or not (
-            account.is_demo
-            or (
-                account.is_real
-                and self.allow_live_var.get()
+        if (
+            account is None
+            or account.login is None
+            or not isinstance(account.server, str)
+            or not account.server.strip()
+            or account.trade_mode is None
+            or not (
+                account.is_demo
+                or (account.is_real and self.allow_live_var.get())
             )
         ):
             messagebox.showerror(
@@ -5614,12 +5684,16 @@ class NativeDesk:
         self._set_baseline_buttons("disabled")
         allow_live_orders = self.allow_live_var.get()
         expected_account_login = account.login
+        expected_account_server = account.server
+        expected_trade_mode = account.trade_mode
 
         def work() -> None:
             try:
                 message = self.coordinator.reset_portfolio_kill_switch(
                     allow_live_orders=allow_live_orders,
                     expected_account_login=expected_account_login,
+                    expected_account_server=expected_account_server,
+                    expected_trade_mode=expected_trade_mode,
                 )
                 self.events.put(("reset", message))
             except Exception as error:
@@ -5725,6 +5799,7 @@ class NativeDesk:
                 not self.stop_event.is_set()
                 and (
                     account.login != self.session_account_login
+                    or account.server != self.session_account_server
                     or account.trade_mode != self.session_trade_mode
                 )
             )
@@ -5753,18 +5828,49 @@ class NativeDesk:
         day_start = int(
             datetime.combine(day, datetime.min.time(), timezone.utc).timestamp()
         )
-        try:
-            journal_entries = self.coordinator.journal.recent(300)
-            journal_summary = self.coordinator.journal.summary(day_start)
-            performance_history = self.coordinator.journal.daily_net_history(7)
-        except (OSError, RuntimeError, sqlite3.Error) as error:
-            journal_entries = ()
-            journal_summary = None
-            performance_history = ()
-            self.journal_status.set(f"Journal read failed: {error}")
-            self.journal_status_label.configure(fg=COLORS["red"])
-        else:
+        journal_entries = ()
+        journal_summary = None
+        performance_history = ()
+        account_login = getattr(cycle.account, "login", None)
+        account_server = getattr(cycle.account, "server", None)
+        verified_scope = (
+            isinstance(account_login, int)
+            and not isinstance(account_login, bool)
+            and account_login > 0
+            and isinstance(account_server, str)
+            and bool(account_server.strip())
+        )
+        if not verified_scope:
+            self.journal_status.set(
+                "Journal reports unavailable: verified account login/server required."
+            )
             self.journal_status_label.configure(fg=COLORS["muted"])
+        else:
+            account_server = account_server.strip()
+            try:
+                journal_entries = self.coordinator.journal.recent_deals_for_account(
+                    account_login=account_login,
+                    account_server=account_server,
+                    limit=300,
+                )
+                journal_summary = self.coordinator.journal.summary(
+                    day_start,
+                    account_login=account_login,
+                    account_server=account_server,
+                )
+                performance_history = self.coordinator.journal.daily_net_history(
+                    7,
+                    account_login=account_login,
+                    account_server=account_server,
+                )
+            except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+                journal_entries = ()
+                journal_summary = None
+                performance_history = ()
+                self.journal_status.set(f"Journal read failed: {error}")
+                self.journal_status_label.configure(fg=COLORS["red"])
+            else:
+                self.journal_status_label.configure(fg=COLORS["muted"])
 
         live_position_map: dict[int, PositionSnapshot] = {}
         if self.live_ticker_enabled:
@@ -6141,13 +6247,26 @@ class NativeDesk:
             self._mark_background_task_finished("backtest", error)
 
     def _open_journal(self) -> None:
+        account = getattr(self.last_cycle, "account", None)
+        login = getattr(account, "login", None)
+        server = getattr(account, "server", None)
+        if (isinstance(login, bool) or not isinstance(login, int) or login <= 0
+                or not isinstance(server, str) or not server.strip()):
+            messagebox.showwarning(
+                "Journal unavailable",
+                "No account-and-server identity is available from the last cycle. Unscoped journal rows are hidden.",
+                parent=self.root,
+            )
+            return
         try:
-            entries = self.coordinator.journal.recent(300)
+            entries = self.coordinator.journal.recent_deals_for_account(
+                account_login=login, account_server=server.strip(), since_timestamp=0, limit=300
+            )
         except Exception as error:
             messagebox.showerror("Journal unavailable", str(error), parent=self.root)
             return
         dialog = tk.Toplevel(self.root)
-        dialog.title("Persistent trade journal")
+        dialog.title(f"Scoped closed-deal journal · last-cycle account {login} @ {server.strip()}")
         dialog.geometry("900x550")
         text = self._text_area(dialog)
         text.tag_configure("pnl_positive", foreground=COLORS["green"])
@@ -6158,37 +6277,62 @@ class NativeDesk:
             stamp = datetime.fromtimestamp(entry.timestamp, timezone.utc).strftime(
                 "%Y-%m-%d %H:%M:%S UTC"
             )
-            if entry.kind == "deal":
-                volume = f"{entry.volume:g}" if entry.volume is not None else "N/A"
-                price = f"{entry.price:g}" if entry.price is not None else "N/A"
-                pnl = f"{entry.pnl:+.2f}" if entry.pnl is not None else "N/A"
-                text.insert(
-                    "end",
-                    f"{stamp} · MT5 DEAL · {entry.symbol} · {entry.side} · "
-                    f"{volume} lot · {price} · net ",
-                )
-                if entry.pnl is None:
-                    text.insert("end", pnl)
-                else:
-                    text.insert("end", pnl, pnl_tag(entry.pnl))
-                text.insert("end", f" · {entry.action}\n{entry.details}\n\n")
+            volume = f"{entry.volume:g}" if entry.volume is not None else "N/A"
+            price = f"{entry.price:g}" if entry.price is not None else "N/A"
+            pnl = f"{entry.pnl:+.2f}" if entry.pnl is not None else "N/A"
+            text.insert("end", f"{stamp} · SCOPED MT5 DEAL · {entry.symbol} · {entry.side} · {volume} lot · {price} · net ")
+            if entry.pnl is None:
+                text.insert("end", pnl)
             else:
-                text.insert(
-                    "end",
-                    f"{stamp} · DECISION · {entry.symbol} · {entry.signal} · "
-                    f"{entry.challenge} · {entry.action}\n{entry.details}\n\n",
-                )
+                text.insert("end", pnl, pnl_tag(entry.pnl))
+            text.insert("end", f" · {entry.action}\n{entry.details}\n\n")
         if not entries:
-            text.insert("end", "No trades or signal decisions have been recorded yet.")
+            text.insert("end", f"No closed deals saved for login {login} on {server.strip()}.\n")
         text.configure(state="disabled")
 
-    def _show_validation_report(self, report: str) -> None:
+    def _show_validation_report(
+        self,
+        report: str,
+        *,
+        setup_journal: tuple[BacktestSetup, ...] = (),
+    ) -> None:
         dialog = tk.Toplevel(self.root)
         dialog.title("Historical strategy validation — no orders sent")
         dialog.geometry("900x600")
         text = self._text_area(dialog)
         self._replace_text(text, report)
         text.configure(state="disabled")
+        if setup_journal and filedialog is not None:
+            ttk.Button(
+                dialog,
+                text="Save setup journal CSV",
+                command=lambda: self._save_setup_journal_csv(setup_journal),
+            ).pack(anchor="e", padx=10, pady=8)
+
+    def _save_setup_journal_csv(self, rows: tuple[BacktestSetup, ...]) -> None:
+        filename = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Save backtest setup journal",
+            defaultextension=".csv",
+            filetypes=(("CSV files", "*.csv"), ("All files", "*.*")),
+        )
+        if not filename:
+            return
+        try:
+            with open(filename, "w", encoding="utf-8", newline="") as target:
+                target.write(serialize_setup_journal_csv(rows))
+        except OSError as error:
+            messagebox.showerror(
+                "Could not save journal",
+                str(error),
+                parent=self.root,
+            )
+            return
+        messagebox.showinfo(
+            "Journal saved",
+            f"Saved {len(rows):,} setup records to CSV.",
+            parent=self.root,
+        )
 
     @staticmethod
     def _replace_text(widget: tk.Text, value: str) -> None:
@@ -6198,10 +6342,13 @@ class NativeDesk:
         widget.configure(state="disabled")
 
 def main() -> None:
-    _configure_runtime_logging()
-    root = tk.Tk()
-    NativeDesk(root)
-    root.mainloop()
+    # Acquire before any UI/runtime objects can load or mutate application state.
+    # This is cooperative startup protection, not a guard for alternate launchers.
+    with acquire_native_instance_guard():
+        _configure_runtime_logging()
+        root = tk.Tk()
+        NativeDesk(root)
+        root.mainloop()
 
 
 if __name__ == "__main__":
