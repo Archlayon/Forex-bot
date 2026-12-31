@@ -295,6 +295,11 @@ class PendingOrder:
     account_login: int | None
 
 
+def _filling_modes(mt5: Any, info: Any) -> list[int]:
+    """Compatibility wrapper for the fail-closed symbol filling policy."""
+    return list(_supported_order_filling_modes(mt5, info))
+
+
 class MT5DemoGateway:
     def _module(self) -> Any:
         try:
