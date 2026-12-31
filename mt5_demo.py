@@ -147,6 +147,17 @@ class DemoDeal:
     account_login: int | None = None
 
 
+def _filling_modes(mt5, info) -> list[int]:
+    """Order filling types to try, from the symbol's SYMBOL_FILLING_MODE flags."""
+    flags = int(getattr(info, "filling_mode", 0) or 0)
+    modes = []
+    if flags & 1:  # SYMBOL_FILLING_FOK
+        modes.append(getattr(mt5, "ORDER_FILLING_FOK", 0))
+    if flags & 2:  # SYMBOL_FILLING_IOC
+        modes.append(getattr(mt5, "ORDER_FILLING_IOC", 1))
+    return modes or [getattr(mt5, "ORDER_FILLING_RETURN", 2)]
+
+
 class MT5DemoGateway:
     def _module(self) -> Any:
         try:
@@ -817,20 +828,9 @@ class MT5DemoGateway:
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
-            filling_modes = []
-            fill_mode_flag = int(getattr(info, "trade_filling_mode", 0) or 0)
-            for mode_name, mode_value in (
-                ("ORDER_FILLING_FOK", getattr(mt5, "ORDER_FILLING_FOK", 1)),
-                ("ORDER_FILLING_IOC", getattr(mt5, "ORDER_FILLING_IOC", 2)),
-                ("ORDER_FILLING_RETURN", getattr(mt5, "ORDER_FILLING_RETURN", 4)),
-            ):
-                if fill_mode_flag & mode_value:
-                    filling_modes.append(mode_value)
-            if not filling_modes:
-                filling_modes = [mt5.ORDER_FILLING_IOC]
-            last_check_error = None
+            last_check_error = "no filling mode was tried"
             checked = None
-            for fill_mode in filling_modes:
+            for fill_mode in _filling_modes(mt5, info):
                 trial_request = dict(request)
                 trial_request["type_filling"] = fill_mode
                 checked = mt5.order_check(trial_request)
@@ -842,11 +842,8 @@ class MT5DemoGateway:
                     f"{getattr(checked, 'comment', 'no result')} "
                     f"(retcode {getattr(checked, 'retcode', 'unknown')})"
                 )
-            if checked is not None and checked.retcode != 0:
-                error_detail = last_check_error or (
-                    f"MT5 order_check returned no result: {mt5.last_error()}"
-                )
-                return f"BLOCKED: MT5 pre-trade check failed: {error_detail}"
+            if checked is None or checked.retcode != 0:
+                return f"BLOCKED: MT5 pre-trade check failed: {last_check_error}"
             result = mt5.order_send(request)
             if result is None:
                 if close_after_fill:
@@ -967,7 +964,11 @@ class MT5DemoGateway:
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
-            checked = mt5.order_check(request)
+            for fill_mode in _filling_modes(mt5, mt5.symbol_info(symbol)):
+                request["type_filling"] = fill_mode
+                checked = mt5.order_check(request)
+                if checked is not None and checked.retcode == 0:
+                    break
             if checked is None or checked.retcode != 0:
                 return (
                     f"Close pre-trade check failed for {ticket}: "

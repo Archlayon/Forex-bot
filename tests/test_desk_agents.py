@@ -764,6 +764,7 @@ class DeskAgentTests(unittest.TestCase):
             ACCOUNT_TRADE_MODE_REAL=2,
             positions_get=mock.Mock(return_value=[position]),
             POSITION_TYPE_BUY=0,
+            symbol_info=mock.Mock(return_value=SimpleNamespace(filling_mode=2)),
             symbol_info_tick=mock.Mock(
                 return_value=SimpleNamespace(
                     bid=1.1,
