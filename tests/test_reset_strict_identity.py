@@ -66,15 +66,34 @@ class StrictResetIdentityTests(unittest.TestCase):
                     target.reset_overall_baseline(expected_account_login=expected_login)
                 target.daily_guard.reset_overall_baseline.assert_not_called()
 
+    def test_overall_baseline_requires_explicit_server_and_mode_without_adopting_snapshot(self):
+        for missing in ("server", "mode"):
+            with self.subTest(missing=missing):
+                target = coordinator(FakeGateway([account()]))
+                kwargs = {"expected_account_login": 77}
+                if missing != "server":
+                    kwargs["expected_account_server"] = "Practice-A"
+                if missing != "mode":
+                    kwargs["expected_trade_mode"] = 0
+                with self.assertRaisesRegex(RuntimeError, "expected server"):
+                    target.reset_overall_baseline(**kwargs)
+                self.assertEqual(target.gateway.accounts, [account()])
+                target.daily_guard.reset_overall_baseline.assert_not_called()
+
     def test_overall_baseline_ui_compatible_verified_demo_reset_succeeds(self):
         target = coordinator(FakeGateway([account()]))
 
         result = target.reset_overall_baseline(
-            allow_live_orders=False, expected_account_login=77
+            allow_live_orders=False,
+            expected_account_login=77,
+            expected_account_server="Practice-A",
+            expected_trade_mode=0,
         )
 
         self.assertEqual(result, "baseline reset")
-        target.daily_guard.reset_overall_baseline.assert_called_once_with(10_000, 77)
+        target.daily_guard.reset_overall_baseline.assert_called_once_with(
+            10_000, 77, "Practice-A", 0
+        )
 
     def test_kill_switch_rejects_nonpositive_login_and_blank_server(self):
         invalid_accounts = (
@@ -219,6 +238,28 @@ class StrictResetIdentityTests(unittest.TestCase):
             )
         target.journal.record_deals.assert_not_called()
         target.portfolio_kill_switch.reset.assert_not_called()
+
+    def test_recheck_rejects_bool_or_float_identity_after_history_sync(self):
+        cases = (
+            (account(1), account(True), 1),
+            (account(), account(77, mode=False), 77),
+            (account(), account(77, mode=0.0), 77),
+        )
+        for initial, refreshed, expected_login in cases:
+            with self.subTest(refreshed=refreshed):
+                target = coordinator(FakeGateway([initial, refreshed]))
+                with self.assertRaisesRegex(
+                    RuntimeError, "account changed during deal-history sync"
+                ):
+                    target.reset_portfolio_kill_switch(
+                        expected_account_login=expected_login,
+                        expected_account_server="Practice-A",
+                        expected_trade_mode=0,
+                    )
+
+                self.assertEqual(target.gateway.history_calls, [(365, expected_login)])
+                target.journal.record_deals.assert_not_called()
+                target.portfolio_kill_switch.reset.assert_not_called()
 
     def test_kill_switch_accepts_current_ui_identity_and_empty_synced_history(self):
         target = coordinator(FakeGateway([account(), account()]))

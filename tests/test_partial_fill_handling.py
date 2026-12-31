@@ -74,7 +74,10 @@ class PartialFillHandlingTests(unittest.TestCase):
     def _place_with(self, result):
         mt5 = self._fake_mt5(result)
         gateway = MT5DemoGateway()
-        with mock.patch.object(gateway, "_module", return_value=mt5):
+        with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
+            mock.patch.object(gateway, "_module", return_value=mt5),
+        ):
             status = gateway.place_demo_buy(
                 self.pair, self.analysis, risk_percent=0.25, reward_risk=2
             )
@@ -89,7 +92,10 @@ class PartialFillHandlingTests(unittest.TestCase):
                 trade_mode=0, equity=5000, login=login, server=server
             )
             gateway = MT5DemoGateway()
-            with mock.patch.object(gateway, "_module", return_value=mt5):
+            with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
+            mock.patch.object(gateway, "_module", return_value=mt5),
+        ):
                 receipt = gateway.place_demo_buy(
                     self.pair, self.analysis, risk_percent=0.25, reward_risk=2
                 )
@@ -133,7 +139,10 @@ class PartialFillHandlingTests(unittest.TestCase):
         mt5 = self._fake_mt5(None)
         mt5.order_send.side_effect = RuntimeError("fake sender error")
         gateway = MT5DemoGateway()
-        with mock.patch.object(gateway, "_module", return_value=mt5):
+        with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
+            mock.patch.object(gateway, "_module", return_value=mt5),
+        ):
             receipt = gateway.place_demo_buy(
                 self.pair, self.analysis, risk_percent=0.25, reward_risk=2
             )
@@ -145,7 +154,10 @@ class PartialFillHandlingTests(unittest.TestCase):
             request_id=94, comment="done",
         ))
         mt5.shutdown.side_effect = RuntimeError("fake shutdown error")
-        with mock.patch.object(gateway, "_module", return_value=mt5):
+        with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
+            mock.patch.object(gateway, "_module", return_value=mt5),
+        ):
             receipt = gateway.place_demo_buy(
                 self.pair, self.analysis, risk_percent=0.25, reward_risk=2
             )
@@ -171,7 +183,10 @@ class PartialFillHandlingTests(unittest.TestCase):
         mt5 = self._fake_mt5(SimpleNamespace(retcode=10009, order=0, deal=0, volume=0.12))
         mt5.order_check.return_value = SimpleNamespace(retcode=10016, comment="invalid stops")
         gateway = MT5DemoGateway()
-        with mock.patch.object(gateway, "_module", return_value=mt5):
+        with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
+            mock.patch.object(gateway, "_module", return_value=mt5),
+        ):
             receipt = gateway.place_demo_buy(
                 self.pair, self.analysis, risk_percent=0.25, reward_risk=2
             )
@@ -284,6 +299,7 @@ class PartialFillHandlingTests(unittest.TestCase):
             reservation = store.reserve_order_attempt(
                 symbol="EURUSD", side="BUY", closed_bar_timestamp=456,
                 volume=0.12, stop_loss=99.9, take_profit=100.2,
+                account_login=77, account_server="Practice-A", account_trade_mode=0,
             )
             _persist_order_result(
                 store, symbol="EURUSD", actual_symbol="EURUSD", side="BUY",
@@ -300,7 +316,7 @@ class PartialFillHandlingTests(unittest.TestCase):
                 gateway=object(), journal=journal, state_path=root / "daily.json",
                 kill_switch_path=root / "kill.json",
             )
-            account = AccountSnapshot(5000, 5000, 0, "USD", login=77, free_margin=5000)
+            account = AccountSnapshot(5000, 5000, 0, "USD", login=77, server="Practice-A", free_margin=5000)
             broker = BrokerSnapshot(account, ())
             now_msc = int(time.time() * 1000)
 
@@ -310,7 +326,7 @@ class PartialFillHandlingTests(unittest.TestCase):
                     entry="IN", volume=volume, price=1.0, profit=0.0,
                     commission=0.0, swap=0.0, fee=0.0, reason="client",
                     position_id=9001, order_ticket=7001, account_login=login,
-                    magic_number=magic,
+                    account_server="Practice-A", magic_number=magic,
                 )
 
             pending = PendingOrder(
@@ -381,7 +397,10 @@ class PartialFillHandlingTests(unittest.TestCase):
             volume_current=0.07, magic=DESK_MAGIC, time_setup=int(time.time()),
         ),))
         gateway = MT5DemoGateway()
-        with mock.patch.object(gateway, "_module", return_value=mt5):
+        with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
+            mock.patch.object(gateway, "_module", return_value=mt5),
+        ):
             orders, status = gateway.read_open_orders(
                 expected_account_login=77,
                 expected_server="Broker-Demo",
@@ -453,8 +472,10 @@ class PartialFillHandlingTests(unittest.TestCase):
                 expected_trade_mode=0, risk_percent=0.25, reward_risk=2,
                 max_daily_loss_percent=5, max_overall_loss_percent=10,
             )
-            self.assertIn("unresolved durable order attempt", cycle.bot_status.lower())
+            self.assertIn("source-code safety stop", cycle.bot_status.lower())
+            self.assertEqual(coordinator.order_state.get_order_state("EURUSD", 123456).state, "unknown")
             self.assertEqual(coordinator.order_state.get_order_state("EURUSD", 123456).broker_ticket, 7001)
+            self.assertEqual(len(coordinator.order_state.unresolved_order_attempts()), 1)
 
 
 if __name__ == "__main__":

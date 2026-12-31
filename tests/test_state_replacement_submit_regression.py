@@ -15,7 +15,6 @@ import pytest
 from desk_order_state import DemoOrderStateStore
 from desk_runtime import DeskAgentCoordinator
 
-
 BAR = 1_735_689_600
 SYMBOL = "EURUSD"
 
@@ -129,10 +128,11 @@ def test_swap_after_reservation_is_rechecked_before_fake_submit(tmp_path, monkey
         return claim
 
     monkeypatch.setattr(store, "reserve_order_attempt", reserve_then_replace)
-    # This test deliberately bypasses the source-unconditional stop only to
-    # exercise the underlying offline handoff path. The dedicated stop tests
-    # remain unmocked and continue to prove it cannot be configured away.
+    # Test-only bypasses reach the lower-level offline handoff assertions.
+    # Production remains fail-closed; unmocked barrier behavior is covered by
+    # test_state_namespace_interlock.py and stop tests remain unmocked there.
     monkeypatch.setattr("desk_runtime.automatic_submission_stop", lambda action: None)
+    monkeypatch.setattr("desk_runtime._STATE_NAMESPACE_INTEGRITY_PROVEN", True)
     coordinator = DeskAgentCoordinator.__new__(DeskAgentCoordinator)
     coordinator.order_state = store
     coordinator._orders_attempted_bars = set()
@@ -220,9 +220,11 @@ def test_atomic_db_and_marker_swap_between_identity_check_and_submit(tmp_path, m
             swapped = True
 
     monkeypatch.setattr(store, "verify_live_identity", verify_then_atomic_swap)
-    # Test-only bypass to reach the gated callback; stop-specific tests are not
-    # patched. No MT5 or other broker gateway is instantiated or called here.
+    # Test-only bypasses reach the lower-level offline handoff assertion.
+    # Production remains fail-closed; unmocked barrier behavior is covered by
+    # test_state_namespace_interlock.py. No broker gateway is used here.
     monkeypatch.setattr("desk_runtime.automatic_submission_stop", lambda action: None)
+    monkeypatch.setattr("desk_runtime._STATE_NAMESPACE_INTEGRITY_PROVEN", True)
 
     coordinator = DeskAgentCoordinator.__new__(DeskAgentCoordinator)
     coordinator.order_state = store

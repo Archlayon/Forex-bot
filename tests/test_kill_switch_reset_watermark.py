@@ -297,6 +297,38 @@ class KillSwitchResetWatermarkTests(unittest.TestCase):
         )
         self.assertTrue(PortfolioKillSwitch(self.state_path).is_stopped())
 
+    def test_whitespace_journal_identity_cannot_clear_or_validate_reset_fence(self):
+        with self.journal._connect() as connection:
+            connection.execute(
+                "UPDATE journal_metadata SET value = '   ' WHERE key = 'journal_id'"
+            )
+
+        self.switch.status.loss_stopped = True
+        self.switch.save()
+        with self.assertRaisesRegex(RuntimeError, "Journal identity is unavailable"):
+            self.switch.reset(self.journal, 77, "Broker-A")
+        self.assertTrue(self.switch.status.loss_stopped)
+        self.assertIsNone(self.switch.status.reset_watermark)
+
+        malformed = {
+            "account_login": 77,
+            "account_server": "Broker-A",
+            "journal_id": "   ",
+            "event_id": 0,
+            "reset_at_msc": time.time_ns() // 1_000_000,
+        }
+        with self.assertRaisesRegex(ValueError, "no journal identity"):
+            self.journal.consecutive_losses_after(77, "Broker-A", malformed)
+
+        self.state_path.write_text(
+            '{"loss_stopped": false, "reset_watermark": '
+            '{"account_login": 77, "account_server": "Broker-A", '
+            '"journal_id": "   ", "event_id": 0, '
+            '"reset_at_msc": 1800000000000}}',
+            encoding="utf-8",
+        )
+        self.assertTrue(PortfolioKillSwitch(self.state_path).is_stopped())
+
 
 if __name__ == "__main__":
     unittest.main()

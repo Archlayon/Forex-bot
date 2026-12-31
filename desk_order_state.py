@@ -18,12 +18,16 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import math
+import ntpath
 import os
 import sqlite3
+import sys
 import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import date
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -104,18 +108,24 @@ class DemoOrderStateStore:
 
     def __init__(self, journal_path: Path):
         self._db_path = journal_path.parent / "desk_order_state.sqlite3"
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn: sqlite3.Connection | None = None
         self._identity_path = self._db_path.with_name(self._db_path.name + ".identity")
         self._identity_lock_path = self._db_path.with_name(self._db_path.name + ".identity.lock")
+        self._require_directory_sync_platform()
+        self._reject_symlinked_directory_ancestry(self._db_path.parent)
+        if not self._identity_path.exists():
+            self._preflight_directory_sync(self._db_path.parent)
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn: sqlite3.Connection | None = None
         self._store_uuid: str | None = None
         self._initializing_identity = False
-        self._initialize_store_identity()
-        # In-memory cache: keyed on (symbol, closed_bar_timestamp)
-        self._order_states: dict[tuple[str, int], OrderStateRecord] = {}
-        self._daily_state: Optional[DailyRiskState] = None
-        self._load_from_db()
-        self.close()
+        try:
+            self._initialize_store_identity()
+            # In-memory cache: keyed on (symbol, closed_bar_timestamp)
+            self._order_states: dict[tuple[str, int], OrderStateRecord] = {}
+            self._daily_state: Optional[DailyRiskState] = None
+            self._load_from_db()
+        finally:
+            self.close()
 
     @contextmanager
     def _identity_guard(self) -> Iterator[None]:
@@ -151,6 +161,114 @@ class DemoOrderStateStore:
                 finally:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
+    def _sqlite_uri(self, mode: str) -> str:
+        """Return a URI-escaped absolute path that never creates a DB."""
+        if mode != "rw":
+            raise ValueError("unsupported SQLite open mode")
+        raw_path = os.fspath(self._db_path)
+        drive, _ = ntpath.splitdrive(raw_path)
+        if drive.startswith("\\\\"):
+            raise RuntimeError("UNC order-state database paths are unsupported; refusing to open")
+        uri = self._db_path.resolve(strict=False).as_uri()
+        # pathlib can represent a UNC path as a file URI with an authority;
+        # SQLite URI authority handling is not portable, so reject it explicitly.
+        if uri.startswith("file://") and not uri.startswith("file:///"):
+            raise RuntimeError("SQLite URI authorities are unsupported; refusing to open")
+        return uri + "?mode=rw"
+
+    def _create_new_database_exclusive(self) -> None:
+        """Create only a truly absent DB path, without SQLite create semantics."""
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+        try:
+            descriptor = os.open(str(self._db_path), flags, 0o600)
+        except FileExistsError as error:
+            raise RuntimeError(
+                "Order-state database appeared during new-store bootstrap; refusing to adopt it"
+            ) from error
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _require_directory_sync_platform() -> None:
+        """Refuse platforms without the verified Linux directory-fsync path."""
+        if os.name != "posix" or sys.platform != "linux" or not hasattr(os, "O_DIRECTORY"):
+            raise RuntimeError(
+                "Durable order-state identity requires verified Linux directory fsync; refusing to initialize"
+            )
+
+    @staticmethod
+    def _reject_symlinked_directory_ancestry(directory: Path) -> None:
+        """Refuse lexical state paths whose existing ancestry resolves elsewhere.
+
+        realpath also resolves symlinked ancestors when the remaining suffix does
+        not exist yet, so this runs before mkdir or any state initialization.
+        This is a startup path check, not protection against later namespace races.
+        """
+        lexical = os.path.abspath(os.fspath(directory))
+        resolved = os.path.realpath(lexical)
+        if resolved != lexical:
+            raise RuntimeError(
+                "Symlinked order-state directory ancestry is unsupported; refusing to initialize"
+            )
+
+    @classmethod
+    def _sync_directory_chain(cls, directory: Path) -> None:
+        """Fsync a directory and each ancestor through the filesystem root."""
+        cls._require_directory_sync_platform()
+        current = Path(os.path.abspath(directory))
+        while True:
+            descriptor = os.open(str(current), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
+
+    @classmethod
+    def _preflight_directory_sync(cls, directory: Path) -> None:
+        """Check local directory-fsync support before creating any store state."""
+        cls._require_directory_sync_platform()
+        current = Path(os.path.abspath(directory))
+        while not current.is_dir():
+            if os.path.lexists(current):
+                raise RuntimeError(
+                    "Order-state parent is not a directory; refusing to initialize"
+                )
+            parent = current.parent
+            if parent == current:
+                raise RuntimeError(
+                    "No existing directory is available for order-state durability preflight"
+                )
+            current = parent
+        cls._sync_directory_chain(current)
+
+    @staticmethod
+    def _sync_file(path: Path) -> None:
+        """Fsync a marker file and always close its descriptor, surfacing errors."""
+        descriptor = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def _revalidate_identity_marker(self, expected: dict) -> None:
+        try:
+            actual = json.loads(self._identity_path.read_text(encoding="utf-8"))
+        except Exception as error:
+            raise RuntimeError(
+                "Order-state identity marker is unavailable after durability sync; refusing to trade"
+            ) from error
+        if actual != expected:
+            raise RuntimeError(
+                "Order-state identity marker changed during durability sync; refusing to trade"
+            )
+        self._assert_path_identity(marker=actual)
+
     def _initialize_store_identity(self) -> None:
         """Validate or atomically bootstrap the database's durable identity.
 
@@ -169,22 +287,33 @@ class DemoOrderStateStore:
                     self._assert_path_identity(marker=marker)
                 except Exception as error:
                     raise RuntimeError("Order-state identity marker is invalid; refusing to trade") from error
+                self._sync_file(self._identity_path)
+                self._sync_directory_chain(self._identity_path.parent)
+                self._revalidate_identity_marker(marker)
                 self._init_schema()
                 return
 
             if self._db_path.exists():
                 try:
-                    conn = sqlite3.connect(str(self._db_path), timeout=5.0)
-                    tables = {r[0] for r in conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table'"
-                    )}
-                    conn.close()
+                    conn = sqlite3.connect(
+                        self._sqlite_uri("rw"), timeout=5.0, uri=True
+                    )
+                    try:
+                        tables = {r[0] for r in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        )}
+                    finally:
+                        conn.close()
                 except sqlite3.Error as error:
                     raise RuntimeError("Unidentified order-state database; refusing to initialize it") from error
                 if "store_identity" in tables:
                     raise RuntimeError("Order-state identity marker is missing; refusing to reset state")
                 if "order_state" not in tables:
                     raise RuntimeError("Unidentified order-state database; refusing to initialize it")
+            else:
+                # Never delegate database creation to SQLite. Claim only a
+                # genuinely absent path atomically, then open it with mode=rw.
+                self._create_new_database_exclusive()
 
             self._store_uuid = uuid.uuid4().hex
             self._initializing_identity = True
@@ -213,16 +342,18 @@ class DemoOrderStateStore:
                 json.dump(marker, handle, sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, self._identity_path)
             try:
-                directory_fd = os.open(str(self._identity_path.parent), os.O_RDONLY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
-            except OSError:
-                # Some filesystems/platforms do not support directory fsync.
-                pass
+                # link() creates the final name atomically without replacing an
+                # identity marker that races publication. Both paths are in
+                # this directory, so publication remains on one filesystem.
+                os.link(temporary, self._identity_path)
+            except FileExistsError as error:
+                raise RuntimeError(
+                    "Order-state identity marker appeared before publication; refusing to replace it"
+                ) from error
+            temporary.unlink()
+            self._sync_directory_chain(self._identity_path.parent)
+            self._revalidate_identity_marker(marker)
         finally:
             try:
                 temporary.unlink()
@@ -242,7 +373,9 @@ class DemoOrderStateStore:
             stat = self._db_path.stat()
             if stat.st_dev != marker["st_dev"] or stat.st_ino != marker["st_ino"]:
                 raise RuntimeError("Order-state database path was replaced; refusing to trade")
-            conn = connection or sqlite3.connect(str(self._db_path), timeout=5.0)
+            conn = connection or sqlite3.connect(
+                self._sqlite_uri("rw"), timeout=5.0, uri=True
+            )
             try:
                 row = conn.execute(
                     "SELECT store_uuid FROM store_identity WHERE id=1"
@@ -278,7 +411,12 @@ class DemoOrderStateStore:
         if self._conn is None:
             if not self._initializing_identity:
                 self._verify_live_identity()
-            self._conn = sqlite3.connect(str(self._db_path), timeout=30.0)
+            # Even during bootstrap, SQLite never gets create semantics.
+            # A genuinely new path was claimed above with O_EXCL; legacy and
+            # existing databases must already exist here or this open fails.
+            self._conn = sqlite3.connect(
+                self._sqlite_uri("rw"), timeout=30.0, uri=True
+            )
             try:
                 if not self._initializing_identity:
                     self._assert_path_identity(connection=self._conn)
@@ -292,89 +430,91 @@ class DemoOrderStateStore:
 
     def _init_schema(self) -> None:
         self._open_connection()
-        self._conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS order_state (
-                symbol TEXT NOT NULL,
-                side TEXT NOT NULL,
-                closed_bar_timestamp INTEGER NOT NULL,
-                order_attempted_at INTEGER NOT NULL,
-                order_type TEXT NOT NULL,
-                volume REAL NOT NULL,
-                stop_loss REAL,
-                take_profit REAL,
-                broker_ticket INTEGER,
-                magic_number INTEGER,
-                comment TEXT,
-                state TEXT NOT NULL DEFAULT 'submitted',
-                updated_at INTEGER,
-                reservation_token TEXT,
-                deal_ticket INTEGER,
-                executed_volume REAL,
-                deal_tickets TEXT NOT NULL DEFAULT '[]',
-                account_login INTEGER,
-                account_server TEXT,
-                account_trade_mode INTEGER,
-                correlation_id TEXT,
-                PRIMARY KEY (symbol, closed_bar_timestamp)
-            );
-            CREATE TABLE IF NOT EXISTS daily_risk_state (
-                trade_date TEXT PRIMARY KEY,
-                consecutive_losses INTEGER NOT NULL DEFAULT 0,
-                equity_high_water_mark REAL,
-                daily_realized_loss REAL NOT NULL DEFAULT 0.0,
-                equity_including_floating_low REAL,
-                updated_at INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS store_identity (
-                id INTEGER PRIMARY KEY CHECK (id=1),
-                store_uuid TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS symbol_lock_identity (
-                lock_key TEXT PRIMARY KEY,
-                st_dev TEXT NOT NULL,
-                st_ino TEXT NOT NULL
-            );
-            """
-        )
-        if self._initializing_identity:
-            self._conn.execute(
-                "INSERT INTO store_identity (id, store_uuid) VALUES (1, ?)",
-                (self._store_uuid,),
-            )
-        # Finish the initial schema/identity bootstrap before the explicit
-        # migration transaction below (new-store identity may still be pending).
-        self._conn.commit()
-        # Additive, nullable migrations preserve every existing row and leave
-        # legacy account scope explicitly unknown. Take the SQLite write lock
-        # before inspecting columns so concurrent initializers cannot race an
-        # ALTER TABLE against the same older database.
-        self._conn.execute("BEGIN IMMEDIATE")
         try:
-            columns = {
-                row[1] for row in self._conn.execute("PRAGMA table_info(order_state)").fetchall()
-            }
-            migrations = (
-                ("reservation_token", "TEXT"),
-                ("deal_ticket", "INTEGER"),
-                ("executed_volume", "REAL"),
-                ("deal_tickets", "TEXT NOT NULL DEFAULT '[]'"),
-                ("account_login", "INTEGER"),
-                ("account_server", "TEXT"),
-                ("account_trade_mode", "INTEGER"),
-                ("correlation_id", "TEXT"),
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS order_state (
+                    symbol TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    closed_bar_timestamp INTEGER NOT NULL,
+                    order_attempted_at INTEGER NOT NULL,
+                    order_type TEXT NOT NULL,
+                    volume REAL NOT NULL,
+                    stop_loss REAL,
+                    take_profit REAL,
+                    broker_ticket INTEGER,
+                    magic_number INTEGER,
+                    comment TEXT,
+                    state TEXT NOT NULL DEFAULT 'submitted',
+                    updated_at INTEGER,
+                    reservation_token TEXT,
+                    deal_ticket INTEGER,
+                    executed_volume REAL,
+                    deal_tickets TEXT NOT NULL DEFAULT '[]',
+                    account_login INTEGER,
+                    account_server TEXT,
+                    account_trade_mode INTEGER,
+                    correlation_id TEXT,
+                    PRIMARY KEY (symbol, closed_bar_timestamp)
+                );
+                CREATE TABLE IF NOT EXISTS daily_risk_state (
+                    trade_date TEXT PRIMARY KEY,
+                    consecutive_losses INTEGER NOT NULL DEFAULT 0,
+                    equity_high_water_mark REAL,
+                    daily_realized_loss REAL NOT NULL DEFAULT 0.0,
+                    equity_including_floating_low REAL,
+                    updated_at INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS store_identity (
+                    id INTEGER PRIMARY KEY CHECK (id=1),
+                    store_uuid TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS symbol_lock_identity (
+                    lock_key TEXT PRIMARY KEY,
+                    st_dev TEXT NOT NULL,
+                    st_ino TEXT NOT NULL
+                );
+                """
             )
-            for name, declaration in migrations:
-                if name not in columns:
-                    self._conn.execute(
-                        f"ALTER TABLE order_state ADD COLUMN {name} {declaration}"
-                    )
-                    columns.add(name)
+            if self._initializing_identity:
+                self._conn.execute(
+                    "INSERT INTO store_identity (id, store_uuid) VALUES (1, ?)",
+                    (self._store_uuid,),
+                )
+            # Finish the initial schema/identity bootstrap before the explicit
+            # migration transaction below (new-store identity may still be pending).
             self._conn.commit()
-        except Exception:
-            self._conn.rollback()
-            raise
-        self.close()
+            # Additive, nullable migrations preserve every existing row and leave
+            # legacy account scope explicitly unknown. Take the SQLite write lock
+            # before inspecting columns so concurrent initializers cannot race an
+            # ALTER TABLE against the same older database.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                columns = {
+                    row[1] for row in self._conn.execute("PRAGMA table_info(order_state)").fetchall()
+                }
+                migrations = (
+                    ("reservation_token", "TEXT"),
+                    ("deal_ticket", "INTEGER"),
+                    ("executed_volume", "REAL"),
+                    ("deal_tickets", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("account_login", "INTEGER"),
+                    ("account_server", "TEXT"),
+                    ("account_trade_mode", "INTEGER"),
+                    ("correlation_id", "TEXT"),
+                )
+                for name, declaration in migrations:
+                    if name not in columns:
+                        self._conn.execute(
+                            f"ALTER TABLE order_state ADD COLUMN {name} {declaration}"
+                        )
+                        columns.add(name)
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        finally:
+            self.close()
 
     def _load_from_db(self) -> None:
         self._open_connection()
@@ -388,20 +528,56 @@ class DemoOrderStateStore:
             record = self._order_record_from_row(row)
             self._order_states[(record.symbol, record.closed_bar_timestamp)] = record
 
-        row = self._conn.execute(
+        rows = self._conn.execute(
             "SELECT trade_date, consecutive_losses, equity_high_water_mark, "
             "daily_realized_loss, equity_including_floating_low, updated_at "
-            "FROM daily_risk_state LIMIT 1"
-        ).fetchone()
-        if row is not None:
-            self._daily_state = DailyRiskState(
-                trade_date=row[0],
-                consecutive_losses=row[1],
-                equity_high_water_mark=row[2],
-                daily_realized_loss=row[3],
-                equity_including_floating_low=row[4],
-                updated_at=row[5],
-            )
+            "FROM daily_risk_state ORDER BY trade_date DESC"
+        ).fetchall()
+        # Validate every stored row before choosing the newest one. A malformed
+        # older row must not be silently carried forward as if the DB were sound.
+        states = [self._daily_risk_state_from_row(row) for row in rows]
+        if states:
+            # Canonical YYYY-MM-DD strings sort chronologically.
+            self._daily_state = max(states, key=lambda state: state.trade_date)
+
+    @staticmethod
+    def _daily_risk_state_from_row(row: tuple) -> DailyRiskState:
+        trade_date = row[0]
+        try:
+            parsed_date = date.fromisoformat(trade_date) if type(trade_date) is str else None
+        except ValueError:
+            parsed_date = None
+        if parsed_date is None or parsed_date.isoformat() != trade_date:
+            raise RuntimeError("Persisted daily-risk state has an invalid trade date")
+
+        consecutive_losses = row[1]
+        if type(consecutive_losses) is not int or consecutive_losses < 0:
+            raise RuntimeError("Persisted daily-risk state has an invalid loss count")
+
+        for field_name, value in (
+            ("equity high-water mark", row[2]),
+            ("daily realized loss", row[3]),
+            ("floating-equity low", row[4]),
+        ):
+            if value is not None and (
+                type(value) not in (int, float) or not math.isfinite(value)
+            ):
+                raise RuntimeError(
+                    f"Persisted daily-risk state has an invalid {field_name}"
+                )
+
+        updated_at = row[5]
+        if updated_at is not None and (type(updated_at) is not int or updated_at < 0):
+            raise RuntimeError("Persisted daily-risk state has an invalid update time")
+
+        return DailyRiskState(
+            trade_date=trade_date,
+            consecutive_losses=consecutive_losses,
+            equity_high_water_mark=row[2],
+            daily_realized_loss=row[3],
+            equity_including_floating_low=row[4],
+            updated_at=updated_at,
+        )
 
     @staticmethod
     def _order_record_from_row(row: tuple) -> OrderStateRecord:
@@ -580,23 +756,23 @@ class DemoOrderStateStore:
         if state not in {"not_sent", "filled", "rejected", "unknown", "partial"}:
             raise ValueError("Unsupported order-state transition")
         self._open_connection()
-        now = int(time.time())
-        allowed = "('submitted','unknown','partial')" if reconciliation else "('submitted')"
-        sql = f"""UPDATE order_state SET state=?, broker_ticket=COALESCE(?, broker_ticket),
-            magic_number=COALESCE(?, magic_number), comment=COALESCE(?, comment), updated_at=?,
-            deal_ticket=COALESCE(?, deal_ticket), executed_volume=COALESCE(?, executed_volume),
-            deal_tickets=CASE WHEN ? THEN ? ELSE deal_tickets END
-            WHERE symbol=? AND closed_bar_timestamp=? AND state IN {allowed}"""
-        tickets = tuple(sorted({int(t) for t in deal_tickets if int(t) > 0}))
-        params: tuple = (state, broker_ticket, magic_number, comment, now, deal_ticket,
-                         executed_volume, bool(tickets), json.dumps(tickets), symbol, closed_bar_timestamp)
-        if not reconciliation:
-            if token is None:
-                # No owner token means no authority to mutate a reserved or legacy attempt.
-                return False
-            sql += " AND reservation_token=?"
-            params += (token,)
         try:
+            now = int(time.time())
+            allowed = "('submitted','unknown','partial')" if reconciliation else "('submitted')"
+            sql = f"""UPDATE order_state SET state=?, broker_ticket=COALESCE(?, broker_ticket),
+                magic_number=COALESCE(?, magic_number), comment=COALESCE(?, comment), updated_at=?,
+                deal_ticket=COALESCE(?, deal_ticket), executed_volume=COALESCE(?, executed_volume),
+                deal_tickets=CASE WHEN ? THEN ? ELSE deal_tickets END
+                WHERE symbol=? AND closed_bar_timestamp=? AND state IN {allowed}"""
+            tickets = tuple(sorted({int(t) for t in deal_tickets if int(t) > 0}))
+            params: tuple = (state, broker_ticket, magic_number, comment, now, deal_ticket,
+                             executed_volume, bool(tickets), json.dumps(tickets), symbol, closed_bar_timestamp)
+            if not reconciliation:
+                if token is None:
+                    # No owner token means no authority to mutate a reserved or legacy attempt.
+                    return False
+                sql += " AND reservation_token=?"
+                params += (token,)
             self._assert_path_identity(connection=self._conn)
             cursor = self._conn.execute(sql, params)
             self._assert_path_identity(connection=self._conn)
@@ -814,7 +990,28 @@ class DemoOrderStateStore:
         daily_realized_loss: float,
         equity_including_floating_low: float | None,
     ) -> None:
-        """Persist daily risk state."""
+        """Persist daily risk state after validating its durable identity."""
+        if type(trade_date) is not str:
+            raise ValueError("Daily-risk trade date must be canonical YYYY-MM-DD")
+        try:
+            parsed_trade_date = date.fromisoformat(trade_date)
+        except ValueError as exc:
+            raise ValueError(
+                "Daily-risk trade date must be canonical YYYY-MM-DD"
+            ) from exc
+        if parsed_trade_date.isoformat() != trade_date:
+            raise ValueError("Daily-risk trade date must be canonical YYYY-MM-DD")
+        if type(consecutive_losses) is not int or consecutive_losses < 0:
+            raise ValueError("Daily-risk loss count must be a nonnegative integer")
+        for field_name, value in (
+            ("equity high-water mark", equity_high_water_mark),
+            ("daily realized loss", daily_realized_loss),
+            ("floating-equity low", equity_including_floating_low),
+        ):
+            if value is not None and (
+                type(value) not in (int, float) or not math.isfinite(value)
+            ):
+                raise ValueError(f"Daily-risk {field_name} must be finite")
         self._open_connection()
         now = int(time.time())
         state = DailyRiskState(

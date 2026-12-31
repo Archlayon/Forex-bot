@@ -103,6 +103,8 @@ def test_history_succeeds_with_stable_complete_identity(monkeypatch):
 
 def test_demo_test_order_worker_blocks_same_login_on_different_server(monkeypatch):
     gateway = MT5DemoGateway()
+    # Isolate gateway identity validation from the global source stop.
+    monkeypatch.setattr("mt5_demo.automatic_submission_stop", lambda *_a, **_k: None)
     switched_snapshot = BrokerSnapshot(
         AccountSnapshot(
             balance=1000,
@@ -132,6 +134,8 @@ def test_demo_test_order_worker_blocks_same_login_on_different_server(monkeypatc
 
 def test_live_entry_requires_user_authorization_and_propagates_full_identity(monkeypatch):
     gateway = MT5DemoGateway()
+    # Exercise this gateway authorization unit independently of the source stop.
+    monkeypatch.setattr("mt5_demo.automatic_submission_stop", lambda *_a, **_k: None)
     sent = []
     monkeypatch.setattr(gateway, "_place_demo_order", lambda *args, **kwargs: sent.append(kwargs) or "sent")
 

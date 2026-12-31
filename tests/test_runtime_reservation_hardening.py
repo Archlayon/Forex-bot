@@ -78,90 +78,62 @@ def _crash_inside_submit(db_path, entered):
 
 
 class RuntimeReservationHardeningTests(unittest.TestCase):
-    def test_reconciliation_waits_for_live_submit_and_cannot_overwrite_rejection(self):
+    def test_source_stop_blocks_reservation_before_reconciliation(self):
         with tempfile.TemporaryDirectory() as tmp:
-            db_path = str(Path(tmp) / "journal.sqlite3")
-            ctx = multiprocessing.get_context("spawn")
-            submit_entered, release_submit = ctx.Event(), ctx.Event()
-            reconcile_entered = ctx.Event()
-            submit_results, reconcile_results = ctx.Queue(), ctx.Queue()
-            submitter = ctx.Process(
-                target=_gated_submission,
-                args=(db_path, submit_entered, release_submit, submit_results),
-            )
-            reconciler = ctx.Process(
-                target=_reconcile_matching_deal,
-                args=(db_path, reconcile_entered, reconcile_results),
-            )
+            coordinator = _coordinator(str(Path(tmp) / "journal.sqlite3"))
+            calls = []
             try:
-                submitter.start()
-                self.assertTrue(submit_entered.wait(15), "submission did not reach fake gateway")
-                reconciler.start()
-                self.assertTrue(reconcile_entered.wait(15), "reconciler did not start")
-                time.sleep(0.2)
-                self.assertTrue(reconciler.is_alive(), "reconciliation did not wait on in-flight submit")
-                release_submit.set()
-                submitter.join(20)
-                reconciler.join(20)
-                self.assertFalse(submitter.is_alive())
-                self.assertFalse(reconciler.is_alive())
-                self.assertEqual(submitter.exitcode, 0)
-                self.assertEqual(reconciler.exitcode, 0)
-                _, won = submit_results.get(timeout=3)
-                self.assertTrue(won)
-                store = DemoOrderStateStore(Path(db_path))
-                try:
-                    record = store.get_order_state("EURUSD", 515)
-                    self.assertEqual(record.state, "rejected")
-                    self.assertIsNone(record.broker_ticket)
-                finally:
-                    store.close()
-            finally:
-                release_submit.set()
-                for process in (submitter, reconciler):
-                    if process.is_alive():
-                        process.terminate()
-                        process.join(5)
-                submit_results.close()
-                reconcile_results.close()
+                action, won = coordinator._reserve_and_submit(
+                    symbol="EURUSD", side="BUY", closed_bar_timestamp=515,
+                    volume=0.01, stop_loss=1.09, take_profit=1.12,
+                    order_type="BUY", submit=lambda: calls.append("send") or "filled ticket 1",
+                )
+                self.assertFalse(won)
+                self.assertIn("source-code safety stop", action.lower())
+                self.assertEqual(calls, [])
+                self.assertIsNone(coordinator.order_state.get_order_state("EURUSD", 515))
 
-    def test_process_death_during_submit_survives_restart_and_never_resubmits(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            db_path = str(Path(tmp) / "journal.sqlite3")
-            ctx = multiprocessing.get_context("spawn")
-            entered = ctx.Event()
-            worker = ctx.Process(target=_crash_inside_submit, args=(db_path, entered))
-            worker.start()
-            self.assertTrue(entered.wait(15), "fake submission was not reached")
-            worker.join(15)
-            self.assertFalse(worker.is_alive())
-            self.assertEqual(worker.exitcode, 74)
-
-            restarted = _coordinator(db_path)
-            try:
-                before = restarted.order_state.get_order_state("USDJPY", 616)
-                self.assertEqual(before.state, "submitted")
                 broker = BrokerSnapshot(
                     account=AccountSnapshot(
                         balance=10_000.0, equity=10_000.0, trade_mode=0,
-                        currency="USD", login=777,
+                        currency="USD", login=777, server="Practice-A",
                     ),
                     pairs=(),
                 )
-                restarted._reconcile_unresolved_order_attempts(broker, ())
-                self.assertEqual(
-                    restarted.order_state.get_order_state("USDJPY", 616).state,
-                    "unknown",
+                coordinator._reconcile_unresolved_order_attempts(broker, ())
+                self.assertIsNone(coordinator.order_state.get_order_state("EURUSD", 515))
+            finally:
+                coordinator.order_state.close()
+
+    def test_source_stop_prevents_callback_and_durable_reservation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "journal.sqlite3"
+            coordinator = _coordinator(str(db_path))
+            calls = []
+            try:
+                action, won = coordinator._reserve_and_submit(
+                    symbol="USDJPY", side="SELL", closed_bar_timestamp=616,
+                    volume=0.02, stop_loss=151.0, take_profit=149.0,
+                    order_type="SELL", submit=lambda: calls.append("send") or "filled ticket 9",
                 )
-                calls = []
+                self.assertFalse(won)
+                self.assertIn("source-code safety stop", action.lower())
+                self.assertEqual(calls, [])
+                self.assertIsNone(coordinator.order_state.get_order_state("USDJPY", 616))
+            finally:
+                coordinator.order_state.close()
+
+            restarted = _coordinator(str(db_path))
+            try:
                 action, won = restarted._reserve_and_submit(
                     symbol="USDJPY", side="SELL", closed_bar_timestamp=616,
                     volume=0.02, stop_loss=151.0, take_profit=149.0,
-                    order_type="SELL", submit=lambda: calls.append("send") or "SELL filled; ticket 9",
+                    order_type="SELL", submit=lambda: calls.append("restart-send") or "filled ticket 9",
                 )
                 self.assertFalse(won)
+                self.assertIn("source-code safety stop", action.lower())
                 self.assertEqual(calls, [])
-                self.assertIn("already", action.lower())
+                self.assertIsNone(restarted.order_state.get_order_state("USDJPY", 616))
             finally:
                 restarted.order_state.close()
 
@@ -175,27 +147,9 @@ class RuntimeReservationHardeningTests(unittest.TestCase):
             ("MT5 rejected the order: fake refusal", "rejected", None),
             ("MT5 order_send returned no result", "unknown", None),
         )
-        with tempfile.TemporaryDirectory() as tmp:
-            for index, (text, expected_state, ticket) in enumerate(cases):
-                with self.subTest(text=text):
-                    coordinator = _coordinator(
-                        str(Path(tmp) / f"journal-{index}.sqlite3")
-                    )
-                    try:
-                        action, won = coordinator._reserve_and_submit(
-                            symbol="EURUSD", side="BUY", closed_bar_timestamp=700 + index,
-                            volume=0.01, stop_loss=1.09, take_profit=1.12,
-                            order_type="BUY", submit=lambda value=text: value,
-                        )
-                        self.assertTrue(won)
-                        self.assertEqual(action, text)
-                        record = coordinator.order_state.get_order_state(
-                            "EURUSD", 700 + index
-                        )
-                        self.assertEqual(record.state, expected_state)
-                        self.assertEqual(record.broker_ticket, ticket)
-                    finally:
-                        coordinator.order_state.close()
+        for text, expected_state, ticket in cases:
+            with self.subTest(text=text):
+                self.assertEqual(DeskAgentCoordinator._submission_outcome(text), (expected_state, ticket))
 
     def test_legacy_sqlite_schema_migrates_without_granting_owner_capability(self):
         with tempfile.TemporaryDirectory() as tmp:

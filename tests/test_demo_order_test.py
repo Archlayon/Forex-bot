@@ -115,6 +115,7 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
         pair = demo_pair()
         gateway = MT5DemoGateway()
         with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
             mock.patch.object(
                 gateway,
                 "read_snapshot",
@@ -260,6 +261,7 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
             ORDER_TYPE_BUY=0,
             ORDER_TYPE_SELL=1,
             POSITION_TYPE_BUY=0,
+            POSITION_TYPE_SELL=1,
             ORDER_TIME_GTC=0,
             ORDER_FILLING_FOK=0,
             ORDER_FILLING_IOC=1,
@@ -293,7 +295,10 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
             ("One-shot demo test",),
         )
         gateway = MT5DemoGateway()
-        with mock.patch.object(gateway, "_module", return_value=mt5):
+        with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
+            mock.patch.object(gateway, "_module", return_value=mt5),
+        ):
             result = gateway._place_demo_order(
                 pair,
                 analysis,
@@ -393,7 +398,10 @@ class DemoOrderTestGatewayTests(unittest.TestCase):
             ("One-shot demo test",),
         )
         gateway = MT5DemoGateway()
-        with mock.patch.object(gateway, "_module", return_value=mt5):
+        with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
+            mock.patch.object(gateway, "_module", return_value=mt5),
+        ):
             result = gateway._place_demo_order(
                 pair,
                 analysis,

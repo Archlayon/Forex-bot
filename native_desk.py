@@ -13,12 +13,13 @@ import webbrowser
 
 if sys.platform == "win32":
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import filedialog, messagebox, ttk
 
     import pystray
     from PIL import Image, ImageDraw
 else:
     tk = None
+    filedialog = None
     messagebox = None
     ttk = None
     pystray = None
@@ -41,6 +42,7 @@ from desk_agents import (
     relevant_high_impact_events,
 )
 from desk_backtest import BacktestCosts, BacktestTrade
+from desk_backtest_journal import BacktestSetup, serialize_setup_journal_csv
 from desk_paths import APP_DATA_DIRECTORY
 from desk_runtime import (
     SYMBOLS,
@@ -2519,7 +2521,10 @@ class NativeDesk:
     def _show_strategy_report(self) -> None:
         if self.strategy_result is None:
             return
-        self._show_validation_report(self.strategy_result.report_text)
+        self._show_validation_report(
+            self.strategy_result.report_text,
+            setup_journal=self.strategy_result.report.setup_journal,
+        )
 
     def _estimate_backtest_trade(self, trade: BacktestTrade) -> tuple[str, str]:
         result = self.strategy_result
@@ -6286,13 +6291,49 @@ class NativeDesk:
             text.insert("end", f"No closed deals saved for login {login} on {server.strip()}.\n")
         text.configure(state="disabled")
 
-    def _show_validation_report(self, report: str) -> None:
+    def _show_validation_report(
+        self,
+        report: str,
+        *,
+        setup_journal: tuple[BacktestSetup, ...] = (),
+    ) -> None:
         dialog = tk.Toplevel(self.root)
         dialog.title("Historical strategy validation — no orders sent")
         dialog.geometry("900x600")
         text = self._text_area(dialog)
         self._replace_text(text, report)
         text.configure(state="disabled")
+        if setup_journal and filedialog is not None:
+            ttk.Button(
+                dialog,
+                text="Save setup journal CSV",
+                command=lambda: self._save_setup_journal_csv(setup_journal),
+            ).pack(anchor="e", padx=10, pady=8)
+
+    def _save_setup_journal_csv(self, rows: tuple[BacktestSetup, ...]) -> None:
+        filename = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Save backtest setup journal",
+            defaultextension=".csv",
+            filetypes=(("CSV files", "*.csv"), ("All files", "*.*")),
+        )
+        if not filename:
+            return
+        try:
+            with open(filename, "w", encoding="utf-8", newline="") as target:
+                target.write(serialize_setup_journal_csv(rows))
+        except OSError as error:
+            messagebox.showerror(
+                "Could not save journal",
+                str(error),
+                parent=self.root,
+            )
+            return
+        messagebox.showinfo(
+            "Journal saved",
+            f"Saved {len(rows):,} setup records to CSV.",
+            parent=self.root,
+        )
 
     @staticmethod
     def _replace_text(widget: tk.Text, value: str) -> None:

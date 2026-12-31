@@ -263,7 +263,12 @@ class AccountBoundReconciliationTests(unittest.TestCase):
         coordinator = object.__new__(DeskAgentCoordinator)
         coordinator.order_state = store
         callback = mock.Mock(return_value="filled; ticket 1")
-        with mock.patch.object(desk_runtime, "automatic_submission_stop", return_value=""):
+        # Test-only diagnostic bypass: exercise account validation below the
+        # independent namespace interlock; production remains fail-closed.
+        with (
+            mock.patch.object(desk_runtime, "automatic_submission_stop", return_value=""),
+            mock.patch.object(desk_runtime, "_STATE_NAMESPACE_INTEGRITY_PROVEN", True),
+        ):
             result, won = coordinator._reserve_and_submit(
                 symbol="EURUSD",
                 side="BUY",
@@ -318,7 +323,12 @@ class AccountBoundReconciliationTests(unittest.TestCase):
             )
             return "rejected: synthetic test only"
 
-        with mock.patch.object(desk_runtime, "automatic_submission_stop", return_value=""):
+        # Test-only diagnostic bypass: exercise identity persistence below the
+        # independent namespace interlock; production remains fail-closed.
+        with (
+            mock.patch.object(desk_runtime, "automatic_submission_stop", return_value=""),
+            mock.patch.object(desk_runtime, "_STATE_NAMESPACE_INTEGRITY_PROVEN", True),
+        ):
             _, won = coordinator._reserve_and_submit(
                 symbol="EURUSD",
                 side="BUY",

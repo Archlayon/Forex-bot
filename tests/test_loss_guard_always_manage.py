@@ -66,6 +66,9 @@ class LossGuardAlwaysManageTests(unittest.TestCase):
             "starting_equity": 10_000.0,
             "overall_starting_equity": 10_000.0,
             "account_id": 77,
+            "account_server": "Practice-A",
+            "account_trade_mode": 0,
+            "account_identity": {"login": 77, "server": "Practice-A", "trade_mode": 0},
             "daily_stopped": False,
             "overall_stopped": False,
         })

@@ -307,9 +307,8 @@ class DefaultDenyTests(unittest.TestCase):
 
     # --- Positive control -------------------------------------------------
 
-    def test_positive_control_demo_account_everything_clean(self):
-        """Everything clean: demo account, news and calendar available,
-        no kill switch, valid signal → exactly one order."""
+    def test_source_stop_blocks_clean_demo_account(self):
+        """The unconditional source stop blocks even a clean demo setup."""
         server_now = int(time.time())
         gateway = FakeGateway(
             AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
@@ -326,9 +325,10 @@ class DefaultDenyTests(unittest.TestCase):
             max_daily_loss_percent=5,
             max_overall_loss_percent=10,
         )
-        self._assert_allowed(gateway, reports)
-        self.assertEqual(gateway.orders[0][1], "BUY")
-        self.assertIsNotNone(reports.reports[0].trade_projection)
+        self.assertFalse(reports.can_open)
+        self.assertIn("source-code safety stop", reports.bot_status.lower())
+        self.assertEqual(gateway.orders, [])
+        self.assertEqual(gateway.closes, [])
 
     # --- Default-deny table ---------------------------------------------
 
@@ -514,9 +514,8 @@ class DefaultDenyTests(unittest.TestCase):
         )
         self._assert_denied(gateway, reports)
 
-    def test_kill_switch_latch_survives_winning_close(self):
-        """Kill switch latched on loss streak stays blocked even after a
-        winning close resets the streak; only reset() re-enables entries."""
+    def test_unconditional_stop_remains_after_kill_switch_reset(self):
+        """Resetting the portfolio latch never bypasses the source stop."""
         server_now = int(time.time())
         gateway = FakeGateway(
             AccountSnapshot(10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000),
@@ -562,7 +561,9 @@ class DefaultDenyTests(unittest.TestCase):
             max_daily_loss_percent=5,
             max_overall_loss_percent=10,
         )
-        self._assert_allowed(gateway, reports3)
+        self.assertFalse(reports3.can_open)
+        self.assertIn("source-code safety stop", reports3.bot_status.lower())
+        self.assertEqual(gateway.orders, [])
 
         # Once a reset fence exists, a later gateway without verifiable history
         # cannot silently fall back to a stale/local streak.
@@ -576,7 +577,9 @@ class DefaultDenyTests(unittest.TestCase):
             max_overall_loss_percent=10,
         )
         self.assertEqual(gateway.orders[orders_before:], [])
-        self.assertIn("reset-watermarked loss history", reports4.bot_status.lower())
+        self.assertFalse(reports4.can_open)
+        self.assertIn("source-code safety stop", reports4.bot_status.lower())
+        self.assertEqual(gateway.orders, [])
 
     def test_failed_journal_sync_blocks_entries(self):
         """Journal sync failure → entries blocked."""
@@ -998,26 +1001,21 @@ class DefaultDenyTests(unittest.TestCase):
         )
         return gateway, reports
 
-    def test_unresolved_order_does_not_skip_verified_ten_percent_loss_close(self):
+    def test_unresolved_order_keeps_automated_loss_close_blocked(self):
         gateway, reports = self._run_unresolved_loss_case()
         self.assertEqual(gateway.orders, [])
-        self.assertEqual(gateway.closes, [("demo", 501)])
-        self.assertEqual(gateway.close_attempts[0][2]["expected_account_login"], 77)
-        self.assertEqual(gateway.close_attempts[0][2]["expected_server"], "Practice-A")
-        self.assertEqual(gateway.close_attempts[0][2]["required_trade_mode"], 0)
-        self.assertTrue("stopped" in reports.bot_status.lower())
+        self.assertEqual(gateway.close_attempts, [])
+        self.assertEqual(gateway.closes, [])
+        self.assertIn("source-code safety stop", reports.bot_status.lower())
 
-    def test_authorized_live_loss_guard_keeps_identity_bound_close(self):
-        gateway, _ = self._run_unresolved_loss_case(
+    def test_live_authorization_does_not_bypass_automated_close_stop(self):
+        gateway, reports = self._run_unresolved_loss_case(
             trade_mode=2, allow_live_orders=True
         )
         self.assertEqual(gateway.orders, [])
-        self.assertEqual(gateway.closes, [("live", 501)])
-        _, _, identity = gateway.close_attempts[0]
-        self.assertTrue(identity["live_authorized"])
-        self.assertEqual(identity["expected_account_login"], 77)
-        self.assertEqual(identity["expected_server"], "Practice-A")
-        self.assertEqual(identity["expected_trade_mode"], 2)
+        self.assertEqual(gateway.close_attempts, [])
+        self.assertEqual(gateway.closes, [])
+        self.assertIn("source-code safety stop", reports.bot_status.lower())
 
     def test_opposite_position_close_route_remains_identity_bound(self):
         account = AccountSnapshot(
@@ -1028,22 +1026,22 @@ class DefaultDenyTests(unittest.TestCase):
         action = coordinator._close_position(
             501, "EURUSD", account, allow_live_orders=False,
         )
-        self.assertEqual(action, "Position 501 closed.")
-        self.assertEqual(gateway.close_attempts[0][2]["expected_account_login"], 77)
-        self.assertEqual(gateway.close_attempts[0][2]["expected_server"], "Practice-A")
-        self.assertEqual(gateway.close_attempts[0][2]["required_trade_mode"], 0)
+        self.assertIn("source-code safety stop", action.lower())
+        self.assertEqual(gateway.close_attempts, [])
+        self.assertEqual(gateway.closes, [])
 
-    def test_reconnected_identity_mismatch_blocks_emergency_close(self):
+    def test_emergency_close_stays_blocked_before_reconnect_checks(self):
         for identity_change in (
             {"close_login": 88},
             {"close_server": "Practice-B"},
             {"close_mode": 2},
         ):
             with self.subTest(identity_change=identity_change):
-                gateway, _ = self._run_unresolved_loss_case(**identity_change)
+                gateway, reports = self._run_unresolved_loss_case(**identity_change)
                 self.assertEqual(gateway.orders, [])
-                self.assertGreaterEqual(len(gateway.close_attempts), 1)
+                self.assertEqual(gateway.close_attempts, [])
                 self.assertEqual(gateway.closes, [])
+                self.assertIn("source-code safety stop", reports.bot_status.lower())
 
     def test_unavailable_positions_block_emergency_close(self):
         gateway, _ = self._run_unresolved_loss_case(positions_available=False)

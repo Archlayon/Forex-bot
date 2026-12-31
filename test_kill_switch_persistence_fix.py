@@ -25,6 +25,7 @@ class KillSwitchPersistenceFixTests(unittest.TestCase):
         journal = mock.MagicMock()
         journal.loss_streak_watermark.return_value = {
             "account_login": 77,
+            "account_server": "Broker-A",
             "journal_id": "unit-test-journal",
             "event_id": 0,
             "reset_at_msc": __import__("time").time_ns() // 1_000_000,
@@ -46,7 +47,7 @@ class KillSwitchPersistenceFixTests(unittest.TestCase):
 
         with mock.patch.object(Path, "write_text", new=fail_temp_write):
             with self.assertRaisesRegex(OSError, "simulated disk write failure"):
-                switch.reset(journal, 77)
+                switch.reset(journal, 77, "Broker-A")
 
         self.assertIs(switch.status, status_ref)
         self.assertTrue(switch.status.loss_stopped)
@@ -55,7 +56,7 @@ class KillSwitchPersistenceFixTests(unittest.TestCase):
         self.assertTrue(json.loads(self.path.read_text(encoding="utf-8"))["loss_stopped"])
         restarted = PortfolioKillSwitch(self.path)
         self.assertTrue(restarted.is_stopped())
-        self.assertTrue(restarted.is_stopped(journal, 77))
+        self.assertTrue(restarted.is_stopped(journal, 77, "Broker-A"))
 
     def test_failed_reset_replace_preserves_latch_and_restart_state(self):
         switch = self._latched_switch()
@@ -71,7 +72,7 @@ class KillSwitchPersistenceFixTests(unittest.TestCase):
 
         with mock.patch.object(Path, "replace", new=fail_temp_replace):
             with self.assertRaisesRegex(OSError, "simulated atomic replace failure"):
-                switch.reset(journal, 77)
+                switch.reset(journal, 77, "Broker-A")
 
         self.assertIs(switch.status, status_ref)
         self.assertTrue(switch.status.loss_stopped)
@@ -79,21 +80,21 @@ class KillSwitchPersistenceFixTests(unittest.TestCase):
         self.assertTrue(json.loads(self.path.read_text(encoding="utf-8"))["loss_stopped"])
         restarted = PortfolioKillSwitch(self.path)
         self.assertTrue(restarted.is_stopped())
-        self.assertTrue(restarted.is_stopped(journal, 77))
+        self.assertTrue(restarted.is_stopped(journal, 77, "Broker-A"))
 
     def test_successful_reset_is_persisted_and_restartable(self):
         switch = self._latched_switch()
         journal = self._journal()
         status_ref = switch.status
 
-        switch.reset(journal, 77)
+        switch.reset(journal, 77, "Broker-A")
 
         self.assertIs(switch.status, status_ref)
         self.assertTrue(switch.is_stopped())
-        self.assertFalse(switch.is_stopped(journal, 77))
+        self.assertFalse(switch.is_stopped(journal, 77, "Broker-A"))
         restarted = PortfolioKillSwitch(self.path)
         self.assertTrue(restarted.is_stopped())
-        self.assertFalse(restarted.is_stopped(journal, 77))
+        self.assertFalse(restarted.is_stopped(journal, 77, "Broker-A"))
         self.assertEqual(switch.status.consecutive_losses, 0)
         self.assertEqual(switch.status.consecutive_wins, 0)
 
@@ -108,7 +109,7 @@ class KillSwitchPersistenceFixTests(unittest.TestCase):
             side_effect=ValueError("simulated persistence serialization failure"),
         ):
             with self.assertRaisesRegex(ValueError, "simulated persistence serialization failure"):
-                switch.is_stopped(journal, 77)
+                switch.is_stopped(journal, 77, "Broker-A")
 
         self.assertTrue(switch.status.loss_stopped)
         self.assertEqual(switch.status.consecutive_losses, 5)

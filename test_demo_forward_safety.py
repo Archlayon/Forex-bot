@@ -553,8 +553,7 @@ class DefaultDenyTests(unittest.TestCase):
         self._assert_denied(gateway, reports)
 
     def test_kill_switch_latch_survives_winning_close(self):
-        """Kill switch latched on loss streak stays blocked even after a
-        winning close resets the streak; only reset() re-enables entries."""
+        """Reset clears the account-scoped latch, not identity-free blocking."""
         server_now = int(time.time())
         gateway = FakeGateway(
             AccountSnapshot(10_000, 10_000, 0, "USD", 77, free_margin=8_000, server="Broker-A"),
@@ -591,7 +590,7 @@ class DefaultDenyTests(unittest.TestCase):
         gateway.read_demo_deals = mock.Mock(return_value=((), "Synced fixture history"))
         coordinator.reset_portfolio_kill_switch(
             expected_account_login=77,
-            expected_account_server="Practice-A",
+            expected_account_server="Broker-A",
             expected_trade_mode=0,
         )
         reports3 = coordinator.run_cycle(
@@ -601,11 +600,23 @@ class DefaultDenyTests(unittest.TestCase):
             max_daily_loss_percent=5,
             max_overall_loss_percent=10,
         )
-        self._assert_allowed(gateway, reports3)
+        self.assertTrue(coordinator.portfolio_kill_switch.is_stopped())
+        self.assertFalse(
+            coordinator.portfolio_kill_switch.is_stopped(
+                coordinator.journal, 77, "Broker-A"
+            )
+        )
+        self._assert_denied(gateway, reports3)
 
-        # Once a reset fence exists, a later gateway without verifiable history
-        # cannot silently fall back to a stale/local streak.
+        # Missing post-reset journal support is fail-closed. The runtime-level
+        # source barrier also remains active, so this does not reach order logic.
         del gateway.read_demo_deals
+        with mock.patch.object(coordinator.journal, "consecutive_losses_after", None):
+            self.assertTrue(
+                coordinator.portfolio_kill_switch.is_stopped(
+                    coordinator.journal, 77, "Broker-A"
+                )
+            )
         orders_before = len(gateway.orders)
         reports4 = coordinator.run_cycle(
             auto_demo_enabled=True,
@@ -615,7 +626,7 @@ class DefaultDenyTests(unittest.TestCase):
             max_overall_loss_percent=10,
         )
         self.assertEqual(gateway.orders[orders_before:], [])
-        self.assertIn("reset-watermarked loss history", reports4.bot_status.lower())
+        self.assertIn("unconditional source-code safety stop", reports4.bot_status.lower())
 
     def test_failed_journal_sync_blocks_entries(self):
         """Journal sync failure → entries blocked."""

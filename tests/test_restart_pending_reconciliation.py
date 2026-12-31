@@ -15,9 +15,11 @@ from mt5_demo import (
 )
 
 try:
-    from test_demo_forward_safety import DefaultDenyTests, FakeGateway
+    import test_demo_forward_safety as _demo_safety
 except ImportError:  # pytest may import test files as the tests package
-    from tests.test_demo_forward_safety import DefaultDenyTests, FakeGateway
+    from tests import test_demo_forward_safety as _demo_safety
+
+FakeGateway = _demo_safety.FakeGateway
 
 
 class RestartGateway(FakeGateway):
@@ -49,7 +51,7 @@ class RestartGateway(FakeGateway):
 
 class RestartPendingReconciliationTests(unittest.TestCase):
     def setUp(self):
-        self.harness = DefaultDenyTests()
+        self.harness = _demo_safety.DefaultDenyTests()
         self.harness.setUp()
         self.account = AccountSnapshot(
             10_000, 10_000, 0, "USD", 77, server="Practice-A", free_margin=8_000

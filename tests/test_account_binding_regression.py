@@ -108,16 +108,16 @@ class AccountBindingRegressionTests(unittest.TestCase):
         coordinator = DeskAgentCoordinator.__new__(DeskAgentCoordinator)
         coordinator.gateway = gateway
 
-        coordinator._place_order(
+        receipt = coordinator._place_order(
             pair, analysis, account,
             risk_percent=0.25,
             reward_risk=2,
             allow_live_orders=False,
         )
 
-        self.assertEqual(recorder.call_args.kwargs["expected_account_login"], 77)
-        self.assertEqual(recorder.call_args.kwargs["expected_server"], "Practice-A")
-        self.assertEqual(recorder.call_args.kwargs["expected_trade_mode"], 0)
+        self.assertEqual(receipt.state, "not_sent")
+        self.assertIn("source-code safety stop", str(receipt).lower())
+        recorder.assert_not_called()
 
     def test_changed_login_server_or_mode_after_precheck_blocks_send(self):
         before = SimpleNamespace(login=77, trade_mode=0, server="Practice-A", equity=10_000)
@@ -131,7 +131,10 @@ class AccountBindingRegressionTests(unittest.TestCase):
             with self.subTest(after=(after.login, after.trade_mode, after.server)):
                 mt5 = _mt5(mock.Mock(side_effect=(before, after)))
                 gateway = MT5DemoGateway()
-                with mock.patch.object(gateway, "_module", return_value=mt5):
+                with (
+                    mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
+                    mock.patch.object(gateway, "_module", return_value=mt5),
+                ):
                     receipt = gateway.place_demo_buy(
                         pair,
                         analysis,
@@ -153,7 +156,10 @@ class AccountBindingRegressionTests(unittest.TestCase):
         gateway = MT5DemoGateway()
         pair, analysis = _pair_and_analysis()
 
-        with mock.patch.object(gateway, "_module", return_value=mt5):
+        with (
+            mock.patch("mt5_demo.automatic_submission_stop", return_value=None),
+            mock.patch.object(gateway, "_module", return_value=mt5),
+        ):
             receipt = gateway.place_demo_buy(
                 pair,
                 analysis,

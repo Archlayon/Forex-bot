@@ -3,11 +3,15 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import os
 import re
 import sqlite3
+import threading
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 
@@ -54,15 +58,25 @@ from local_llm_advisor import LocalLLMAdvisory, LocalLLMReviewer
 from local_llm_trader import LLMTradeDecision, LocalLLMTrader, TraderContext
 from mt5_demo import (
     DESK_MAGIC,
+    SYMBOL_SUFFIXES,
     AccountSnapshot,
     BrokerSnapshot,
     DemoDeal,
     MT5DemoGateway,
-    PairSnapshot,
     OrderReceipt,
+    PairSnapshot,
     PendingOrder,
-    SYMBOL_SUFFIXES,
     automatic_submission_stop,
+)
+
+# Containment only, not a solution to the filesystem race: no supported
+# platform-level guarantee currently makes this state namespace unreplaceable
+# through the gateway handoff. Keep this permanently blocked; there is no
+# runtime setting that can enable submission. Automated closes remain blocked
+# by mt5_demo.automatic_submission_stop as well.
+_STATE_NAMESPACE_INTEGRITY_PROVEN = False
+_STATE_NAMESPACE_BLOCK_MESSAGE = (
+    "BLOCKED: state namespace integrity cannot be guaranteed; submission disabled."
 )
 
 
@@ -372,14 +386,64 @@ class DeskCycle:
     can_open: bool = False
 
 
+# Serialize all guard read/modify/write cycles in-process. The state-file lock
+# below adds cross-process serialization; the independent submission interlock
+# remains the execution boundary.
+_DAILY_LOSS_GUARD_LOCK = threading.RLock()
+
+
 class DailyLossGuard:
+    """Persist a loss baseline bound to the full MT5 account identity."""
+
     def __init__(self, path: Path | None = None):
         self.path = STATE_PATH if path is None else path
         if path is None:
             ensure_user_data_directory()
             migrate_legacy_state(self.path)
 
+    @contextmanager
+    def _process_state_lock(self):
+        """Serialize state reads and writes across independent processes."""
+        lock_path = self.path.with_name(f"{self.path.name}.lock")
+        if self.path.is_symlink() or lock_path.is_symlink():
+            raise RuntimeError("Daily risk state or lock path is a symlink; refusing to continue.")
+        try:
+            with lock_path.open("a+b") as lock_file:
+                if os.name == "nt":
+                    import msvcrt
+
+                    lock_file.seek(0, os.SEEK_END)
+                    if lock_file.tell() == 0:
+                        lock_file.write(bytes([0]))
+                        lock_file.flush()
+                        os.fsync(lock_file.fileno())
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                    try:
+                        yield
+                    finally:
+                        lock_file.seek(0)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        except OSError as error:
+            raise RuntimeError(f"Could not lock daily risk state: {error}") from error
+
     def _read(self) -> dict[str, object]:
+        if self.path.is_symlink():
+            return {
+                "date": self._trading_date(),
+                "starting_equity": 0.0,
+                "overall_starting_equity": 0.0,
+                "daily_stopped": True,
+                "overall_stopped": True,
+            }
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -398,12 +462,36 @@ class DailyLossGuard:
         return data
 
     def _write(self, data: dict[str, object]) -> None:
-        temporary = self.path.with_suffix(".tmp")
+        if self.path.is_symlink():
+            raise RuntimeError("Daily risk state path is a symlink; refusing to overwrite it.")
+        temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
         try:
-            temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            temporary.replace(self.path)
+            payload = json.dumps(data, indent=2, allow_nan=False).encode("utf-8")
+            descriptor = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+            with os.fdopen(descriptor, "wb") as state_file:
+                state_file.write(payload)
+                state_file.flush()
+                os.fsync(state_file.fileno())
+            os.replace(temporary, self.path)
+            directory_fd = os.open(
+                self.path.parent,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+            )
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
         except OSError as error:
             raise RuntimeError(f"Could not persist daily risk state: {error}") from error
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     @staticmethod
     def _trading_date() -> str:
@@ -415,13 +503,47 @@ class DailyLossGuard:
         return today.isoformat()
 
     @staticmethod
+    def _valid_account_id(value: object) -> bool:
+        return type(value) is int and value > 0
+
+    @staticmethod
+    def _valid_account_server(value: object) -> bool:
+        return type(value) is str and bool(value.strip())
+
+    @staticmethod
+    def _valid_trade_mode(value: object) -> bool:
+        return type(value) is int and value in (0, 1, 2)
+
+    @staticmethod
+    def _valid_baseline(value: object) -> bool:
+        if type(value) not in (int, float):
+            return False
+        try:
+            return math.isfinite(value) and value > 0
+        except (OverflowError, TypeError):
+            return False
+
+    @staticmethod
+    def _identity_block(message: str, *, mismatch: bool = True) -> RiskStatus:
+        return RiskStatus(
+            False,
+            message,
+            True,
+            True,
+            0.0,
+            0.0,
+            account_mismatch=mismatch,
+        )
+
+    @staticmethod
     def _validate(
         equity: float,
         max_daily_loss_percent: float,
         max_overall_loss_percent: float,
     ) -> None:
         if (
-            not math.isfinite(equity)
+            any(type(value) not in (int, float) for value in (equity, max_daily_loss_percent, max_overall_loss_percent))
+            or not math.isfinite(equity)
             or not math.isfinite(max_daily_loss_percent)
             or not math.isfinite(max_overall_loss_percent)
             or equity <= 0
@@ -439,25 +561,104 @@ class DailyLossGuard:
         max_daily_loss_percent: float,
         max_overall_loss_percent: float,
         account_id: int | None,
+        account_server: str | None = None,
+        trade_mode: int | None = None,
     ) -> RiskStatus:
+        with _DAILY_LOSS_GUARD_LOCK:
+            with self._process_state_lock():
+                return self._evaluate_locked(
+                    equity,
+                    max_daily_loss_percent,
+                    max_overall_loss_percent,
+                    account_id,
+                    account_server,
+                    trade_mode,
+                )
+
+    def _evaluate_locked(
+        self,
+        equity: float,
+        max_daily_loss_percent: float,
+        max_overall_loss_percent: float,
+        account_id: int | None,
+        account_server: str | None = None,
+        trade_mode: int | None = None,
+    ) -> RiskStatus:
+        """Evaluate under in-process and cross-process state locks."""
         self._validate(equity, max_daily_loss_percent, max_overall_loss_percent)
         today = self._trading_date()
+        state_file_exists = self.path.exists()
         state = self._read()
+        fresh_state = not state_file_exists and state == {}
         stored_account_id = state.get("account_id")
-        if (
-            account_id is not None
-            and isinstance(stored_account_id, int)
-            and stored_account_id != account_id
-        ):
-            return RiskStatus(
-                False,
-                "Saved risk baseline belongs to a different MT5 account; reset it manually.",
-                bool(state.get("daily_stopped", False)),
-                bool(state.get("overall_stopped", False)),
-                0.0,
-                0.0,
-                account_mismatch=True,
+        full_identity_requested = account_server is not None or trade_mode is not None
+
+        if not self._valid_account_id(account_id):
+            return self._identity_block(
+                "Current MT5 account identity is missing or invalid; refusing to use an equity baseline."
             )
+        if full_identity_requested and (
+            not self._valid_account_server(account_server)
+            or not self._valid_trade_mode(trade_mode)
+        ):
+            return self._identity_block(
+                "Current MT5 server or trade mode is missing or invalid; refusing to use an equity baseline."
+            )
+        expected_identity = (
+            {"login": account_id, "server": account_server, "trade_mode": trade_mode}
+            if full_identity_requested
+            else None
+        )
+
+        if not fresh_state:
+            stored_account_id = state.get("account_id")
+            if not self._valid_account_id(stored_account_id):
+                return self._identity_block(
+                    "Saved risk state has a missing or invalid MT5 account identity; "
+                    "reset the baseline manually for the verified account."
+                )
+            if stored_account_id != account_id:
+                return self._identity_block(
+                    "Saved risk baseline belongs to a different MT5 account; reset it manually."
+                )
+            if full_identity_requested:
+                saved_identity = state.get("account_identity")
+                if (
+                    not isinstance(saved_identity, dict)
+                    or type(saved_identity.get("login")) is not int
+                    or type(saved_identity.get("server")) is not str
+                    or type(saved_identity.get("trade_mode")) is not int
+                    or saved_identity != expected_identity
+                ):
+                    return self._identity_block(
+                        "Saved risk baseline is not bound to this full MT5 account identity; "
+                        "reset it manually for the verified account."
+                    )
+
+            saved_date = state.get("date")
+            try:
+                valid_saved_date = (
+                    isinstance(saved_date, str)
+                    and date.fromisoformat(saved_date).isoformat() == saved_date
+                    and saved_date <= today
+                )
+            except ValueError:
+                valid_saved_date = False
+            valid_stop_flags = (
+                type(state.get("daily_stopped")) is bool
+                and type(state.get("overall_stopped")) is bool
+            )
+            if (
+                not valid_saved_date
+                or not self._valid_baseline(state.get("starting_equity"))
+                or not self._valid_baseline(state.get("overall_starting_equity"))
+                or not valid_stop_flags
+            ):
+                return self._identity_block(
+                    "Saved risk state has a missing or invalid baseline, date, or stop flag; "
+                    "refusing to guess or clear a stop.",
+                    mismatch=False,
+                )
 
         changed = False
         if state.get("date") != today:
@@ -474,6 +675,9 @@ class DailyLossGuard:
             changed = True
         if account_id is not None and stored_account_id != account_id:
             state["account_id"] = account_id
+            changed = True
+        if full_identity_requested and state.get("account_identity") != expected_identity:
+            state["account_identity"] = expected_identity
             changed = True
 
         daily_start = state.get("starting_equity")
@@ -535,18 +739,57 @@ class DailyLossGuard:
             close_required=close_required,
         )
 
-    def reset_overall_baseline(self, equity: float, account_id: int | None) -> str:
-        if not math.isfinite(equity) or equity <= 0:
+    def reset_overall_baseline(
+        self,
+        equity: float,
+        account_id: int | None,
+        account_server: str | None = None,
+        trade_mode: int | None = None,
+    ) -> str:
+        with _DAILY_LOSS_GUARD_LOCK:
+            with self._process_state_lock():
+                return self._reset_overall_baseline_locked(
+                    equity, account_id, account_server, trade_mode
+                )
+
+    def _reset_overall_baseline_locked(
+        self,
+        equity: float,
+        account_id: int | None,
+        account_server: str | None = None,
+        trade_mode: int | None = None,
+    ) -> str:
+        """Persist a deliberate reset under both state locks."""
+        if type(equity) not in (int, float) or not math.isfinite(equity) or equity <= 0:
             raise ValueError("Current account equity must be positive.")
+        if not self._valid_account_id(account_id):
+            raise ValueError("A verified positive MT5 account login is required to reset the baseline.")
+        full_identity_requested = account_server is not None or trade_mode is not None
+        if full_identity_requested and (
+            not self._valid_account_server(account_server)
+            or not self._valid_trade_mode(trade_mode)
+        ):
+            raise ValueError("Verified MT5 server and trade mode are required to reset the baseline.")
+        expected_identity = (
+            {"login": account_id, "server": account_server, "trade_mode": trade_mode}
+            if full_identity_requested
+            else None
+        )
         state = self._read()
+        stored_account_id = state.get("account_id")
         account_changed = (
-            account_id is not None
-            and isinstance(state.get("account_id"), int)
-            and state["account_id"] != account_id
+            not self._valid_account_id(stored_account_id)
+            or stored_account_id != account_id
+            or (
+                full_identity_requested
+                and state.get("account_identity") != expected_identity
+            )
         )
         state["overall_starting_equity"] = equity
         state["overall_stopped"] = False
         state["account_id"] = account_id
+        if full_identity_requested:
+            state["account_identity"] = expected_identity
         if account_changed:
             state["date"] = self._trading_date()
             state["starting_equity"] = equity
@@ -563,14 +806,34 @@ class DailyLossGuard:
         max_daily_loss_percent: float,
         max_overall_loss_percent: float = 10,
         account_id: int | None = None,
+        account_server: str | None = None,
+        trade_mode: int | None = None,
     ) -> tuple[bool, str]:
         status = self.evaluate(
             equity,
             max_daily_loss_percent,
             max_overall_loss_percent,
             account_id,
+            account_server,
+            trade_mode,
         )
         return status.allowed, status.message
+
+class _OrderOutcomePersistenceError(RuntimeError):
+    """A broker response was received, but its durable outcome was not confirmed."""
+
+
+def _require_order_transition_persisted(order_state: DemoOrderStateStore, method: str, **kwargs: Any) -> None:
+    """Fail closed when an owner-token transition did not commit successfully."""
+    try:
+        persisted = getattr(order_state, method)(**kwargs)
+    except Exception as error:
+        raise _OrderOutcomePersistenceError(
+            f"{method} raised {type(error).__name__}"
+        ) from error
+    if persisted is not True:
+        raise _OrderOutcomePersistenceError(f"{method} did not confirm a durable state transition")
+
 
 def _persist_order_result(
     order_state: DemoOrderStateStore,
@@ -584,14 +847,18 @@ def _persist_order_result(
 ) -> tuple[str, int | None]:
     """Persist typed outcomes; only exact requested-volume receipts are filled."""
     if isinstance(action, OrderReceipt) and action.state == "not_sent":
-        order_state.mark_order_not_sent(
-            symbol=symbol, closed_bar_timestamp=closed_bar_timestamp, reason=str(action), reservation_token=reservation_token
+        _require_order_transition_persisted(
+            order_state, "mark_order_not_sent",
+            symbol=symbol, closed_bar_timestamp=closed_bar_timestamp,
+            reason=str(action), reservation_token=reservation_token,
         )
         return "not_sent", None
 
     if isinstance(action, OrderReceipt) and action.state == "rejected":
-        order_state.mark_order_rejected(
-            symbol=symbol, closed_bar_timestamp=closed_bar_timestamp, reason=str(action), reservation_token=reservation_token
+        _require_order_transition_persisted(
+            order_state, "mark_order_rejected",
+            symbol=symbol, closed_bar_timestamp=closed_bar_timestamp,
+            reason=str(action), reservation_token=reservation_token,
         )
         return "rejected", None
 
@@ -608,7 +875,8 @@ def _persist_order_result(
             <= max(1e-8, action.requested_volume * 1e-8)
         )
         if exact_fill:
-            order_state.mark_order_filled(
+            _require_order_transition_persisted(
+                order_state, "mark_order_filled",
                 symbol=symbol,
                 closed_bar_timestamp=closed_bar_timestamp,
                 broker_ticket=action.broker_ticket,
@@ -621,7 +889,8 @@ def _persist_order_result(
             )
             return "filled", action.broker_ticket
         # A nominal DONE lacking reliable full-volume evidence stays unresolved.
-        order_state.mark_order_unknown(
+        _require_order_transition_persisted(
+            order_state, "mark_order_unknown",
             symbol=symbol,
             closed_bar_timestamp=closed_bar_timestamp,
             reason=f"DONE receipt lacks exact volume/ticket verification: {action}",
@@ -634,7 +903,8 @@ def _persist_order_result(
         return "unknown", None
 
     if isinstance(action, OrderReceipt) and action.state == "partial":
-        order_state.mark_order_partial(
+        _require_order_transition_persisted(
+            order_state, "mark_order_partial",
             symbol=symbol,
             closed_bar_timestamp=closed_bar_timestamp,
             reason=str(action),
@@ -648,7 +918,8 @@ def _persist_order_result(
 
     # A legacy/plain string cannot prove either no-send or a broker result.
     ticket = action.broker_ticket if isinstance(action, OrderReceipt) else None
-    order_state.mark_order_unknown(
+    _require_order_transition_persisted(
+        order_state, "mark_order_unknown",
         symbol=symbol,
         closed_bar_timestamp=closed_bar_timestamp,
         reason=str(action),
@@ -783,38 +1054,47 @@ class DeskAgentCoordinator:
         expected_account_server: str | None = None,
         expected_trade_mode: int | None = None,
     ) -> str:
-        broker = self.gateway.read_snapshot(SYMBOLS)
+        """Reset only for a caller-anchored, complete account identity."""
+        if type(allow_live_orders) is not bool:
+            raise RuntimeError("Overall baseline reset requires an explicit boolean live-authorization value.")
         if (
-            broker.account is not None
-            and expected_account_login == broker.account.login
-        ):
-            if expected_account_server is None:
-                expected_account_server = broker.account.server
-            if expected_trade_mode is None:
-                expected_trade_mode = broker.account.trade_mode
-        if (
-            expected_account_login is None
+            type(expected_account_login) is not int
             or expected_account_login <= 0
-            or not isinstance(expected_account_server, str)
+            or type(expected_account_server) is not str
             or not expected_account_server.strip()
-            or expected_trade_mode is None
-            or broker.account is None
-            or broker.account.login is None
-            or broker.account.login <= 0
-            or not broker.account.server.strip()
-            or not (broker.account.is_demo or broker.account.is_real)
-            or (broker.account.is_real and not allow_live_orders)
+            or type(expected_trade_mode) is not int
         ):
-            raise RuntimeError("Overall baseline requires an authorized connected account with a verified login and full identity.")
+            raise RuntimeError(
+                "Overall baseline reset requires a verified login, an expected server, and an expected trade mode."
+            )
+        broker = self.gateway.read_snapshot(SYMBOLS)
+        account = broker.account
         if (
-            broker.account.login != expected_account_login
-            or broker.account.server != expected_account_server
-            or broker.account.trade_mode != expected_trade_mode
+            account is None
+            or type(account.login) is not int
+            or account.login <= 0
+            or type(account.server) is not str
+            or not account.server.strip()
+            or type(account.trade_mode) is not int
+        ):
+            raise RuntimeError(
+                "Overall baseline requires a verified connected account with a positive login and full identity."
+            )
+        if (
+            account.login != expected_account_login
+            or account.server != expected_account_server
+            or account.trade_mode != expected_trade_mode
         ):
             raise RuntimeError("MT5 account changed; the overall baseline was not reset.")
+        if account.is_real and allow_live_orders is not True:
+            raise RuntimeError("Live-account overall baseline reset requires current live authorization.")
+        if not (account.is_demo or account.is_real):
+            raise RuntimeError("This MT5 account mode is not eligible for an overall baseline reset.")
         return self.daily_guard.reset_overall_baseline(
-            broker.account.equity,
-            broker.account.login,
+            account.equity,
+            account.login,
+            account.server,
+            account.trade_mode,
         )
 
     def _reconcile_unresolved_order_attempts(
@@ -1196,9 +1476,16 @@ class DeskAgentCoordinator:
         synced_account = self.gateway.read_snapshot(SYMBOLS).account
         if (
             synced_account is None
+            or isinstance(synced_account.login, bool)
+            or not isinstance(synced_account.login, int)
+            or synced_account.login <= 0
             or synced_account.login != account.login
             or synced_account.login != expected_account_login
+            or isinstance(synced_account.trade_mode, bool)
+            or not isinstance(synced_account.trade_mode, int)
             or synced_account.trade_mode != account.trade_mode
+            or not isinstance(synced_account.server, str)
+            or not synced_account.server.strip()
             or synced_account.server != account.server
         ):
             raise RuntimeError(
@@ -1327,6 +1614,8 @@ class DeskAgentCoordinator:
                     max_daily_loss_percent,
                     max_overall_loss_percent,
                     broker.account.login,
+                    broker.account.server,
+                    broker.account.trade_mode,
                 )
             except Exception as error:
                 # A broken/corrupt/unwritable risk store must never make the
@@ -1428,6 +1717,8 @@ class DeskAgentCoordinator:
                     max_daily_loss_percent,
                     max_overall_loss_percent,
                     broker.account.login,
+                    broker.account.server,
+                    broker.account.trade_mode,
                 )
                 if refreshed_risk.account_mismatch:
                     raise RuntimeError(
@@ -2398,6 +2689,11 @@ class DeskAgentCoordinator:
         if stop:
             # Intentionally return before identity checks, reservation or callback.
             return stop, False
+        # Independent of the source stop: the namespace replacement race is
+        # not provably preventable on Linux or Windows, so contain it here at
+        # the lowest runtime handoff, before any durable reservation exists.
+        if not _STATE_NAMESPACE_INTEGRITY_PROVEN:
+            return _STATE_NAMESPACE_BLOCK_MESSAGE, False
         if (
             type(account_login) is not int
             or account_login <= 0
@@ -2438,30 +2734,49 @@ class DeskAgentCoordinator:
                     # The durable submitted row remains fail-closed for reconciliation.
                     pass
                 raise
-            outcome, broker_ticket = self._submission_outcome(action)
-            if isinstance(action, OrderReceipt):
-                outcome, broker_ticket = _persist_order_result(
-                    self.order_state, symbol=symbol, actual_symbol=symbol, side=side,
-                    closed_bar_timestamp=closed_bar_timestamp, action=action,
-                    reservation_token=token,
-                )
-            elif outcome == "filled" and broker_ticket is not None:
-                self.order_state.mark_order_filled(
-                    symbol=symbol, closed_bar_timestamp=closed_bar_timestamp,
-                    broker_ticket=broker_ticket, reservation_token=token,
-                    magic_number=DESK_MAGIC, comment=str(action),
-                )
-            elif outcome == "rejected":
-                self.order_state.mark_order_rejected(
-                    symbol=symbol, closed_bar_timestamp=closed_bar_timestamp,
-                    reason=str(action), reservation_token=token,
-                )
-            else:
-                self.order_state.mark_order_unknown(
-                    symbol=symbol, closed_bar_timestamp=closed_bar_timestamp,
-                    reason=str(action), reservation_token=token,
-                )
+            # The callback has returned: consume this bar in memory before any
+            # response formatting or persistence work can fail. The durable
+            # reservation is the restart-safe retry barrier.
             self._orders_attempted_bars.add((symbol, closed_bar_timestamp))
+            try:
+                outcome, broker_ticket = self._submission_outcome(action)
+                if isinstance(action, OrderReceipt):
+                    outcome, broker_ticket = _persist_order_result(
+                        self.order_state, symbol=symbol, actual_symbol=symbol, side=side,
+                        closed_bar_timestamp=closed_bar_timestamp, action=action,
+                        reservation_token=token,
+                    )
+                elif outcome == "filled" and broker_ticket is not None:
+                    _require_order_transition_persisted(
+                        self.order_state, "mark_order_filled",
+                        symbol=symbol, closed_bar_timestamp=closed_bar_timestamp,
+                        broker_ticket=broker_ticket, reservation_token=token,
+                        magic_number=DESK_MAGIC, comment=str(action),
+                    )
+                elif outcome == "rejected":
+                    _require_order_transition_persisted(
+                        self.order_state, "mark_order_rejected",
+                        symbol=symbol, closed_bar_timestamp=closed_bar_timestamp,
+                        reason=str(action), reservation_token=token,
+                    )
+                else:
+                    _require_order_transition_persisted(
+                        self.order_state, "mark_order_unknown",
+                        symbol=symbol, closed_bar_timestamp=closed_bar_timestamp,
+                        reason=str(action), reservation_token=token,
+                    )
+            except Exception as error:
+                # Do not retry, perform a second transition, or claim the
+                # callback's response was durably recorded. A false return or
+                # exception can leave persistence unconfirmed (including an
+                # exception after commit), so treat the attempt as unresolved
+                # and require broker reconciliation rather than guessing.
+                return (
+                    "BLOCKED: broker callback returned, but its durable outcome "
+                    f"could not be confirmed ({type(error).__name__}); treat the "
+                    "attempt as unresolved and do not retry.",
+                    True,
+                )
             return action, True
 
     def _place_order(

@@ -167,18 +167,21 @@ class OfflineRuntimeBoundaryIntegrationTests(unittest.TestCase):
                         "debate_signal",
                         return_value=SimpleNamespace(approved=True, rationale="fixture accepted"),
                     ):
-                        with self.assertRaisesRegex(
-                            OSError, "simulated kill-switch persistence failure"
-                        ):
-                            coordinator.run_cycle(
-                                auto_demo_enabled=True,
-                                expected_account_login=None,
-                                risk_percent=0.25,
-                                reward_risk=2.0,
-                                max_daily_loss_percent=2.0,
-                            )
+                        cycle = coordinator.run_cycle(
+                            auto_demo_enabled=True,
+                            expected_account_login=77,
+                            expected_account_server="offline-demo-fixture",
+                            expected_trade_mode=0,
+                            risk_percent=0.25,
+                            reward_risk=2.0,
+                            max_daily_loss_percent=2.0,
+                        )
 
-            losses.assert_called_once_with(77, limit=5)
+            losses.assert_called_once_with(
+                77, "offline-demo-fixture", limit=5
+            )
+            self.assertFalse(cycle.can_open)
+            self.assertIn("persistence failed", cycle.bot_status.lower())
             self.assertTrue(kill_switch.status.loss_stopped)
             self.assertEqual(kill_switch.status.consecutive_losses, 5)
             self.assertFalse(kill_path.exists())  # failed write leaves no durable latch file

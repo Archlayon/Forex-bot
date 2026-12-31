@@ -30,7 +30,7 @@ class RuntimeRegressionTests(unittest.TestCase):
         )
         return gateway, coordinator
 
-    def test_verified_history_without_unresolved_attempt_allows_post_reset_cycle(self):
+    def test_verified_reset_does_not_bypass_source_stop(self):
         gateway, coordinator = self._gateway_and_coordinator()
         gateway.read_demo_deals = mock.Mock(return_value=((), "Synced fixture history"))
         coordinator.reset_portfolio_kill_switch(
@@ -46,10 +46,11 @@ class RuntimeRegressionTests(unittest.TestCase):
             max_overall_loss_percent=10,
         )
 
-        self.assertEqual(len(gateway.orders), 1)
-        self.assertNotIn("reset-watermarked loss history", report.bot_status.lower())
+        self.assertEqual(gateway.orders, [])
+        self.assertFalse(report.can_open)
+        self.assertIn("source-code safety stop", report.bot_status.lower())
 
-        # Missing history after the reset remains fail-closed.
+        # Missing history cannot make the source stop permissive either.
         del gateway.read_demo_deals
         orders_before = len(gateway.orders)
         blocked = coordinator.run_cycle(
@@ -61,9 +62,10 @@ class RuntimeRegressionTests(unittest.TestCase):
             max_overall_loss_percent=10,
         )
         self.assertEqual(gateway.orders[orders_before:], [])
-        self.assertIn("reset-watermarked loss history", blocked.bot_status.lower())
+        self.assertFalse(blocked.can_open)
+        self.assertIn("source-code safety stop", blocked.bot_status.lower())
 
-    def test_verified_filled_receipt_produces_projection(self):
+    def test_source_stop_prevents_receipt_projection(self):
         gateway, coordinator = self._gateway_and_coordinator()
         gateway.place_demo_buy = mock.Mock(
             side_effect=lambda pair, analysis, **kwargs: (
@@ -87,8 +89,11 @@ class RuntimeRegressionTests(unittest.TestCase):
             max_overall_loss_percent=10,
         )
 
-        self.fixture._assert_allowed(gateway, report)
-        self.assertIsNotNone(report.reports[0].trade_projection)
+        self.assertEqual(gateway.orders, [])
+        gateway.place_demo_buy.assert_not_called()
+        self.assertFalse(report.can_open)
+        self.assertIn("source-code safety stop", report.bot_status.lower())
+        self.assertIsNone(report.reports[0].trade_projection)
 
 
 if __name__ == "__main__":

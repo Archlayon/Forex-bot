@@ -1461,7 +1461,11 @@ class DemoTradeJournal:
                 "SELECT COALESCE(MAX(id), 0) FROM journal_events"
             ).fetchone()
             reset_at_msc = time.time_ns() // 1_000_000
-        if identity is None or not isinstance(identity[0], str) or not identity[0]:
+        if (
+            identity is None
+            or not isinstance(identity[0], str)
+            or not identity[0].strip()
+        ):
             raise RuntimeError("Journal identity is unavailable; entries must remain blocked.")
         if maximum is None or isinstance(maximum[0], bool) or not isinstance(maximum[0], int):
             raise RuntimeError("Journal event watermark is unavailable; entries must remain blocked.")
@@ -1493,7 +1497,7 @@ class DemoTradeJournal:
         journal_id = watermark.get("journal_id")
         event_id = watermark.get("event_id")
         reset_at_msc = watermark.get("reset_at_msc")
-        if not isinstance(journal_id, str) or not journal_id:
+        if not isinstance(journal_id, str) or not journal_id.strip():
             raise ValueError("Loss-streak reset watermark has no journal identity.")
         if isinstance(event_id, bool) or not isinstance(event_id, int) or event_id < 0:
             raise ValueError("Loss-streak reset watermark has an invalid event ID.")

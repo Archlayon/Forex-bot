@@ -987,7 +987,7 @@ class DeskAgentTests(unittest.TestCase):
         mt5.copy_ticks_range.assert_called_once()
         self.assertEqual(mt5.shutdown.call_count, 2)
 
-    def test_refresh_cycle_automatically_persists_completed_trade_path(self):
+    def test_refresh_cycle_blocks_legacy_path_review(self):
         closed_at = int(time.time()) - 1
         opened_at = closed_at - 10
         opened_at_msc = opened_at * 1000 + 100
@@ -1008,6 +1008,7 @@ class DeskAgentTests(unittest.TestCase):
             position_id=700,
             order_ticket=702,
             account_login=77,
+            account_server="Broker-A",
         )
         exit_deal = DemoDeal(
             ticket=703,
@@ -1025,9 +1026,13 @@ class DeskAgentTests(unittest.TestCase):
             position_id=700,
             order_ticket=703,
             account_login=77,
+            account_server="Broker-A",
         )
 
         class FakeGateway(MT5DemoGateway):
+            def __init__(self):
+                self.tick_reads = 0
+
             def read_snapshot(self, symbols):
                 _ = symbols
                 pair = PairSnapshot(
@@ -1054,6 +1059,7 @@ class DeskAgentTests(unittest.TestCase):
             def read_trade_ticks(
                 self, symbol, opened_at_msc, closed_at_msc, *, expected_account_login
             ):
+                self.tick_reads += 1
                 _ = symbol, expected_account_login
                 return (
                     (
@@ -1063,8 +1069,10 @@ class DeskAgentTests(unittest.TestCase):
                     "OK",
                 )
 
-            def read_demo_deals(self):
-                _ = None
+            def read_demo_deals(
+                self, *, expected_account_login, expected_server, expected_trade_mode
+            ):
+                _ = expected_account_login, expected_server, expected_trade_mode
                 return (entry, exit_deal), "Synced"
 
         class EmptyNews:
@@ -1075,6 +1083,7 @@ class DeskAgentTests(unittest.TestCase):
             journal = DemoTradeJournal(Path(temporary) / "journal.sqlite3")
             journal.record_trade_context(
                 account_login=77,
+                account_server="Broker-A",
                 order_ticket=702,
                 symbol="EURUSD",
                 side="BUY",
@@ -1084,9 +1093,10 @@ class DeskAgentTests(unittest.TestCase):
                     "tick_value": 1,
                 },
             )
-            journal.record_deals((entry, exit_deal))
+            journal.record_deals((entry, exit_deal), account_server="Broker-A")
+            gateway = FakeGateway()
             coordinator = DeskAgentCoordinator(
-                gateway=FakeGateway(),
+                gateway=gateway,
                 news_agent=EmptyNews(),
                 calendar_agent=AvailableCalendar(),
                 journal=journal,
@@ -1098,11 +1108,16 @@ class DeskAgentTests(unittest.TestCase):
                 reward_risk=2,
                 max_daily_loss_percent=5,
             )
-            trade = journal.learning_report().recent_trades[0]
+            trade = journal.learning_report(
+                account_login=77,
+                account_server="Broker-A",
+            ).recent_trades[0]
 
-        self.assertIn("Tick-path review: 1 complete", result.journal_status)
-        self.assertEqual(trade.path_status, "COMPLETE")
-        self.assertEqual(trade.tick_count, 2)
+        self.assertIn("legacy path-review sidecar is not server-scoped", result.journal_status)
+        self.assertIn("no history was read or review persisted", result.journal_status)
+        self.assertEqual(gateway.tick_reads, 0)
+        self.assertEqual(trade.path_status, "UNAVAILABLE")
+        self.assertEqual(trade.tick_count, 0)
 
     def test_portfolio_backtest_loads_every_supported_symbol(self):
         class HistoryGateway(MT5DemoGateway):
@@ -1185,11 +1200,11 @@ class DeskAgentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "risk.json"
             guard = DailyLossGuard(path)
-            allowed, message = guard.allowed(10_000, 2)
+            allowed, message = guard.allowed(10_000, 2, account_id=7)
             self.assertTrue(allowed)
             self.assertIn("9800.00", message)
             self.assertEqual(json.loads(path.read_text())["starting_equity"], 10_000)
-            allowed, message = guard.allowed(9_800, 2)
+            allowed, message = guard.allowed(9_800, 2, account_id=7)
             self.assertFalse(allowed)
             self.assertIn("Daily loss limit reached", message)
 
@@ -1470,12 +1485,12 @@ class DeskAgentTests(unittest.TestCase):
                     reward_risk=2,
                     max_daily_loss_percent=2,
                 )
-            self.assertIn("5 consecutive losses >= threshold 5", loss_paused.reports[0].action)
+            self.assertIn("5 consecutive losses; threshold 5", loss_paused.reports[0].action)
             self.assertIn("kill switch is active", loss_paused.reports[0].action.lower())
             gateway.read_demo_deals = mock.Mock(return_value=((), "Synced fixture history"))
             coordinator.reset_portfolio_kill_switch(
                 expected_account_login=77,
-                expected_account_server="Practice-A",
+                expected_account_server="Broker-A",
                 expected_trade_mode=0,
             )
 

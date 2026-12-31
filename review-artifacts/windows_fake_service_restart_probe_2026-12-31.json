@@ -1,0 +1,122 @@
+{
+  "broker_connections": 0,
+  "checks": [
+    {
+      "detail": "child opened existing store with WAL and synchronous=FULL",
+      "name": "worker_starts_with_pinned_profile",
+      "result": "PASS"
+    },
+    {
+      "detail": "fixed status operation returns empty synthetic state and zero worker gateway calls",
+      "name": "protocol_status",
+      "result": "PASS"
+    },
+    {
+      "detail": "duplicate request is idempotent; conflicting reuse is rejected",
+      "name": "synthetic_write_idempotency",
+      "result": "PASS"
+    },
+    {
+      "detail": "main DB and live WAL/SHM are in the unique scratch root",
+      "name": "wal_and_shm_visible_while_open",
+      "result": "PASS"
+    },
+    {
+      "detail": "malformed, oversized, SQL/path/account fields and order-like operation do not mutate state",
+      "name": "invalid_and_order_like_requests_rejected",
+      "result": "PASS"
+    },
+    {
+      "detail": "test hold has no client clear operation and blocks synthetic writes",
+      "name": "hold_is_one_way_and_blocks_writes",
+      "result": "PASS"
+    },
+    {
+      "detail": "reopened existing store retained acknowledged synthetic rows and latched hold",
+      "name": "committed_state_and_hold_survive_process_restart",
+      "result": "PASS"
+    },
+    {
+      "detail": "uncommitted synthetic insert disappears after process death; same request ID inserts once after restart",
+      "name": "crash_before_commit_rolls_back_and_replays_once",
+      "result": "PASS"
+    },
+    {
+      "detail": "committed synthetic row survives lost acknowledgement; same request ID returns existing row",
+      "name": "crash_after_commit_before_ack_replays_idempotently",
+      "result": "PASS"
+    },
+    {
+      "detail": "synthetic database passes integrity_check and retains expected store ID",
+      "name": "sqlite_integrity_and_store_identity",
+      "result": "PASS"
+    },
+    {
+      "detail": "restart refuses a missing store without creating it",
+      "name": "missing_store_not_implicitly_created",
+      "result": "PASS"
+    },
+    {
+      "detail": "malformed store is rejected and its original bytes are preserved",
+      "name": "malformed_store_not_recreated",
+      "result": "PASS"
+    },
+    {
+      "detail": "copied store with a mismatched identity is rejected rather than adopted",
+      "name": "wrong_store_identity_rejected",
+      "result": "PASS"
+    },
+    {
+      "detail": "parent tripwire and every worker-reported gateway counter remain zero",
+      "name": "fake_gateway_never_called",
+      "result": "PASS"
+    }
+  ],
+  "evidence_directory": "/tmp/forex_fake_service_vpf8_s46",
+  "failure": null,
+  "fake_gateway_calls": 0,
+  "host_platform": "linux",
+  "mt5_initialized": false,
+  "named_pipe_acl_proof": false,
+  "network_calls_by_harness": 0,
+  "note": "Functional mock only. A PASS is not a Windows security, durability, broker, or trading-readiness result.",
+  "power_loss_proof": false,
+  "process_crash_recovery_probes": [
+    {
+      "crash_point": "after_insert_before_commit",
+      "exit_code": 86,
+      "fake_gateway_calls": 0,
+      "replay_duplicate": false,
+      "replay_inserted": true,
+      "response_lost": true,
+      "rows_after_replay": 1,
+      "rows_before_replay": 0
+    },
+    {
+      "crash_point": "after_commit_before_ack",
+      "exit_code": 87,
+      "fake_gateway_calls": 0,
+      "replay_duplicate": true,
+      "replay_inserted": false,
+      "response_lost": true,
+      "rows_after_replay": 1,
+      "rows_before_replay": 1
+    }
+  ],
+  "python_version": "3.14.4",
+  "result": "PASS",
+  "run_id": "forex_fake_service_vpf8_s46",
+  "schema_version": 1,
+  "service_registered_with_scm": false,
+  "service_sid_or_dacl_proof": false,
+  "sqlite_version": "3.46.1",
+  "sqlite_vfs_namespace_proof": false,
+  "synthetic_only": true,
+  "transport": "private inherited stdin/stdout pipes to a child process",
+  "worker_gateway_call_observations": [
+    0,
+    0,
+    0,
+    0
+  ]
+}

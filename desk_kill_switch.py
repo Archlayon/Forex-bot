@@ -76,7 +76,7 @@ class PortfolioKillSwitch:
         return (
             isinstance(account, int) and not isinstance(account, bool) and account > 0
             and isinstance(server, str) and bool(server.strip())
-            and isinstance(journal_id, str) and bool(journal_id)
+            and isinstance(journal_id, str) and bool(journal_id.strip())
             and isinstance(event_id, int) and not isinstance(event_id, bool) and event_id >= 0
             and isinstance(value.get("reset_at_msc"), int)
             and not isinstance(value.get("reset_at_msc"), bool)
@@ -107,6 +107,15 @@ class PortfolioKillSwitch:
                 encoding="utf-8",
             )
             tmp.replace(self.path)
+
+    def _save_with_fail_closed_latch(self) -> None:
+        """Keep this process stopped if an updated risk state cannot be saved."""
+        try:
+            self.save()
+        except BaseException:
+            self.status.loss_stopped = True
+            self.status.last_updated = int(time.time())
+            raise
 
     @staticmethod
     def _capture_watermark(
@@ -192,7 +201,7 @@ class PortfolioKillSwitch:
         self.status.last_updated = int(time.time())
         if self.status.consecutive_losses >= self.status.loss_threshold:
             self.status.loss_stopped = True
-        self.save()
+        self._save_with_fail_closed_latch()
 
     def record_win(self) -> None:
         """Record a winning trade; reset the in-memory consecutive streak."""
@@ -200,7 +209,7 @@ class PortfolioKillSwitch:
         self.status.consecutive_losses = 0
         self.status.total_wins += 1
         self.status.last_updated = int(time.time())
-        self.save()
+        self._save_with_fail_closed_latch()
 
     def reset(
         self,
